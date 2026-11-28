@@ -501,6 +501,26 @@ function parseSymbolicRef(dir: string, args: string[]): RefOp | { kind: 'unclass
 
 const WRITE_PRIMITIVE_RE = /(?:>>?|\b(?:tee|rm|mv|cp|dd|patch|truncate|touch|unlink|writeFileSync|writeFile|appendFileSync|appendFile|createWriteStream)\b|\bsed\s+(?:-[a-zA-Z]*i|--in-place)|\bperl\s+-[a-zA-Z]*i|\.write_(?:text|bytes)\(|open\([^)]*['"][wa+])/u;
 const READ_ONLY_CMD_RE = /^\s*(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*(?:ls|tail|head|cat|less|more|grep|egrep|fgrep|rg|find|fd|wc|stat|file|du|df|pwd|echo|printf|true|false|which|whereis|type|uname|whoami|id|date|env|printenv|ps|lsof|jq|awk|cut|sort|uniq|tr|diff|shasum|sha256sum|md5|git\s+(?:status|diff|log|show|branch|rev-parse|ls-files|check-ignore| blame)\b|kith\s+(?:status|brief|doctor|mode|lock\s+list|task\s+list|handoff\s+list)\b|(?:node\s+)?(?:\S*\/)?stack\.mjs\s+status\b)/u;
+const FIND_MUTATION_RE = /(?:^|\s)(?:-delete|-execdir|-exec|-okdir|-ok|-fls|-fprint0|-fprintf|-fprint)\b/u;
+const FD_MUTATION_RE = /(?:^|\s)(?:--exec-batch|--exec|-x|-X)\b/u;
+const AWK_MUTATION_RE = /\bsystem\s*\(|\bprint\s*>/u;
+
+function commandBody(segment: string): string {
+  return segment.replace(/^(?:[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s;&|]+)\s+)*/u, '');
+}
+
+/** find/fd/awk can rewrite the tree without naming each path and without a shell redirection. */
+function segmentMutatesUnscoped(segment: string): boolean {
+  const body = commandBody(segment);
+  if (/^find\b/u.test(body)) return FIND_MUTATION_RE.test(body);
+  if (/^fd\b/u.test(body)) return FD_MUTATION_RE.test(body);
+  if (/^awk\b/u.test(body)) return AWK_MUTATION_RE.test(body) || />/u.test(body);
+  return false;
+}
+
+function shellSegments(command: string): string[] {
+  return command.split(/(?:&&|\|\||[;|&\n])+/u).map(s => s.trim()).filter(Boolean);
+}
 
 /**
  * True when a shell command is purely observational (e.g. `ls`, `tail`, `git status`, `stack.mjs status`)
@@ -513,8 +533,18 @@ export function isReadOnlyShellCommand(command: string): boolean {
     .trim();
   if (!stripped) return true;
   if (WRITE_PRIMITIVE_RE.test(stripped)) return false;
-  const segments = stripped.split(/(?:&&|\|\||[;|&\n])+/u).map(s => s.trim()).filter(Boolean);
+  const segments = shellSegments(stripped);
+  if (segments.some(segmentMutatesUnscoped)) return false;
   return segments.length > 0 && segments.every(seg => READ_ONLY_CMD_RE.test(seg));
+}
+
+/** A command that can change files it does not name, so a live peer lock is not an excuse to ignore the diff. */
+export function isUnscopedShellMutation(command: string): boolean {
+  const stripped = command
+    .replace(/\b\d*>&\d+\b/g, '')
+    .replace(/\b\d*>\s*\/dev\/null\b/g, '')
+    .trim();
+  return shellSegments(stripped).some(segmentMutatesUnscoped);
 }
 
 /**
@@ -775,7 +805,7 @@ export class BashMerkleGuard {
         if (!params.restoreLockedFiles) {
           // When another live agent holds the lock in the same shared checkout, concurrent edits on disk
           // belong to that lock holder unless this command itself explicitly targeted the file for writing.
-          if (readOnlyCmd || (holderId && livePeersInCheckout.has(holderId) && !commandTargetsFileForWrite(params.command, c.relPath))) {
+          if (readOnlyCmd || (holderId && livePeersInCheckout.has(holderId) && !commandTargetsFileForWrite(params.command, c.relPath) && !isUnscopedShellMutation(params.command))) {
             continue;
           }
         }
