@@ -76,7 +76,9 @@ export function ignoredPaths(root: string, files: string[]): Set<string> {
   const groups = new Map<string, Array<{ rel: string; original: string }>>();
   for (const original of new Set(files)) {
     const norm = original.replace(/\\/g, '/');
-    if (!norm || norm.startsWith('../') || path.isAbsolute(norm) || /[*?[\]]/.test(norm)) continue;
+    // git check-ignore --stdin -z takes literal pathnames. Names such as trace[1].log
+    // and src/[id]/page.ts are files, not patterns. NUL would split a record.
+    if (!norm || norm.includes('\0') || norm.startsWith('../') || path.isAbsolute(norm)) continue;
     const { cwd, rel } = owningRepository(root, norm);
     const group = groups.get(cwd) ?? [];
     group.push({ rel, original });
