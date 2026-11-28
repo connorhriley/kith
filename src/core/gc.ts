@@ -99,30 +99,41 @@ function gitHasCommitSince(repoRoot: string, sinceMs: number, files: string[]): 
   }
 }
 
-/**
- * Resyncs `.git/index` entries that drifted behind `HEAD` after temporary-index `update-ref` commits
- * without touching any files in the working tree.
- */
-export function resyncStaleIndexEntries(repoRoot: string): number {
-  let cachedPaths: string[] = [];
+function gitNameList(repoRoot: string, args: string[]): string[] | null {
   try {
-    const out = execFileSync('git', ['diff', '--cached', '--name-only', '-z', 'HEAD'], {
+    const out = execFileSync('git', args, {
       cwd: repoRoot,
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
     });
-    cachedPaths = out.split('\0').filter(Boolean);
+    return out.split('\0').filter(Boolean);
   } catch {
-    return 0;
+    return null;
   }
-  if (cachedPaths.length === 0) return 0;
+}
+
+/**
+ * Refresh index entries that still describe the pre-commit tree after a temporary-index
+ * `update-ref`, without unstaging other work. A path is stale only when the index differs
+ * from HEAD and the worktree already matches HEAD. Staged blobs that differ from both are kept.
+ */
+export function resyncStaleIndexEntries(repoRoot: string): number {
+  const cachedPaths = gitNameList(repoRoot, ['diff', '--cached', '--name-only', '-z', 'HEAD']);
+  if (!cachedPaths?.length) return 0;
+  const dirtyAgainstHead = gitNameList(repoRoot, ['diff', '--name-only', '-z', 'HEAD']);
+  if (!dirtyAgainstHead) return 0;
+  const dirty = new Set(dirtyAgainstHead);
+  const stale = cachedPaths.filter((file) => !dirty.has(file));
+  if (!stale.length) return 0;
 
   try {
-    execFileSync('git', ['reset', '-q', 'HEAD'], {
-      cwd: repoRoot,
-      stdio: ['ignore', 'ignore', 'ignore'],
-    });
-    return cachedPaths.length;
+    for (let i = 0; i < stale.length; i += 100) {
+      execFileSync('git', ['reset', '-q', 'HEAD', '--', ...stale.slice(i, i + 100)], {
+        cwd: repoRoot,
+        stdio: ['ignore', 'ignore', 'ignore'],
+      });
+    }
+    return stale.length;
   } catch {
     return 0;
   }
