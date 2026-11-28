@@ -113,14 +113,22 @@ export function parseWorktreePorcelain(output: string): ListedWorktree[] {
   return entries;
 }
 
+export class WorktreeListError extends Error {
+  constructor(repoRoot: string) {
+    super(`Cannot list Git worktrees in ${repoRoot}. Refusing to treat that as an empty worktree list.`);
+    this.name = 'WorktreeListError';
+  }
+}
+
 export function listGitWorktrees(repoRoot: string): ListedWorktree[] {
   try {
     const out = execFileSync('git', ['worktree', 'list', '--porcelain'], {
       cwd: repoRoot, encoding: 'utf8', timeout: 5000, stdio: ['ignore', 'pipe', 'pipe'],
     });
     return parseWorktreePorcelain(out);
-  } catch {
-    return [];
+  } catch (error) {
+    if (error instanceof WorktreeListError) throw error;
+    throw new WorktreeListError(repoRoot);
   }
 }
 

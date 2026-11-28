@@ -129,7 +129,11 @@ export function doctorReport(directory=process.cwd(), home=os.homedir()) {
   }
   let linked: ReturnType<typeof listGitWorktrees> = [];
   if (state.state === 'ready') {
-    try { linked = listGitWorktrees(state.repository.root); } catch { linked = []; }
+    try { linked = listGitWorktrees(state.repository.root); }
+    catch (error) {
+      linked = [];
+      check('worktree-list', false, error instanceof Error ? error.message : 'Cannot list Git worktrees.');
+    }
   }
   const registrations = state.worktreeRegistrations ?? [];
   for(const workspace of state.workspaces) {

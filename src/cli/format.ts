@@ -45,13 +45,14 @@ export function formatGcHuman(report: GcReport): string {
     return `Kith GC (${path.basename(report.repository)}): nothing to prune.`;
   }
   const lines: string[] = [
-    `Kith GC · ${report.repository}${report.dryRun ? ' [dry run]' : ''}`,
+    `Kith GC · ${report.repository}${report.dryRun ? ' [dry run]' : ''}${report.ok ? '' : ' [incomplete]'}`,
     `  Reaped sessions:       ${report.reapedAgents}`,
     `  Pruned shadow indexes: ${report.prunedShadowIndexes}`,
     `  Removed worktrees:     ${report.removedWorktrees.length}${report.deletedBranches.length ? ` (${report.deletedBranches.length} branches)` : ''}`,
     `  Pruned expired locks:  ${report.prunedExpiredLocks}`,
     `  Pruned stale records:  ${report.prunedOperations} ops, ${report.prunedDoneTasks} tasks, ${report.prunedOldEvents} events, ${report.prunedDeadAgents} agents, ${report.prunedArtifacts} files`,
   ];
+  if (report.warning) lines.push(`  Warning: ${report.warning}`);
   if (report.preservedWorktrees.length) {
     lines.push(`  Preserved worktrees (${report.preservedWorktrees.length}):`);
     for (const wt of report.preservedWorktrees) {
