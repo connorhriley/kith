@@ -72,7 +72,10 @@ it('uses real MCP initialize/list/call flows and isolates two client session own
 it('rejects stale tokens after expiry and requeues work when an MCP process disconnects', async () => {
   const one = await connect();
   const session = data(await tool(one.client, 'kith_start_session', { agentId: 'short', leaseDurationMs: 500 }));
-  await new Promise((resolve) => setTimeout(resolve, 700));
+  const expired = new KithEngine(root);
+  try {
+    expired.coordDb.db.prepare('UPDATE agents SET lease_expires_at=? WHERE id=?').run(Date.now() - 1000, 'short');
+  } finally { expired.close(); }
   expect((await tool(one.client, 'kith_heartbeat', { agentId: 'short', sessionToken: session.sessionToken })).isError).toBe(true);
   data(await tool(one.client, 'kith_add_task', { id: 'job', title: 'Pending task', scopeGlobs: ['src/**'] }));
   data(await tool(one.client, 'kith_claim_next_task', { agentId: 'worker' }));

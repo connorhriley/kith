@@ -56,7 +56,10 @@ it('renews across multiple lease periods and prevents a competing command from o
   await until(() => events().includes('a:start'));
   const initialExpiry = a.broker.getResource('mutex', 'install')!.expires_at;
   const second = b.broker.executeWithMutex({ agentId: 'b', mutexName: 'install', leaseDurationMs: 1200, command: command('b', 20) });
-  await delay(1600);
+  await until(() => {
+    const resource = a.broker.getResource('mutex', 'install');
+    return Boolean(resource && resource.expires_at > initialExpiry && events().join('\n') === 'a:start');
+  });
   expect(events()).toEqual(['a:start']);
   expect(a.broker.getResource('mutex', 'install')!.expires_at).toBeGreaterThan(initialExpiry);
   const results = await Promise.all([first, second]);
