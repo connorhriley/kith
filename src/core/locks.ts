@@ -83,6 +83,36 @@ export class LockEngine {
     return this.fencing.getAgent(agentId)?.worktree_path ?? this.coordDb.repoRoot;
   }
 
+  /** Case-insensitive volumes must see every lock; the SQL filter below is byte-exact. */
+  private foldsLockPaths(): boolean {
+    return this.activeWorktreeRoots().some((root) => {
+      if (!this.pathCase.has(root)) this.pathCase.set(root, caseSensitivePaths(root));
+      return !this.pathCase.get(root);
+    });
+  }
+
+  /**
+   * Locks that can overlap `patterns`. Literal file claims are matched in SQLite.
+   * Glob and symbol claims stay in the candidate set because overlap is not equality.
+   */
+  private locksVisibleFor(patterns: string[], now: number): LockRecord[] {
+    const all = () => this.coordDb.db.prepare('SELECT * FROM locks WHERE expires_at > ?').all(now) as unknown as LockRecord[];
+    if (this.foldsLockPaths()) return all();
+    const literals = [...new Set(patterns.flatMap((pattern) => {
+      if (pattern.startsWith('symbol:') || /[*?[]/u.test(pattern)) return [];
+      return pattern.startsWith('file:') ? [pattern, pattern.slice(5)] : [pattern, `file:${pattern}`];
+    }))];
+    if (literals.length > 64) return all();
+    const literalClause = literals.length ? `OR pattern IN (${literals.map(() => '?').join(', ')})` : '';
+    return this.coordDb.db.prepare(`
+      SELECT * FROM locks WHERE expires_at > ? AND (
+        instr(pattern, '*') > 0 OR instr(pattern, '?') > 0 OR instr(pattern, '[') > 0
+        OR pattern LIKE 'symbol:%'
+        ${literalClause}
+      )
+    `).all(now, ...literals) as unknown as LockRecord[];
+  }
+
   private activeWorktreeRoots(): string[] {
     const rows = this.coordDb.db
       .prepare("SELECT worktree_path FROM agents WHERE status = 'active' AND worktree_path IS NOT NULL")
@@ -189,9 +219,7 @@ export class LockEngine {
 
     return this.coordDb.withTransaction(() => {
       this.fencing.assertSession(params.agentId);
-      const existingLocks = this.coordDb.db
-        .prepare(`SELECT * FROM locks WHERE expires_at > ?`)
-        .all(now) as unknown as LockRecord[];
+      const existingLocks = this.locksVisibleFor(normalizedPatterns, now);
 
       const conflicts: LockConflict[] = [];
 
@@ -327,9 +355,7 @@ export class LockEngine {
     const requested = LockEngine.literalScope(normPath);
     const now = Date.now();
 
-    const activeLocks = this.coordDb.db
-      .prepare(`SELECT * FROM locks WHERE expires_at > ?`)
-      .all(now) as unknown as LockRecord[];
+    const activeLocks = this.locksVisibleFor([requested], now);
 
     for (const lock of activeLocks) {
       if (this.overlapsExisting(requested, lock.pattern)) {
