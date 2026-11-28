@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/brand/readme-header.png" alt="Kith — Parallel agents. Shared direction. Local coordination for coding agents." width="100%">
+  <img src="assets/brand/readme-header.png" alt="Kith — Parallel agents. Shared direction. File ownership for the coding agents you already run." width="100%">
 </p>
 
 <p align="center">
@@ -9,15 +9,16 @@
   <a href="https://github.com/connorhriley/kith/actions/workflows/windows.yml"><img src="https://github.com/connorhriley/kith/actions/workflows/windows.yml/badge.svg" alt="Windows validation"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-22C55E" alt="MIT licence"></a>
   <a href="https://registry.modelcontextprotocol.io/v0.1/servers/io.github.connorhriley%2Fkith/versions/latest"><img src="https://img.shields.io/badge/MCP%20Registry-io.github.connorhriley%2Fkith-6b4fbb" alt="MCP Registry"></a>
+  <a href="https://glama.ai/mcp/servers/connorhriley/kith"><img src="https://glama.ai/mcp/servers/connorhriley/kith/badges/score.svg" alt="connorhriley/kith MCP server"></a>
 </p>
 
 <p align="center">
   <a href="#quick-start">Quick start</a> · <a href="#demo">Demo</a> · <a href="#why-not-just-git-worktrees">Why not worktrees</a> · <a href="#how-kith-compares">Compare</a> · <a href="docs/install.md">Install</a> · <a href="https://marketplace.visualstudio.com/items?itemName=kith-coord.kith">VS Code</a> · <a href="https://open-vsx.org/extension/kith-coord/kith">Cursor / Open VSX</a> · <a href="docs/integrations.md">Integrations</a> · <a href="docs/usage.md">CLI &amp; API</a> · <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-Kith does not launch agents. It is the ownership layer under the ones you already run: Claude Code, Codex, Cursor, and any other MCP client.
+Two agents on one repository collide when they edit the same file, fight over a port, run competing installs, or let `git add -A` sweep up another agent's work.
 
-Those agents share file claims, a dev-server port, and one-at-a-time commands such as a package install. When you supply a check, a worktree integrates only after that check passes; a failure leaves the target unchanged. There is no account and no coordination server. The macOS menu bar from `kith install` is an optional read-only status view, not a launcher.
+File ownership for the coding agents you already run.
 
 ## Quick start
 
@@ -27,20 +28,12 @@ Requires **Git 2.38+** and **Node.js 22.13+ on 22.x, or Node.js 24+**.
 npm i -g kith-coord && kith install
 ```
 
-`kith install` puts `kith` on your `PATH` and keeps that runtime outside the npx cache. It writes a global MCP entry for each detected client (`kith mcp --compact`) and installs silent-solo `--auto` hooks for Claude Code and Cursor. One agent stays at **Watching only**. When another writer overlaps, the hooks join Kith. Install does not claim any files. Codex has no native tool hooks, so it uses the MCP tools. Linux and Windows skip the menu bar; use `kith watch`.
-
-A directory that scans a repository for an MCP server reads the committed [`.mcp.json`](.mcp.json): `npx -y kith-coord mcp` over stdio. That entry does not pin a checkout and does not install hooks. Upgrades, the editor extension, and the client matrix are in [Install](docs/install.md).
-
-### Claude Code plugin
-
 When Claude Code is the only client, install the plugin instead of a global npm package. In Claude Code:
 
 ```text
 /plugin marketplace add connorhriley/kith
 /plugin install kith@kith
 ```
-
-The plugin runs `npx -y kith-coord` for the same hooks and for an MCP server (`kith mcp --compact`). It does not configure Cursor, Codex, or the menu bar. Using it together with `kith install` is safe: the plugin hooks exit when those Claude hooks are already registered, and `kith doctor` does not treat that as a fault. [Which to use](docs/install.md#which-to-use).
 
 ## Demo
 
@@ -53,6 +46,16 @@ Each `kith begin` is one line from the CLI's claim fields ([`claim.jq`](assets/d
 ```sh
 pnpm build && vhs assets/demo/claims.tape
 ```
+
+Kith does not launch those agents. Claude Code, Codex, Cursor, and any other MCP client share file claims, a dev-server port, and one-at-a-time commands such as a package install. When you supply a check, a worktree integrates only after that check passes; a failure leaves the target unchanged. There is no account and no coordination server. The macOS menu bar from `kith install` is an optional read-only status view, not a launcher.
+
+## What install sets up
+
+`kith install` puts `kith` on your `PATH` and keeps that runtime outside the npx cache. It writes a global MCP entry for each detected client (`kith mcp --compact`) and installs silent-solo `--auto` hooks for Claude Code and Cursor. One agent stays at **Watching only**. When another writer overlaps, the hooks join Kith. If that session is already inside a linked worktree, joining adopts it, including a Claude Code checkout under `.claude/worktrees/<name>`. Otherwise the hooks isolate the work into a worktree Kith creates, or into a claim. Install does not claim any files. Codex has no native tool hooks, so it uses the MCP tools. Linux and Windows skip the menu bar; use `kith watch`. Supervised mutex commands and shell hooks need macOS, Linux, or WSL.
+
+A directory that scans a repository for an MCP server reads the committed [`.mcp.json`](.mcp.json): `npx -y kith-coord mcp` over stdio. That entry does not pin a checkout and does not install hooks. Upgrades, the editor extension, and the client matrix are in [Install](docs/install.md).
+
+The Claude Code plugin runs `npx -y kith-coord` for the same hooks and for an MCP server (`kith mcp --compact`). It does not configure Cursor, Codex, or the menu bar. Using it together with `kith install` is safe: the plugin hooks exit when those Claude hooks are already registered, and `kith doctor` does not treat that as a fault. [Which to use](docs/install.md#which-to-use).
 
 ## How it works
 
