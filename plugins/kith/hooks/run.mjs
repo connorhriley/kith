@@ -47,6 +47,25 @@ export function settingsPaths(env) {
   return [...new Set(files)];
 }
 
+function commandStrings(text) {
+  try {
+    const found = [];
+    const walk = (value) => {
+      if (Array.isArray(value)) {
+        value.forEach(walk);
+        return;
+      }
+      if (!value || typeof value !== 'object') return;
+      if (typeof value.command === 'string') found.push(value.command);
+      for (const child of Object.values(value)) walk(child);
+    };
+    walk(JSON.parse(text));
+    return found;
+  } catch {
+    return null;
+  }
+}
+
 export function shouldDefer(phase, env, readFile = fs.readFileSync) {
   if (!PHASE_PATTERN[phase]) return false;
   for (const file of settingsPaths(env)) {
@@ -58,7 +77,11 @@ export function shouldDefer(phase, env, readFile = fs.readFileSync) {
     }
     if (typeof text !== 'string') continue;
     if (text.length > MAX_SETTINGS_BYTES) text = text.slice(0, MAX_SETTINGS_BYTES);
-    if (kithHookAlreadyInstalled(text, phase)) return true;
+    // Both markers must be on the same hook command. A post hook plus an
+    // unrelated "hook pre" string must not skip PreToolUse.
+    const commands = commandStrings(text);
+    if (!commands) continue;
+    if (commands.some((command) => kithHookAlreadyInstalled(command, phase))) return true;
   }
   return false;
 }
