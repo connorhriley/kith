@@ -4,6 +4,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { FencingAndAgentManager } from './fencing.js';
+import { processLockIsStale } from './process-lock.js';
 import { CoordDatabase } from './db.js';
 
 export interface MergeTrainEntry {
@@ -105,8 +106,11 @@ export class SpeculativeMergeTrain {
       while (lockFd === undefined) {
         try {
           lockFd = fs.openSync(lockPath, 'wx', 0o600);
-          fs.writeFileSync(lockFd, JSON.stringify({ pid: process.pid, entryId: id }));
+          fs.writeFileSync(lockFd, JSON.stringify({ pid: process.pid, entryId: id, startedAt: Date.now() }));
         } catch {
+          if (processLockIsStale(lockPath)) {
+            try { fs.unlinkSync(lockPath); continue; } catch { /* raced */ }
+          }
           if (Date.now() >= lockDeadline) {
             throw new Error('Merge train is busy. If its owner crashed, inspect .coord/merge-train.lock before removing it.');
           }

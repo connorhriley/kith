@@ -8,6 +8,7 @@ import { FencingAndAgentManager } from './fencing.js';
 import { resyncStaleIndexEntries } from './gc.js';
 import { LockEngine } from './locks.js';
 import { collectRecordedFiles, listDirtyFiles } from './recorded-files.js';
+import { processLockIsStale } from './process-lock.js';
 import { waitForSharedRefLease } from './shared-ref-update.js';
 
 export interface CommitParams {
@@ -45,18 +46,9 @@ function withCommitLock<T>(coordDir: string, fn: () => T, timeoutMs = 15_000): T
       break;
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== 'EEXIST') throw err;
-      try {
-        const raw = JSON.parse(fs.readFileSync(lockPath, 'utf8')) as { pid?: number; startedAt?: number };
-        if (raw.pid && raw.pid > 0) {
-          try {
-            process.kill(raw.pid, 0);
-          } catch (killErr) {
-            if ((killErr as NodeJS.ErrnoException).code === 'ESRCH') {
-              try { fs.unlinkSync(lockPath); continue; } catch { /* raced */ }
-            }
-          }
-        }
-      } catch { /* lock file being written */ }
+      if (processLockIsStale(lockPath)) {
+        try { fs.unlinkSync(lockPath); continue; } catch { /* raced */ }
+      }
       if (Date.now() - started >= timeoutMs) {
         throw new Error('Timed out waiting for concurrent kith commit lock (.coord/commit.lock).');
       }
