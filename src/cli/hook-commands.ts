@@ -122,6 +122,17 @@ export function hasKithIdentity(flags: Record<string, string | boolean>): boolea
     || Boolean(process.env.KITH_AGENT_ID) || Boolean(process.env.KITH_SESSION_TOKEN);
 }
 
+function blockUncheckedPre(flags: Record<string, string | boolean>, err: unknown): void {
+  const detail = err instanceof Error ? err.message : String(err);
+  const denyMsg = presentHookMessage(`[kith] Could not check this edit, so it was blocked: ${detail}`);
+  if (flags.client === 'cursor') {
+    console.log(JSON.stringify({ permission: 'deny', user_message: denyMsg, agent_message: denyMsg }));
+  } else {
+    console.error(denyMsg);
+  }
+  process.exitCode = 2;
+}
+
 /** Allow without touching shared state, in the output shape the calling client expects. */
 export function passThroughHook(phase: string | undefined, client: string | boolean | undefined): void {
   if (client === 'cursor') {
@@ -433,8 +444,9 @@ function handleAutoHook(subCmd: string, flags: Record<string, string | boolean>)
   }
 
   ensureMachineLocalExclude(layout);
-  const autoEngine = new KithEngine(layout.checkoutRoot);
+  let autoEngine: KithEngine | undefined;
   try {
+    autoEngine = new KithEngine(layout.checkoutRoot);
     let promoted: { agentId: string; sessionToken: string; newlyJoined: boolean };
     try {
       promoted = promoteAutoSession(home, autoEngine, {
@@ -489,8 +501,16 @@ function handleAutoHook(subCmd: string, flags: Record<string, string | boolean>)
         ? `[kith] ${Math.max(peers.length, 2)} sessions active in ${path.basename(layout.checkoutRoot)}; auto-enforcing file locks and contract alerts.`
         : undefined,
     });
+  } catch (err) {
+    // Enforcement was required (state exists, or a second session is present). A pre-hook
+    // that cannot finish the check must not allow the edit.
+    if (subCmd === 'pre') {
+      blockUncheckedPre(flags, err);
+      return;
+    }
+    throw err;
   } finally {
-    autoEngine.close();
+    autoEngine?.close();
   }
 }
 
