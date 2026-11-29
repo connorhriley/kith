@@ -51,6 +51,7 @@ export function formatGcHuman(report: GcReport): string {
     `  Removed worktrees:     ${report.removedWorktrees.length}${report.deletedBranches.length ? ` (${report.deletedBranches.length} branches)` : ''}`,
     `  Pruned expired locks:  ${report.prunedExpiredLocks}`,
     `  Pruned stale records:  ${report.prunedOperations} ops, ${report.prunedDoneTasks} tasks, ${report.prunedOldEvents} events, ${report.prunedDeadAgents} agents, ${report.prunedArtifacts} files`,
+    `  Restored shared refs:  ${report.recoveredRefUpdates}`,
   ];
   if (report.warning) lines.push(`  Warning: ${report.warning}`);
   if (report.preservedWorktrees.length) {

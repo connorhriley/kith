@@ -505,13 +505,63 @@ function listLeases(coordDir: string): PendingFile[] {
       try { fs.unlinkSync(file); } catch { /* ignore */ }
       continue;
     }
-    if (parsed.expiresAt <= now) {
-      try { fs.unlinkSync(file); } catch { /* ignore */ }
-      continue;
-    }
+    if (parsed.expiresAt <= now) continue;
     pending.push(parsed);
   }
   return pending;
+}
+
+export interface AbandonedRefRecovery {
+  reverted: Array<{ agentId: string; ref: string; from: string; to: string }>;
+  failed: Array<{ agentId: string; ref: string; reason: string }>;
+  cleared: number;
+}
+
+/**
+ * Apply compare-and-swap reverts for shared-checkout update-ref guards whose
+ * verification window has ended. Unexpired guards are left for the post hook.
+ * A guard that git cannot read is kept for the next startup, doctor, or gc.
+ */
+export function recoverAbandonedRefGuards(coordDir: string): AbandonedRefRecovery {
+  const result: AbandonedRefRecovery = { reverted: [], failed: [], cleared: 0 };
+  const dir = path.join(coordDir, 'ref-guards');
+  let names: string[] = [];
+  try { names = fs.readdirSync(dir); } catch { return result; }
+  const now = Date.now();
+  for (const name of names) {
+    if (!name.endsWith('.json')) continue;
+    const file = path.join(dir, name);
+    let parsed: PendingFile | null = null;
+    try { parsed = JSON.parse(fs.readFileSync(file, 'utf8')) as PendingFile; } catch { parsed = null; }
+    if (!parsed || typeof parsed.agentId !== 'string' || !Array.isArray(parsed.updates) || typeof parsed.expiresAt !== 'number') {
+      try { fs.unlinkSync(file); } catch { /* ignore */ }
+      continue;
+    }
+    if (parsed.expiresAt > now) continue;
+    let keep = false;
+    for (const update of parsed.updates) {
+      if (!isSafeHeadRef(update.ref) || !isFullSha(update.old)) {
+        result.failed.push({ agentId: parsed.agentId, ref: String(update.ref), reason: 'unreadable record' });
+        continue;
+      }
+      const current = readCommitRef(update.dir, update.ref);
+      if (!current) {
+        keep = true;
+        result.failed.push({ agentId: parsed.agentId, ref: update.ref, reason: 'ref could not be read' });
+        continue;
+      }
+      if (current === update.old) continue;
+      if (revertRef(update, current)) {
+        result.reverted.push({ agentId: parsed.agentId, ref: update.ref, from: current, to: update.old });
+      } else {
+        result.failed.push({ agentId: parsed.agentId, ref: update.ref, reason: 'compare-and-swap lost' });
+      }
+    }
+    if (!keep) {
+      try { fs.unlinkSync(file); result.cleared += 1; } catch { /* retry next startup */ }
+    }
+  }
+  return result;
 }
 
 function extractCommitMessage(command: string): string | null {
