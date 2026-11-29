@@ -86,6 +86,23 @@ it('defers to kith install and kith init hooks, and otherwise runs npx kith-coor
   expect(shouldDefer('pre', env)).toBe(true);
   expect(shouldDefer('session-start', env)).toBe(false);
 
+  fs.writeFileSync(path.join(home, '.claude/settings.json'), JSON.stringify({
+    hooks: {
+      PreToolUse: [{ hooks: [{ type: 'command', command: 'echo hook pre' }] }],
+      PostToolUse: [{ hooks: [{ type: 'command', command: 'kith hook post --auto' }] }],
+    },
+  }));
+  expect(shouldDefer('pre', env)).toBe(false);
+  const mixed = await runHook({
+    phase: 'pre',
+    env,
+    stdin: Buffer.from('{}'),
+    spawnImpl: async () => ({ code: 0, deferred: false }),
+  });
+  expect(mixed).toEqual({ code: 0, deferred: false });
+  fs.writeFileSync(path.join(home, '.claude/settings.json'), 'not json, but mentions kith hook pre');
+  expect(shouldDefer('pre', env)).toBe(false);
+
   fs.writeFileSync(path.join(home, '.claude/settings.json'), '{}\n');
   fs.mkdirSync(path.join(project, '.claude'), { recursive: true });
   fs.writeFileSync(path.join(project, '.claude/settings.json'), JSON.stringify({
