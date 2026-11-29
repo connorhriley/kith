@@ -356,6 +356,7 @@ export class LockEngine {
     const now = Date.now();
 
     const activeLocks = this.locksVisibleFor([requested], now);
+    const ownedTokens: number[] = [];
 
     for (const lock of activeLocks) {
       if (this.overlapsExisting(requested, lock.pattern)) {
@@ -374,10 +375,13 @@ export class LockEngine {
             conflictingLock: lock,
             ownerIntent: activeTask?.intent_summary ?? lock.reason ?? null,
           };
-        } else if (params.fencingToken !== undefined) {
-          this.fencing.verifyFencingToken(normPath, params.fencingToken, lock.fencing_token);
         }
+        ownedTokens.push(lock.fencing_token);
       }
+    }
+
+    if (params.fencingToken !== undefined && ownedTokens.length) {
+      this.fencing.verifyFencingToken(normPath, params.fencingToken, Math.max(...ownedTokens));
     }
 
     return { allowed: true };
