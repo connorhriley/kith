@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- README first screen. The opening names the collision (the same file, a port, competing installs, and `git add -A`), then the pitch and the install line, then the demo. The header tagline is file ownership, and the Glama score badge links to the listing. `plugins/kith/README.md` describes the Claude Code plugin for the plugin directory.
+
 ## 0.2.0 — 2026-11-23
 
 - Worktree adoption. Kith can register a linked worktree an agent is already using, instead of creating one under `.coord/worktrees`. Claude Code `--worktree`, `EnterWorktree`, and subagent `isolation: worktree` checkouts live at `.claude/worktrees/<name>` (branch `worktree-<name>` by default). A joined hook adopts that checkout when its `cwd` is unambiguously that worktree, including the Claude Code plugin command `kith hook pre|post --client claude --auto`. `kith adopt [path]`, `kith worktree adopt [path]`, `kith begin --adopt [path]`, MCP `kith_adopt_worktree`, and `adoptWorktree` / `worktreePath` on begin and claim do the same for any `git worktree list` entry. Provenance is stored in an optional `worktree_registrations` table (`created` / `adopted`, source `kith`, `claude-code`, or `external`). Older binaries ignore the table. A dirty tree is left as it is. A detached HEAD can take `kith commit` and is refused at integration until a branch is checked out. A branch checked out in another worktree is refused for both `kith commit` and integration. An adopted branch that is unique still integrates only through the existing merge train and verification command. `kith gc` never deletes or prunes a worktree Kith did not create. `kith worktree remove` refuses an adopted directory unless `--delete-adopted` is passed, and that still refuses a dirty tree. `kith status` and `kith doctor` name adopted worktrees. The full MCP list adds `kith_adopt_worktree` (18 tools). Compact `kith_work` accepts `action: "adopt"`.
