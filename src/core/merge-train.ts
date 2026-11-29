@@ -290,10 +290,17 @@ export class SpeculativeMergeTrain {
     return execFileSync('git', ['rev-parse', 'HEAD'], { cwd, encoding: 'utf8' }).trim();
   }
 
-  private gitBranch(cwd: string): string {
-    return execFileSync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
-      cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
+  private gitBranch(cwd: string): string | null {
+    try {
+      const branch = execFileSync('git', ['symbolic-ref', '--quiet', '--short', 'HEAD'], {
+        cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+      }).trim();
+      return branch || null;
+    } catch (error) {
+      // Detached HEAD exits 1. A missing git directory or a killed command still surfaces.
+      if ((error as { status?: number }).status === 1) return null;
+      throw error;
+    }
   }
 
   /** Paths with uncommitted changes in the target checkout. Untracked directories end in `/`. Kith's own state is excluded. */
