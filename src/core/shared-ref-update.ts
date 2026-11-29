@@ -30,7 +30,10 @@ import {
  */
 
 const LEASE_MS = 30_000;
-const GIT_PREFIX = String.raw`\bgit(?:\s+(?:-C|-c|--git-dir|--work-tree)(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s;&|]+)|\s+--(?:no-pager|literal-pathspecs|no-optional-locks))*\s+`;
+// Globals the parser understands, plus any other short or long option, so
+// `git -p`, `git.exe`, and `git --namespace=` still reach the fail-closed check.
+const GIT_GLOBAL = String.raw`(?:\s+(?:-C(?:=|\s*)(?:"[^"]*"|'[^']*'|[^\s;&|]+)|(?:-c|--git-dir|--work-tree)(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s;&|]+)|--[A-Za-z0-9][\w.-]*(?:=(?:"[^"]*"|'[^']*'|[^\s;&|]+))?|-[A-Za-z0-9]+))`;
+const GIT_PREFIX = String.raw`\bgit(?:\.exe)?${GIT_GLOBAL}*\s+`;
 export const DESTRUCTIVE_SHARED_REFS = new RegExp(GIT_PREFIX + String.raw`(?:update-ref|symbolic-ref|worktree\s+(?:remove|prune)|branch\s+(?:-[dDmMfF]|--(?:delete|move|force)))\b`);
 export const DESTRUCTIVE_SHARED_TREE = new RegExp(GIT_PREFIX + String.raw`(?:reset|clean|checkout|restore|switch|stash|merge|rebase|pull|cherry-pick|revert|am)\b`);
 
@@ -90,7 +93,7 @@ interface PendingFile {
 export function commandMovesSharedCheckout(command: string): boolean {
   return DESTRUCTIVE_SHARED_REFS.test(command)
     || DESTRUCTIVE_SHARED_TREE.test(command)
-    || /\bgit(?:\s+\S+)*?\s+commit(?![\w-])/.test(command);
+    || new RegExp(GIT_PREFIX + String.raw`commit(?![\w-])`).test(command);
 }
 
 export function firewallReason(suggestion: string, specific?: string): string {

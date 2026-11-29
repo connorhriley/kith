@@ -7,7 +7,7 @@ import { runHookPhase } from '../src/cli/hook-commands.js';
 import { HookHandler } from '../src/cli/hook-handler.js';
 import { refUpdateResyncRoots } from '../src/core/bash-guard.js';
 import { discoverRepository } from '../src/core/repository.js';
-import { waitForSharedRefLease } from '../src/core/shared-ref-update.js';
+import { commandMovesSharedCheckout, waitForSharedRefLease } from '../src/core/shared-ref-update.js';
 import { KithEngine } from '../src/index.js';
 
 const q = (value: string) => `'${value.replaceAll("'", `'\\''`)}'`;
@@ -141,6 +141,19 @@ describe('Bash firewall owned ref updates', () => {
     expect(safety('git reset --hard').safe).toBe(false);
     expect(safety('git symbolic-ref -q --short HEAD').safe).toBe(true);
     expect(safety('git status --short').safe).toBe(true);
+    for (const command of [
+      'git -p reset --hard',
+      'git --paginate reset --hard',
+      'git --namespace=hidden reset --hard',
+      'git.exe reset --hard',
+      'git.exe update-ref HEAD deadbeef cafebabe',
+      'git -C/tmp reset --hard',
+    ]) {
+      expect(safety(command).safe, command).toBe(false);
+    }
+    expect(commandMovesSharedCheckout('git -p commit -m "rewrite"')).toBe(true);
+    expect(commandMovesSharedCheckout('git.exe commit -m "rewrite"')).toBe(true);
+    expect(commandMovesSharedCheckout('echo commit only')).toBe(false);
   });
 
   it('blocks the caller when another active agent shares the branch or the worktree', () => {
