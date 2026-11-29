@@ -46,7 +46,10 @@ process.once('message', (message: { command: string | string[]; cwd: string; mut
   if (started || shuttingDown) return;
   started = true;
   let finished = false;
-  const env = { ...process.env, ...message.env, ...(message.mutexName === 'package-install' ? { KITH_PACKAGE_INSTALL_GUARDED: '1' } : {}) };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...message.env, ...(message.mutexName === 'package-install' ? { KITH_PACKAGE_INSTALL_GUARDED: '1' } : {}) };
+  const supplied = message.env ?? {};
+  if (!Object.prototype.hasOwnProperty.call(supplied, 'KITH_SESSION_TOKEN')) delete env.KITH_SESSION_TOKEN;
+  if (!Object.prototype.hasOwnProperty.call(supplied, 'KITH_AGENT_ID')) delete env.KITH_AGENT_ID;
   child = Array.isArray(message.command)
     ? spawn(message.command[0], message.command.slice(1), { cwd: message.cwd, env, stdio: ['ignore', 'inherit', 'inherit'] })
     : spawn(message.command, { cwd: message.cwd, env, stdio: ['ignore', 'inherit', 'inherit'], shell: true });
