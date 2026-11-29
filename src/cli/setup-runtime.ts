@@ -5,15 +5,36 @@ import {KITH_VERSION} from '../version.js';
 import {physicalPath} from '../core/repository.js';
 import {installedCliPath} from './runtime.js';
 
+/** CLI bundle plus the chunks it imports, and the supervised worker it forks. */
+function bundledRuntimeFiles(cli: string, dist: string): Map<string, Buffer> {
+  const packageRoot = path.resolve(dist, '..');
+  const payload = new Map<string, Buffer>();
+  const queue = [cli, path.join(dist, 'command-worker.js')];
+  const seen = new Set<string>();
+  while (queue.length) {
+    const resolved = path.resolve(queue.pop()!);
+    if (seen.has(resolved)) continue;
+    seen.add(resolved);
+    const bytes = fs.readFileSync(resolved);
+    const rel = path.relative(packageRoot, resolved).split(path.sep).join('/');
+    if (!rel.startsWith('dist/') || rel.includes('..')) throw new Error(`Refusing to retain a runtime file outside dist: ${rel}`);
+    payload.set(rel, bytes);
+    for (const match of bytes.toString('utf8').matchAll(/(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g)) {
+      const spec = match[1];
+      if (!spec) continue;
+      const next = path.resolve(path.dirname(resolved), spec.endsWith('.js') ? spec : `${spec}.js`);
+      queue.push(next);
+    }
+  }
+  return payload;
+}
+
 /** Content-addressed, atomic copy of the bundled runtime. Never replace a running installation. */
 export function setupRuntime(home: string, dryRun = false): string {
   const cli = installedCliPath(), dist = path.resolve(path.dirname(cli), '..');
   const root = path.resolve(dist, '..');
-  const payload = new Map<string, Buffer>([
-    ['dist/cli/index.js', fs.readFileSync(cli)],
-    ['dist/command-worker.js', fs.readFileSync(path.join(dist, 'command-worker.js'))],
-    ['package.json', Buffer.from(JSON.stringify({name: 'kith-coord', version: KITH_VERSION, type: 'module'}))],
-  ]);
+  const payload = bundledRuntimeFiles(cli, dist);
+  payload.set('package.json', Buffer.from(JSON.stringify({name: 'kith-coord', version: KITH_VERSION, type: 'module'})));
   for (const name of ['bin/kith-menubar', 'LICENSE', 'dist/THIRD_PARTY_NOTICES.txt']) {
     const file = path.join(root, name);
     if (fs.existsSync(file)) payload.set(name, fs.readFileSync(file));

@@ -9,7 +9,6 @@ import { gcCoordination } from '../core/gc.js';
 import { parseWorkflowMode } from '../core/mode.js';
 import { readBrief, readCoordinationState, recoveryReport } from '../core/observation.js';
 import { discoverChildRepositories, discoverRepository, physicalPath } from '../core/repository.js';
-import { runKithMcpStdioServer } from '../mcp/server.js';
 import { clearAutoSession, listRepoPresence, resolveHomeDir } from './auto-session.js';
 import { bootoutHostAutostart } from './autostart.js';
 import { runEngineCommand } from './coord-commands.js';
@@ -121,6 +120,7 @@ async function main(): Promise<void> {
 
   if (cmd === 'mcp') {
     const compact = flags.compact ? true : flags.full ? false : undefined;
+    const { runKithMcpStdioServer } = await import('../mcp/server.js');
     await runKithMcpStdioServer(repoRoot, typeof flags.repo === 'string', { compact });
     return;
   }

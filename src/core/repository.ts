@@ -48,27 +48,37 @@ export function repositoryFile(root: string, file: string): string {
   return path.relative(canonicalRoot, target).split(path.sep).join('/');
 }
 
+const discoveryCache = new Map<string, RepositoryLayout>();
+
 /** Git's common directory identifies shared coordination; Git operations stay in this checkout. */
 export function discoverRepository(input: string): RepositoryLayout {
   const directory = fs.realpathSync.native(input);
+  const cacheKey = `${process.env.GIT_DIR ?? ''}\0${process.env.GIT_WORK_TREE ?? ''}\0${directory}`;
+  const cached = discoveryCache.get(cacheKey);
+  if (cached) return cached;
   if (directory === path.parse(directory).root) {
     throw new Error('Cannot coordinate a filesystem root; select an explicit project with --repo.');
   }
   if (!fs.statSync(directory).isDirectory()) throw new Error(`Not a directory: ${input}`);
-  const git = (...args: string[]) => execFileSync('git', ['rev-parse', ...args], {
-    cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
-  }).replace(/\r?\n$/, '');
   try {
-    const checkoutRoot = fs.realpathSync(git('--show-toplevel'));
+    const lines = execFileSync('git', [
+      'rev-parse', '--path-format=absolute', '--show-toplevel', '--git-common-dir', '--absolute-git-dir',
+    ], {
+      cwd: directory, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'],
+    }).split(/\r?\n/).filter(Boolean);
+    if (lines.length < 3) throw new Error('git rev-parse returned an incomplete repository layout');
+    const checkoutRoot = fs.realpathSync(lines[0]!);
     if (!isWithin(checkoutRoot, directory)) throw new Error('Git routing environment selects a different checkout');
-    const commonGitDir = fs.realpathSync(git('--path-format=absolute', '--git-common-dir'));
-    const isLinkedWorktree = fs.realpathSync(git('--absolute-git-dir')) !== commonGitDir;
+    const commonGitDir = fs.realpathSync(lines[1]!);
+    const isLinkedWorktree = fs.realpathSync(lines[2]!) !== commonGitDir;
     // Preserve the existing main-checkout .coord location for ordinary repositories.
     // Separate Git directories use their own shared state, independent of checkout location.
     const coordDir = path.basename(commonGitDir) === '.git'
       ? path.join(path.dirname(commonGitDir), '.coord')
       : path.join(commonGitDir, 'kith');
-    return { checkoutRoot, commonGitDir, coordDir, isLinkedWorktree };
+    const layout = { checkoutRoot, commonGitDir, coordDir, isLinkedWorktree };
+    discoveryCache.set(cacheKey, layout);
+    return layout;
   } catch (error) {
     // Never silently create an independent coordinator inside a broken/unavailable Git repo.
     const markerExists = (file: string) => {
