@@ -5,6 +5,7 @@ import path from 'node:path';
 import { CoordDatabase } from './db.js';
 import { captureAbandoned } from './handoff-store.js';
 import { ignoredPaths } from './git-ignore.js';
+import { scopeSegments, scopesOverlap } from './glob.js';
 
 export interface AgentRecord {
   id: string;
@@ -120,9 +121,30 @@ export class FencingAndAgentManager {
         return false;
       }
     }
+    if (process.platform === 'linux') {
+      const state = this.linuxProcessState(pid);
+      // An unreaped zombie still answers kill(pid, 0) and keeps its start time.
+      if (state === 'Z' || state === 'X') {
+        this.confirmedStarts.delete(pid);
+        return false;
+      }
+    }
     const cached = this.confirmedStarts.get(pid);
     if (cached?.start === expectedStartTime) {
-      this.scheduleStartRecheck(pid);
+      if (process.platform === 'darwin') {
+        this.scheduleStartRecheck(pid);
+        return true;
+      }
+      // A synchronous recheck has to observe a reused pid. Returning the cached
+      // answer after storing a different start time kept the old claim alive.
+      if (Date.now() - cached.at >= 250) {
+        const start = this.getProcessStartTime(pid);
+        if (start && start !== expectedStartTime) {
+          this.confirmedStarts.delete(pid);
+          return false;
+        }
+        if (start) this.rememberStart(pid, start);
+      }
       return true;
     }
     const current = this.getProcessStartTime(pid);
@@ -131,6 +153,16 @@ export class FencingAndAgentManager {
     if (current === expectedStartTime) return true;
     this.confirmedStarts.delete(pid);
     return false;
+  }
+
+  private static linuxProcessState(pid: number): string | null {
+    try {
+      const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const state = stat.slice(stat.lastIndexOf(')') + 2).trimStart().split(' ')[0];
+      return state || null;
+    } catch {
+      return null;
+    }
   }
 
   private static rememberStart(pid: number, start: string): string {
@@ -234,8 +266,13 @@ export class FencingAndAgentManager {
       if (!agentId.startsWith('auto-')) {
         throw new SessionOwnershipError(agentId);
       }
-      const extended = now + 30 * 60 * 1000;
-      this.coordDb.db.prepare('UPDATE agents SET last_heartbeat_at=?, lease_expires_at=? WHERE id=?').run(now, extended, agentId);
+      this.coordDb.withTransaction(() => {
+        const current = this.getAgent(agentId);
+        if (!current || current.status !== 'active' || current.lease_expires_at > Date.now()) return;
+        const extended = Date.now() + 30 * 60 * 1000;
+        this.coordDb.db.prepare('UPDATE agents SET last_heartbeat_at=?, lease_expires_at=? WHERE id=?').run(Date.now(), extended, agentId);
+        this.extendOwnedClaims(agentId, current.lease_expires_at, extended);
+      });
     }
     return session.epoch;
   }
@@ -248,15 +285,12 @@ export class FencingAndAgentManager {
   public heartbeat(agentId: string, leaseDurationMs = FencingAndAgentManager.DEFAULT_LEASE_MS): AgentRecord {
     const lease = FencingAndAgentManager.validateLease(leaseDurationMs);
     return this.coordDb.withTransaction(() => {
+      const previousLease = this.getAgent(agentId)?.lease_expires_at ?? 0;
       this.assertSession(agentId);
       const now = Date.now();
       const expires = now + lease;
       this.coordDb.db.prepare('UPDATE agents SET last_heartbeat_at=?, lease_expires_at=? WHERE id=?').run(now, expires, agentId);
-      this.coordDb.db.prepare('UPDATE locks SET expires_at=MAX(expires_at, ?) WHERE owner_agent_id=? AND expires_at>?')
-        .run(expires, agentId, now);
-      // Mutex renewal requires its exact acquisition token, not just a session heartbeat.
-      this.coordDb.db.prepare("UPDATE resources SET expires_at=MAX(expires_at, ?) WHERE type='port' AND owner_agent_id=? AND expires_at>?")
-        .run(expires, agentId, now);
+      this.extendOwnedClaims(agentId, previousLease, expires);
       return this.getAgent(agentId)!;
     });
   }
@@ -325,15 +359,49 @@ export class FencingAndAgentManager {
     return { conflicts: conflicts.length, locks: locks.length };
   }
 
+  /**
+   * Push this session's claims out to `newExpiry`. A lock or port that already expired
+   * while the session lease was still valid stays expired. One that lapsed together with
+   * the session is renewed only when nobody else holds it now.
+   */
+  private extendOwnedClaims(agentId: string, previousLease: number, newExpiry: number): void {
+    const now = Date.now();
+    const mine = this.coordDb.db.prepare(
+      'SELECT id, pattern, mode, expires_at FROM locks WHERE owner_agent_id=?'
+    ).all(agentId) as Array<{ id: string; pattern: string; mode: string; expires_at: number }>;
+    const others = mine.some((lock) => lock.expires_at <= now)
+      ? this.coordDb.db.prepare(
+        'SELECT pattern, mode FROM locks WHERE owner_agent_id != ? AND expires_at > ?'
+      ).all(agentId, now) as Array<{ pattern: string; mode: string }>
+      : [];
+    const renewLock = this.coordDb.db.prepare('UPDATE locks SET expires_at=MAX(expires_at, ?) WHERE id=?');
+    for (const lock of mine) {
+      const active = lock.expires_at > now;
+      if (!active && lock.expires_at < previousLease) continue;
+      if (!active && others.some((other) => {
+        if (lock.mode === 'shared' && other.mode === 'shared') return false;
+        return claimPatternsOverlap(lock.pattern, other.pattern);
+      })) continue;
+      renewLock.run(newExpiry, lock.id);
+    }
+    const ports = this.coordDb.db.prepare(
+      "SELECT id, value, expires_at FROM resources WHERE type='port' AND owner_agent_id=?"
+    ).all(agentId) as Array<{ id: string; value: string; expires_at: number }>;
+    const portTaken = this.coordDb.db.prepare(
+      "SELECT 1 AS taken FROM resources WHERE type='port' AND value=? AND owner_agent_id!=? AND expires_at>? LIMIT 1"
+    );
+    const renewPort = this.coordDb.db.prepare('UPDATE resources SET expires_at=MAX(expires_at, ?) WHERE id=?');
+    for (const port of ports) {
+      const active = port.expires_at > now;
+      if (!active && port.expires_at < previousLease) continue;
+      if (!active && portTaken.get(port.value, agentId, now)) continue;
+      renewPort.run(newExpiry, port.id);
+    }
+  }
+
   public reapDeadAgents(): string[] {
     try { this.purgeIgnoredClaims(); } catch { /* Housekeeping must never block a session. */ }
     const now = Date.now();
-    // A peer silent for this long, or past its lease, must not keep raising conflicts for others.
-    try {
-      this.coordDb.db.prepare(`DELETE FROM conflicts WHERE agent_a IN (SELECT id FROM agents WHERE last_heartbeat_at < ? OR lease_expires_at < ?)
-        OR agent_b IN (SELECT id FROM agents WHERE last_heartbeat_at < ? OR lease_expires_at < ?)`)
-        .run(now - FencingAndAgentManager.IDLE_CONFLICT_MS, now, now - FencingAndAgentManager.IDLE_CONFLICT_MS, now);
-    } catch { /* Housekeeping must never block a session. */ }
     const agents = this.coordDb.db.prepare("SELECT * FROM agents WHERE status='active'").all() as unknown as AgentRecord[];
     const liveness = new Map<string, boolean>();
     const toExtend: string[] = [];
@@ -355,11 +423,20 @@ export class FencingAndAgentManager {
       const nextExpiry = now + 30 * 60 * 1000;
       this.coordDb.withTransaction(() => {
         for (const id of toExtend) {
+          const current = this.getAgent(id);
+          if (!current || current.status !== 'active') continue;
           this.coordDb.db.prepare("UPDATE agents SET lease_expires_at=? WHERE id=? AND status='active'").run(nextExpiry, id);
-          this.coordDb.db.prepare('UPDATE locks SET expires_at=MAX(expires_at, ?) WHERE owner_agent_id=?').run(nextExpiry, id);
+          this.extendOwnedClaims(id, current.lease_expires_at, nextExpiry);
         }
       });
     }
+    // Drop overlap warnings for peers that are actually gone. A live auto-session whose
+    // lease just lapsed is extended above and must keep the conflicts it still owns.
+    try {
+      this.coordDb.db.prepare(`DELETE FROM conflicts WHERE agent_a IN (SELECT id FROM agents WHERE last_heartbeat_at < ? OR lease_expires_at < ?)
+        OR agent_b IN (SELECT id FROM agents WHERE last_heartbeat_at < ? OR lease_expires_at < ?)`)
+        .run(now - FencingAndAgentManager.IDLE_CONFLICT_MS, now, now - FencingAndAgentManager.IDLE_CONFLICT_MS, now);
+    } catch { /* Housekeeping must never block a session. */ }
     if (!candidates.length) return [];
     return this.coordDb.withTransaction(() => {
       const reaped: string[] = [];
@@ -435,4 +512,28 @@ export class FencingAndAgentManager {
   }
 
   private hash(token: string): string { return crypto.createHash('sha256').update(token).digest('hex'); }
+}
+
+/** Same overlap rule as lock acquisition, inlined so fencing does not import the lock engine. */
+function claimPatternsOverlap(rawA: string, rawB: string): boolean {
+  const decode = (value: string) => {
+    if (value.startsWith('symbol:')) {
+      const match = /^symbol:(.+)#([A-Za-z_$][A-Za-z0-9_$]*)$/.exec(value);
+      if (!match) throw new Error('Invalid symbol scope');
+      scopeSegments(match[1], true);
+      return { file: match[1], symbol: match[2], literal: true };
+    }
+    const literal = value.startsWith('file:');
+    const file = literal ? value.slice(5) : value;
+    scopeSegments(file, literal);
+    return { file, symbol: null as string | null, literal };
+  };
+  try {
+    const a = decode(rawA);
+    const b = decode(rawB);
+    if (a.symbol && b.symbol) return a.file === b.file && a.symbol === b.symbol;
+    return scopesOverlap(a.file, b.file, a.literal, b.literal);
+  } catch {
+    return true;
+  }
 }
