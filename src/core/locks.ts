@@ -140,7 +140,7 @@ export class LockEngine {
       try { entries = fs.readdirSync(dir, { withFileTypes: true }); }
       catch (error) { if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue; return true; }
       for (const entry of entries) {
-        if (--budget < 0) return false;
+        if (--budget < 0) return true;
         if (entry.isDirectory() && skipHeavyDirs.has(entry.name) && !segments.includes(entry.name)) continue;
         const file = relative ? relative + '/' + entry.name : entry.name;
         if (entry.isSymbolicLink()) {
