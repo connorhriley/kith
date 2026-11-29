@@ -1,4 +1,4 @@
-import { discoverRepository, physicalPath } from './repository.js';
+import { discoverRepository, isWithin, physicalPath } from './repository.js';
 import { execFileSync, execSync } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -348,24 +348,29 @@ export class SpeculativeMergeTrain {
 
   private cleanupStageWorktree(stageDir: string): void {
     if (!fs.existsSync(stageDir)) return;
+    let admin: string | null = null;
+    try {
+      const text = fs.readFileSync(path.join(stageDir, '.git'), 'utf8');
+      const match = /^gitdir:\s*(.+)\s*$/m.exec(text);
+      if (match?.[1]) admin = path.resolve(stageDir, match[1].trim());
+    } catch { /* The directory may already be gone. */ }
     try {
       execFileSync('git', ['worktree', 'remove', '--force', stageDir], {
         cwd: this.coordDb.repoRoot,
         stdio: 'ignore',
       });
-    } catch {
-      if (fs.existsSync(stageDir)) {
-        fs.rmSync(stageDir, { recursive: true, force: true });
-      }
-      try {
-        execFileSync('git', ['worktree', 'prune'], {
-          cwd: this.coordDb.repoRoot,
-          stdio: 'ignore',
-        });
-      } catch {
-        // Ignore
-      }
-    }
+      return;
+    } catch { /* Fall through to deleting only this directory and its own git metadata. */ }
+    fs.rmSync(stageDir, { recursive: true, force: true });
+    if (!admin) return;
+    try {
+      const layout = discoverRepository(this.coordDb.repoRoot);
+      if (!layout.commonGitDir) return;
+      const adminPath = physicalPath(admin);
+      const worktreesAdmin = physicalPath(path.join(layout.commonGitDir, 'worktrees'));
+      // Never `git worktree prune`: that drops metadata for every missing worktree, including ones this merge did not create.
+      if (isWithin(worktreesAdmin, adminPath) && adminPath !== worktreesAdmin) fs.rmSync(adminPath, { recursive: true, force: true });
+    } catch { /* Leave metadata in place rather than pruning every worktree. */ }
   }
 
   public getEntry(id: string): MergeTrainEntry | null {

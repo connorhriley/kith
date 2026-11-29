@@ -3,6 +3,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { discoverRepository, isWithin, physicalPath } from './repository.js';
 import { KithEngine } from './engine.js';
+import type { ListedWorktree } from './worktree-adopt.js';
 
 export interface GcOptions {
   dryRun?: boolean;
@@ -32,6 +33,8 @@ export interface GcReport {
   prunedOldEvents: number;
   prunedDeadAgents: number;
   prunedArtifacts: number;
+  /** Set when Git could not list worktrees, so no worktree directory was removed. */
+  warning?: string;
 }
 
 function gitStatusDirty(dir: string): boolean {
@@ -224,8 +227,15 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
     );
     if (fs.existsSync(worktreesDir)) {
       // Do not `git worktree prune`: that drops metadata for every missing worktree, including ones Kith did not create.
-      const listed = engine.worktrees.listWorktrees();
-      for (const wt of listed) {
+      // A failed `git worktree list` is not an empty list. Deleting every directory under `.coord/worktrees` in that case removes dirty work.
+      let listed: ListedWorktree[] | null = null;
+      try {
+        listed = engine.worktrees.listWorktrees();
+      } catch (error) {
+        report.ok = false;
+        report.warning = error instanceof Error ? error.message : 'Cannot list Git worktrees.';
+      }
+      for (const wt of listed ?? []) {
         const wtPath = physicalPath(wt.path);
         if (!isWithin(worktreesDir, wtPath) || wtPath === worktreesDir) continue;
         if (adoptedPaths.has(wtPath)) {
@@ -261,12 +271,22 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
         }
       }
 
-      const remaining = new Set(engine.worktrees.listWorktrees().map(w => physicalPath(w.path)));
-      for (const entry of fs.readdirSync(worktreesDir)) {
-        const orphan = physicalPath(path.join(worktreesDir, entry));
-        if (remaining.has(orphan) || activeWorktreePaths.has(orphan) || adoptedPaths.has(orphan) || (!force && handoffWorktrees.has(orphan))) continue;
-        report.removedWorktrees.push(orphan);
-        if (!dryRun) fs.rmSync(orphan, { recursive: true, force: true });
+      let remaining: Set<string> | null = null;
+      if (listed) {
+        try {
+          remaining = new Set(engine.worktrees.listWorktrees().map(w => physicalPath(w.path)));
+        } catch (error) {
+          report.ok = false;
+          report.warning = error instanceof Error ? error.message : 'Cannot list Git worktrees.';
+        }
+      }
+      if (remaining) {
+        for (const entry of fs.readdirSync(worktreesDir)) {
+          const orphan = physicalPath(path.join(worktreesDir, entry));
+          if (remaining.has(orphan) || activeWorktreePaths.has(orphan) || adoptedPaths.has(orphan) || (!force && handoffWorktrees.has(orphan))) continue;
+          report.removedWorktrees.push(orphan);
+          if (!dryRun) fs.rmSync(orphan, { recursive: true, force: true });
+        }
       }
     }
 

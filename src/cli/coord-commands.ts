@@ -5,7 +5,7 @@ import { AGENT_HANDOFF_KINDS, handoffBlock, type WriteHandoffParams } from '../c
 import { parseWorkflowMode, WORKFLOW_MODES } from '../core/mode.js';
 import { extractRecentAgentFiles } from '../core/observation.js';
 import { listRepoPresence, resolveHomeDir } from './auto-session.js';
-import { primaryCheckoutOf } from '../core/worktree-adopt.js';
+import { primaryCheckoutOf, WorktreeListError } from '../core/worktree-adopt.js';
 import { interruptible } from './flags.js';
 import { formatStatusHuman, formatTasksHuman, shouldUseHumanOutput } from './format.js';
 
@@ -50,7 +50,10 @@ export async function runEngineCommand(params: {
     || (flags.adopt !== undefined && (cmd === 'begin' || (cmd === 'task' && subCmd === 'claim')));
   let root = repoRoot;
   if (adopting && typeof flags.repo !== 'string') {
-    try { root = primaryCheckoutOf(repoRoot); } catch { /* Keep the selected checkout when it is not a linked worktree. */ }
+    try { root = primaryCheckoutOf(repoRoot); } catch (error) {
+      if (error instanceof WorktreeListError) throw error;
+      /* Keep the selected checkout when it is not a linked worktree. */
+    }
   }
   const engine = new KithEngine(root);
   const agentId = String(flags.agent ?? process.env.KITH_AGENT_ID ?? `cli-${process.pid}`);
