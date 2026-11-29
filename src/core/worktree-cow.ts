@@ -22,6 +22,25 @@ import {
   type WorktreeRegistration,
 } from './worktree-adopt.js';
 
+/** Copy a dependency directory so the destination cannot add, remove, or rewrite the source tree. */
+export function cloneDirectoryIsolated(srcDir: string, destDir: string): 'apfs-cow' | 'reflink-cow' | 'copy' {
+  const cowTimeoutMs = Number(process.env.KITH_COW_TIMEOUT_MS) || 60_000;
+  if (process.platform === 'darwin') {
+    try {
+      execFileSync('cp', ['-cR', srcDir, destDir], { stdio: 'ignore', timeout: cowTimeoutMs });
+      return 'apfs-cow';
+    } catch { /* Volume is not APFS. */ }
+  } else if (process.platform === 'linux') {
+    try {
+      execFileSync('cp', ['--reflink=always', '-R', srcDir, destDir], { stdio: 'ignore', timeout: cowTimeoutMs });
+      return 'reflink-cow';
+    } catch { /* Filesystem has no reflink. */ }
+  }
+  fs.rmSync(destDir, { recursive: true, force: true });
+  fs.cpSync(srcDir, destDir, { recursive: true, dereference: false });
+  return 'copy';
+}
+
 export interface SpawnedWorktree {
   agentId: string;
   worktreePath: string;
@@ -84,7 +103,7 @@ export class CoWWorktreeManager {
       const destDir = path.join(worktreePath, dirName);
       if (!fs.existsSync(srcDir) || fs.existsSync(destDir)) continue;
 
-      const method = this.cloneDirectoryCoW(srcDir, destDir);
+      const method = cloneDirectoryIsolated(srcDir, destDir);
       if (hydrationMethod !== 'copy') hydrationMethod = method;
       hydratedDirs.push(dirName);
     }
@@ -131,39 +150,6 @@ export class CoWWorktreeManager {
       alreadyRegistered: false,
       notes: [],
     };
-  }
-
-  private cloneDirectoryCoW(
-    srcDir: string,
-    destDir: string
-  ): 'apfs-cow' | 'reflink-cow' | 'copy' {
-    const cowTimeoutMs = Number(process.env.KITH_COW_TIMEOUT_MS) || 60_000;
-    if (process.platform === 'darwin') {
-      try {
-        execFileSync('cp', ['-cR', srcDir, destDir], {
-          stdio: 'ignore',
-          timeout: cowTimeoutMs,
-        });
-        return 'apfs-cow';
-      } catch {
-        // Fallback if volume is not APFS
-      }
-    } else if (process.platform === 'linux') {
-      try {
-        execFileSync('cp', ['--reflink=always', '-R', srcDir, destDir], {
-          stdio: 'ignore',
-          timeout: cowTimeoutMs,
-        });
-        return 'reflink-cow';
-      } catch {
-        // Fallback if filesystem does not support reflinks
-      }
-    }
-
-    // A failed clone can leave a partial destination. Copy into an independent tree.
-    fs.rmSync(destDir, { recursive: true, force: true });
-    fs.cpSync(srcDir, destDir, { recursive: true, dereference: false });
-    return 'copy';
   }
 
   public removeWorktree(agentId: string, options?: { deleteAdopted?: boolean }): boolean {
