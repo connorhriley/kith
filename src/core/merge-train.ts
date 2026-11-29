@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { FencingAndAgentManager } from './fencing.js';
 import { processLockIsStale } from './process-lock.js';
+import { redactSecrets, sessionSecrets } from './redact.js';
 import { CoordDatabase } from './db.js';
 
 export interface MergeTrainEntry {
@@ -33,6 +34,7 @@ export function runVerificationCommand(
   env: NodeJS.ProcessEnv,
   timeoutMs = Number(process.env.KITH_MERGE_VERIFY_TIMEOUT_MS) || 300_000
 ): string {
+  const redact = (text: string) => redactSecrets(text, sessionSecrets(env));
   try {
     const out = execSync(command, {
       cwd,
@@ -41,11 +43,11 @@ export function runVerificationCommand(
       stdio: ['ignore', 'pipe', 'pipe'],
       timeout: timeoutMs,
     });
-    return `Verification passed (${command}):\n${out.trim()}`.trim();
+    return redact(`Verification passed (${command}):\n${out.trim()}`).trim();
   } catch (verifyErr: unknown) {
     const stdout = (verifyErr as { stdout?: string })?.stdout ?? '';
     const stderr = (verifyErr as { stderr?: string })?.stderr ?? '';
-    const combined = `${stdout}\n${stderr}`.trim();
+    const combined = redact(`${stdout}\n${stderr}`.trim());
     throw new Error(`Speculative verification failed ('${command}'):\n${combined}`);
   }
 }

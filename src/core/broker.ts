@@ -5,6 +5,7 @@ import crypto from 'node:crypto';
 import net from 'node:net';
 import { CoordDatabase } from './db.js';
 import { FencingAndAgentManager } from './fencing.js';
+import { redactSecrets, sessionSecrets } from './redact.js';
 
 export interface ResourceRecord {
   id: string;
@@ -371,10 +372,13 @@ export class ResourceBroker {
           worker.once('error', reject);
         }), stopped]);
         if (params.signal?.aborted) failure ??= abortError();
-        if (failure) throw Object.assign(failure, { stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString() });
+        const hidden = sessionSecrets();
+        const outText = redactSecrets(Buffer.concat(stdout).toString(), hidden);
+        const errText = redactSecrets(Buffer.concat(stderr).toString(), hidden);
+        if (failure) throw Object.assign(failure, { stdout: outText, stderr: errText });
         if (!outcome) throw new Error('Command worker exited without a result');
-        if (outcome.error) throw new Error(outcome.error);
-        return { stdout: Buffer.concat(stdout).toString(), stderr: Buffer.concat(stderr).toString(), exitCode: outcome.exitCode, waitedMs };
+        if (outcome.error) throw new Error(redactSecrets(outcome.error, hidden));
+        return { stdout: outText, stderr: errText, exitCode: outcome.exitCode, waitedMs };
       } finally {
         clearInterval(interval);
         if (commandTimer) clearTimeout(commandTimer);
