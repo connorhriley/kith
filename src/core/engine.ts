@@ -34,6 +34,7 @@ import {
 } from './workspace-contracts.js';
 import { CoWWorktreeManager } from './worktree-cow.js';
 import { isKithOwnedWorktree, type WorktreeBinding } from './worktree-adopt.js';
+import { recoverAbandonedRefGuards } from './shared-ref-update.js';
 
 export interface AgentUnreadDelta {
   events: CoordEvent[];
@@ -83,6 +84,7 @@ export class KithEngine {
     try {
       if (this.fencing.hasIgnoredCleanupTargets()) this.fencing.purgeIgnoredClaims(true);
     } catch { /* Housekeeping must never fail engine startup. */ }
+    try { recoverAbandonedRefGuards(this.coordDb.coordDir); } catch { /* A missing git ref is retried by doctor and gc. */ }
   }
 
   /** The repository's workflow mode. Shared by every agent and worktree; `worktrees` unless someone chose `main`. */

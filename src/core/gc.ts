@@ -4,6 +4,7 @@ import { execFileSync } from 'node:child_process';
 import { discoverRepository, isWithin, physicalPath } from './repository.js';
 import { KithEngine } from './engine.js';
 import type { ListedWorktree } from './worktree-adopt.js';
+import { recoverAbandonedRefGuards } from './shared-ref-update.js';
 
 export interface GcOptions {
   dryRun?: boolean;
@@ -35,6 +36,7 @@ export interface GcReport {
   prunedArtifacts: number;
   /** Set when Git could not list worktrees, so no worktree directory was removed. */
   warning?: string;
+  recoveredRefUpdates: number;
 }
 
 function gitStatusDirty(dir: string): boolean {
@@ -165,6 +167,7 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
     prunedOldEvents: 0,
     prunedDeadAgents: 0,
     prunedArtifacts: 0,
+    recoveredRefUpdates: 0,
   };
 
   if (!fs.existsSync(dbPath)) {
@@ -174,6 +177,7 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
 
   const now = Date.now();
   const cutoff = now - staleDays * 24 * 60 * 60 * 1000;
+  report.recoveredRefUpdates = recoverAbandonedRefGuards(layout.coordDir).reverted.length;
   const engine = new KithEngine(layout.checkoutRoot);
   try {
     if (!dryRun) {

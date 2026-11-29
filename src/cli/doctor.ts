@@ -4,17 +4,28 @@ import os from 'node:os';
 import { execFileSync } from 'node:child_process';
 import { parse as parseToml } from 'smol-toml';
 import { branchIsCheckedOutElsewhere, listGitWorktrees } from '../core/worktree-adopt.js';
-import { isWithin, physicalPath } from '../core/repository.js';
+import { isWithin, physicalPath, discoverRepository } from '../core/repository.js';
+import { recoverAbandonedRefGuards } from '../core/shared-ref-update.js';
 import { readCoordinationState } from '../core/observation.js';
 import { launchAgentPath } from './autostart.js';
 import { claudeKithPluginStatus } from './claude-plugin.js';
 import { claudeDesktopConfigPath, runtimeVersionCheck } from './runtime-pin.js';
 
-/** Diagnostics read files and inspect a snapshot; they never initialize state, trust projects, install packages or run configured hooks. */
+/** Diagnostics read files and inspect a snapshot. The one write is reverting an abandoned shared-checkout ref guard. */
 export function doctorReport(directory=process.cwd(), home=os.homedir()) {
   const state=readCoordinationState(directory), root=state.repository.root;
   const checks: Array<{name:string;ok:boolean;detail:string}>=[];
   const check=(name:string,ok:boolean,detail:string)=>checks.push({name,ok,detail});
+  try {
+    const recovered = recoverAbandonedRefGuards(discoverRepository(directory).coordDir);
+    if (recovered.reverted.length || recovered.failed.length) {
+      const detail = [
+        ...recovered.reverted.map(item => `reverted ${item.ref} to ${item.to.slice(0, 12)}`),
+        ...recovered.failed.map(item => `could not revert ${item.ref}: ${item.reason}`),
+      ].join('; ');
+      check('shared-ref-recovery', recovered.failed.length === 0, detail);
+    }
+  } catch { /* Not a checkout, or the guard could not be read. Engine startup retries. */ }
   const [major,minor]=process.versions.node.split('.').map(Number);
   check('node',major===22 && minor>=13 || major>=24,process.version);
   check('platform',process.platform==='darwin'||process.platform==='linux',process.platform==='win32'?'Native Windows is limited to MCP coordination; supervised mutex commands and shell hooks require macOS/Linux or WSL':process.platform);
