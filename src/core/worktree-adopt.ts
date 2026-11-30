@@ -319,6 +319,14 @@ function bindingFrom(agentId: string, inspected: Inspection, started: number, al
 function writeRegistration(coord: CoordDatabase, fencing: FencingAndAgentManager, agentId: string, inspected: Inspection, already: WorktreeRegistration | null, log = true): void {
   coord.withTransaction(() => {
     fencing.assertSession(agentId);
+    const peers = coord.db.prepare(
+      "SELECT id, worktree_path FROM agents WHERE status = 'active' AND id != ? AND worktree_path IS NOT NULL"
+    ).all(agentId) as Array<{ id: string; worktree_path: string }>;
+    for (const peer of peers) {
+      let same = false;
+      try { same = physicalPath(peer.worktree_path) === inspected.checkoutRoot; } catch { same = false; }
+      if (same) throw new Error(`Worktree is already registered to active agent '${peer.id}'.`);
+    }
     coord.db.prepare(`
       INSERT INTO worktree_registrations (
         agent_id, worktree_path, provenance, source, branch, head, detached, dirty, branch_elsewhere, registered_at
@@ -366,9 +374,6 @@ export function adoptWorktree(coord: CoordDatabase, fencing: FencingAndAgentMana
   if (agent?.worktree_path && physicalPath(agent.worktree_path) !== inspected.checkoutRoot) {
     throw new Error(`This session already has a different worktree at ${agent.worktree_path}. Forget it with \`kith worktree forget\` before adopting another.`);
   }
-  const peer = fencing.listAgents(true).find(other =>
-    other.id !== params.agentId && other.worktree_path && physicalPath(other.worktree_path) === inspected.checkoutRoot);
-  if (peer) throw new Error(`Worktree is already registered to active agent '${peer.id}'.`);
   const already = readRegistration(coord, params.agentId);
   const same = Boolean(already
     && physicalPath(already.worktreePath) === inspected.checkoutRoot
