@@ -6,6 +6,7 @@ import path from 'node:path';
 import { FencingAndAgentManager } from './fencing.js';
 import { processLockIsStale } from './process-lock.js';
 import { redactSecrets, sessionSecrets } from './redact.js';
+import { cloneDirectoryIsolated } from './worktree-cow.js';
 import { CoordDatabase } from './db.js';
 
 export interface MergeTrainEntry {
@@ -175,7 +176,8 @@ export class SpeculativeMergeTrain {
       const stageNodeModules = path.join(stageDir, 'node_modules');
       const hydratedNodeModules = fs.existsSync(rootNodeModules) && !fs.existsSync(stageNodeModules);
       if (hydratedNodeModules) {
-        fs.symlinkSync(rootNodeModules, stageNodeModules, process.platform === 'win32' ? 'junction' : 'dir');
+        // An independent tree. A directory symlink would let `rm -rf node_modules/*` delete the primary install.
+        cloneDirectoryIsolated(rootNodeModules, stageNodeModules);
       }
 
       // 2. Attempt merge of `params.branch` into detached HEAD in `stageDir`
@@ -210,9 +212,11 @@ export class SpeculativeMergeTrain {
       const stageChanges = execFileSync('git', ['status', '--porcelain', '-z', '--untracked-files=normal'], {
         cwd: stageDir, encoding: 'utf8',
       }).split('\0').filter(Boolean);
-      const unchangedHydration = hydratedNodeModules && fs.lstatSync(stageNodeModules, { throwIfNoEntry: false })?.isSymbolicLink()
-        && physicalPath(stageNodeModules) === physicalPath(rootNodeModules);
-      if (this.gitHead(stageDir) !== verifiedSha || stageChanges.some(change => !(unchangedHydration && change === '?? node_modules'))) {
+      const hydrationNoise = (change: string) => {
+        const file = change.slice(3);
+        return hydratedNodeModules && (file === 'node_modules' || file === 'node_modules/' || file.startsWith('node_modules/'));
+      };
+      if (this.gitHead(stageDir) !== verifiedSha || stageChanges.some(change => !hydrationNoise(change))) {
         throw new Error('Verification changed the staging checkout. Apply fixes in the source worktree and retry with a read-only check.');
       }
 

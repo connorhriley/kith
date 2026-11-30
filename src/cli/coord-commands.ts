@@ -331,11 +331,23 @@ export async function runEngineCommand(params: {
     if (cmd === 'lock') {
       if (subCmd === 'acquire') {
         const patterns = String(flags.patterns ?? flags.scope ?? '').split(',').map((s) => s.trim()).filter(Boolean);
+        if (flags.wait || flags['wait-ms'] !== undefined) {
+          // Install the cancel handler before the session exists. A SIGINT in the gap used to
+          // kill the process with no exit code and leave the new session active.
+          let registered = false;
+          const res = await interruptible(async (signal) => {
+            const session = register();
+            registered = true;
+            const acquired = await engine.acquireLocksWhenAvailable({ agentId, patterns, signal, waitTimeoutMs: claimWaitTimeout() });
+            return { ...acquired, sessionToken: session.sessionToken };
+          });
+          if (!res) { if (!sessionToken && registered) engine.fencing.abandonAgentSession(agentId); return; }
+          console.log(JSON.stringify(res, null, 2));
+          process.exitCode = res.ok ? 0 : 1;
+          return;
+        }
         const session = register();
-        const res = flags.wait || flags['wait-ms'] !== undefined
-          ? await interruptible((signal) => engine.acquireLocksWhenAvailable({ agentId, patterns, signal, waitTimeoutMs: claimWaitTimeout() }))
-          : engine.locks.acquireLocks({ agentId, patterns });
-        if (!res) { if (!sessionToken) engine.fencing.abandonAgentSession(agentId); return; }
+        const res = engine.locks.acquireLocks({ agentId, patterns });
         console.log(JSON.stringify({ ...res, sessionToken: session.sessionToken }, null, 2));
         process.exitCode = res.ok ? 0 : 1;
         return;

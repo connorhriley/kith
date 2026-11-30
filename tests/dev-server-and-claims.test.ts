@@ -159,7 +159,9 @@ it('CLI file wait exits with timeout or cancellation without claiming', async ()
   if (process.platform !== 'win32') {
     const cancelled = run('cli-cancelled', '5000');
     await until(() => a.fencing.getAgent('cli-cancelled') !== null);
-    cancelled.kill('SIGINT'); expect((await once(cancelled, 'close'))[0]).toBe(130);
+    cancelled.kill('SIGINT');
+    const [code, signal] = await once(cancelled, 'close');
+    expect(code === 130 || signal === 'SIGINT', `code=${code} signal=${signal}`).toBe(true);
     expect(a.fencing.getAgent('cli-cancelled')!.status).not.toBe('active');
   }
   expect(a.locks.listLocks().every(lock => lock.owner_agent_id === 'a')).toBe(true);

@@ -330,7 +330,7 @@ it('allows unchanged dependency hydration and ignored outputs during verificatio
   seedGit();
   fs.mkdirSync(path.join(root, 'node_modules'));
   const wt = engine!.worktrees.spawnWorktree({ agentId: 'worker' });
-  // This fixture intentionally leaves node_modules unignored; Kith creates this stage symlink itself.
+  // This fixture leaves node_modules unignored. Staging gets its own copy, which may show up as untracked.
   const ignore = path.join(root, '.gitignore'); fs.writeFileSync(ignore, '.coord/\n');
   git('add', '.gitignore'); git('commit', '-m', 'Leave dependency hydration unignored');
   fs.writeFileSync(path.join(wt.worktreePath, 'file.ts'), 'export const value = 2;\n');
