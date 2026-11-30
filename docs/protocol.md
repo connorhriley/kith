@@ -48,7 +48,7 @@ A repository is in one of two modes, shared by every agent and worktree and stor
 
 ## 0.2.0: adopting an existing worktree
 
-These fields ship in package 0.2.0 and do not change the advertised protocol version.
+These fields ship in package 0.2.0 and do not change the advertised protocol version. Package 0.2.1 adds no tools and does not change the advertised protocol version or the storage schema.
 
 - `kith_adopt_worktree` registers a linked worktree (`worktreePath`, or the server cwd when that cwd is already the worktree) for an agent. It does not create the directory, clean it, or delete it.
 - `kith_begin_work` and `kith_claim_next_task` accept optional `adoptWorktree` and `worktreePath`. When either is set, Kith adopts that checkout instead of creating one. `isolateWorktree` is not also applied.
