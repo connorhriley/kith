@@ -1,8 +1,21 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 — 2026-11-30
 
+- Staging verification no longer shares the primary `node_modules`. The merge stage used to symlink that directory into the temporary worktree, so a check that deleted its children, including `rm -rf node_modules/*`, deleted the primary install. Staging now gets the same copy-on-write or independent copy as an agent worktree. Untracked `node_modules` paths from that copy do not fail the read-only verification check.
+- A deferred shared-checkout `git update-ref` is restored if the agent dies before the post hook. The pending revert stays under `.coord/ref-guards` until startup, `kith doctor`, or `kith gc` compare-and-swaps the ref back to the recorded commit. An unreadable ref is kept and tried again later. A guard that has not expired is left for the live post hook. That restore is the one write `kith doctor` performs.
+- Two concurrent adopts of the same linked worktree can no longer both register. The check for another active owner runs inside the same immediate transaction as the insert. The loser is told the worktree is already registered.
+- `KITH_SESSION_TOKEN` is removed from verification output and from captured command output. The verification process still receives the token, because hooks need it. A supervised command does not inherit `KITH_SESSION_TOKEN` or `KITH_AGENT_ID` unless the caller supplied that variable.
+- A symlink-alias walk that examines 10,000 entries is treated as an overlap. The lock check fails closed instead of reporting no overlap.
+- Overlapping locks owned by the same agent are satisfied by that agent's newest fencing token. An older token for one of those locks is rejected as stale.
+- A live auto-session renews its lease without dropping locks it still holds, and without taking a lock another agent acquired after the lease lapsed. `kith gc` does not delete a dirty worktree when `git worktree list` fails, and merge-train cleanup does not prune worktrees. Index resync resets only paths whose worktree file already matches HEAD.
+- The shared-checkout git firewall treats `git.exe`, `-p` / `--paginate`, `--namespace`, an attached `-C`, and unknown global options as part of the command prefix. `find -delete` and `find -exec`, `fd -x` and `fd --exec`, and `awk` with `system` or a redirected `print` count as writes. Ignore rules apply to filenames that contain `*`, `?`, or `[]`. A commit lock or merge-train lock left by a dead pid, a truncated lock older than two seconds, or a reused pid is reclaimed. A detached merge target is reported as detached.
+- The Claude Code plugin defers a hook only when that phase's own command is already Kith. Both markers have to be on the same command. An `--auto` pre-hook fails closed once coordination state exists or two peers are present and the claim check cannot finish. A solo repository with no state still passes through. `kith lock acquire --wait` installs its cancel handler before the session exists, so a SIGINT in that gap does not leave the session active.
+- Hook startup and claim checks are faster. On Linux with Node 22, a pass-through pre-hook median went from about 73 ms to 38 ms, an enforcing check of one claim from about 98 ms to 56 ms, and an enforcing check of 2,050 claims from about 286 ms to 82 ms.
 - README first screen. The opening names the collision (the same file, a port, competing installs, and `git add -A`), then the pitch and the install line, then the demo. The header tagline is file ownership, and the Glama score badge links to the listing. `plugins/kith/README.md` describes the Claude Code plugin for the plugin directory.
+- Editor. The extension typechecks with TypeScript 7 and `moduleResolution` Bundler. Its lockfile takes the transitive `@azure/identity` bump; the extension runtime does not import that package. Plugin manifests are 0.2.1. Two lifecycle tests wait for a renewed lease, or set an already-expired lease, instead of sleeping for a fixed interval.
+
+- After upgrading, run `kith install` so hooks and client entries use this runtime. Protocol stays 1.6.0. The storage schema stays 3. There is no database migration and no new table. Stop existing Kith connections first, and upgrade every coordinator that shares a repository together. The editor extension ships as 0.2.1 in lockstep with this package.
 
 ## 0.2.0 — 2026-11-23
 
