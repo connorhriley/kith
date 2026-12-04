@@ -18,6 +18,39 @@ function sameIdSet(left: string[], right: string[]): boolean {
   return right.every((id) => have.has(id));
 }
 
+/**
+ * Repository paths are stored NFC, matching Git's macOS `core.precomposeUnicode`.
+ * With `core.quotePath` (the default), Git prints unusual names as C strings
+ * such as `"caf\\303\\251.ts"`. `-z` output is already raw; quoted output is decoded.
+ */
+export function canonicalGitPath(input: string): string {
+  const quoted = input.length >= 2 && input.startsWith('"') && input.endsWith('"');
+  const body = quoted ? input.slice(1, -1) : input;
+  if (!quoted || !body.includes('\\')) return body.normalize('NFC');
+  const bytes: number[] = [];
+  for (let i = 0; i < body.length; i++) {
+    if (body[i] !== '\\') {
+      const code = body.codePointAt(i)!;
+      for (const byte of Buffer.from(String.fromCodePoint(code))) bytes.push(byte);
+      if (code > 0xffff) i++;
+      continue;
+    }
+    const next = body[i + 1];
+    if (next === 'n') { bytes.push(10); i++; continue; }
+    if (next === 't') { bytes.push(9); i++; continue; }
+    if (next === 'b') { bytes.push(8); i++; continue; }
+    if (next === '"' || next === '\\') { bytes.push(next.charCodeAt(0)); i++; continue; }
+    const octal = body.slice(i + 1, i + 4);
+    if (/^[0-7]{3}$/.test(octal)) {
+      bytes.push(Number.parseInt(octal, 8));
+      i += 3;
+      continue;
+    }
+    bytes.push(0x5c);
+  }
+  return Buffer.from(bytes).toString('utf8').normalize('NFC');
+}
+
 export interface ConflictRecord {
   id: string;
   agent_a: string;
@@ -61,7 +94,7 @@ export class ShadowGitEngine {
 
   private blobAt(commit: string, filePath: string): string | null {
     try {
-      const out = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', commit, '--', filePath], { cwd: this.coordDb.repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
+      const out = execFileSync('git', ['-c', 'core.quotePath=false', '--literal-pathspecs', 'ls-tree', '-z', commit, '--', canonicalGitPath(filePath)], { cwd: this.coordDb.repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] });
       return /^\d+ blob ([0-9a-f]+)\t/.exec(out)?.[1] ?? null;
     } catch { return null; }
   }
@@ -132,7 +165,7 @@ export class ShadowGitEngine {
     } else if (params.modifiedFiles && params.modifiedFiles.length > 0) {
       const ignored = ignoredPaths(targetDir, params.modifiedFiles.map(m => LockEngine.normalizeFile(targetDir, m.filePath)));
       for (const mod of params.modifiedFiles) {
-        const relPath = LockEngine.normalizeFile(targetDir, mod.filePath);
+        const relPath = canonicalGitPath(LockEngine.normalizeFile(targetDir, mod.filePath));
         if (ignored.has(relPath)) continue;
         const absPath = path.join(targetDir, relPath);
         const content =
@@ -166,7 +199,7 @@ export class ShadowGitEngine {
 
           execFileSync(
             'git',
-            ['update-index', '--add', '--cacheinfo', `${mode},${blobSha},${relPath}`],
+            ['-c', 'core.quotePath=false', 'update-index', '--add', '--cacheinfo', mode, blobSha, relPath],
             {
               cwd: targetDir,
               env,
@@ -212,11 +245,11 @@ export class ShadowGitEngine {
     if (base === head) return;
     try {
       if (base) {
-        const raw = execFileSync('git', ['diff-tree', '-r', '-z', '--raw', '--no-renames', base, head], { cwd: dir, encoding: 'utf8' }).split('\0');
+        const raw = execFileSync('git', ['-c', 'core.quotePath=false', 'diff-tree', '-r', '-z', '--raw', '--no-renames', base, head], { cwd: dir, encoding: 'utf8' }).split('\0');
         const staged = new Map<string, string>();
-        for (const line of execFileSync('git', ['ls-files', '--stage', '-z'], { cwd: dir, env, encoding: 'utf8' }).split('\0')) {
+        for (const line of execFileSync('git', ['-c', 'core.quotePath=false', 'ls-files', '--stage', '-z'], { cwd: dir, env, encoding: 'utf8' }).split('\0')) {
           const m = /^\d+ ([0-9a-f]+) \d\t([\s\S]+)$/.exec(line);
-          if (m) staged.set(m[2], m[1]);
+          if (m) staged.set(canonicalGitPath(m[2]), m[1]);
         }
         const zero = '0'.repeat(40);
         const info: string[] = [];
@@ -224,7 +257,7 @@ export class ShadowGitEngine {
           const m = /^:\d+ (\d+) ([0-9a-f]+) ([0-9a-f]+) /.exec(raw[i]);
           if (!m) continue;
           const [, newMode, oldSha, newSha] = m;
-          const file = raw[i + 1];
+          const file = canonicalGitPath(raw[i + 1]);
           const mine = staged.get(file);
           const untouched = oldSha === zero ? mine === undefined : mine === oldSha;
           if (untouched) info.push(newSha === zero ? `0 ${zero}\t${file}` : `${newMode} ${newSha}\t${file}`);
@@ -302,9 +335,9 @@ export class ShadowGitEngine {
   ): DirtyMergeProbeResult {
     this.fencing.assertSession(agentA);
     try {
-      const stdout = execFileSync(
+        const stdout = execFileSync(
         'git',
-        ['merge-tree', '--write-tree', '-z', commitA, commitB],
+        ['-c', 'core.quotePath=false', 'merge-tree', '--write-tree', '-z', commitA, commitB],
         {
           cwd: this.coordDb.repoRoot,
           encoding: 'utf8',
@@ -333,7 +366,8 @@ export class ShadowGitEngine {
         // Format: 100644 <blob-sha> <stage>\t<file-path>
         const m = line.match(/^(\d{6}) ([0-9a-f]+) ([123])\t([\s\S]+)$/);
         if (m) {
-          const [, , blobSha, stage, filePath] = m;
+          const [, , blobSha, stage, rawPath] = m;
+          const filePath = canonicalGitPath(rawPath);
           const entry = stageBlobsByFile.get(filePath) ?? {};
           if (stage === '1') entry.stage1 = blobSha;
           if (stage === '2') entry.stage2 = blobSha;
@@ -485,7 +519,7 @@ export class ShadowGitEngine {
       const atHead = head ? this.blobsAtCommit(head, [...new Set(needHead.map((row) => row.file))], stats) : null;
       if (atHead) {
         for (const row of needHead) {
-          const committed = atHead.get(row.file) ?? null;
+          const committed = atHead.get(canonicalGitPath(row.file)) ?? null;
           if (committed && (row.details.blobA === committed || row.details.blobB === committed)) doomed.add(row.id);
           headChecked.add(row.id);
         }
@@ -542,18 +576,21 @@ export class ShadowGitEngine {
       for (let offset = 0; offset < files.length; offset += 200) {
         const chunk = files.slice(offset, offset + 200);
         stats.headReads++;
-        const out = execFileSync('git', ['--literal-pathspecs', 'ls-tree', '-z', commit, '--', ...chunk], {
+        const out = execFileSync('git', ['-c', 'core.quotePath=false', '--literal-pathspecs', 'ls-tree', '-z', commit, '--', ...chunk.map(canonicalGitPath)], {
           cwd: this.coordDb.repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 8 * 1024 * 1024,
         });
         for (const line of out.split('\0')) {
           const match = /^\d+ blob ([0-9a-f]+)\t([\s\S]+)$/.exec(line);
-          if (match) found.set(match[2], match[1]);
+          if (match) found.set(canonicalGitPath(match[2]), match[1]);
         }
       }
     } catch {
       return null;
     }
-    for (const file of files) if (!found.has(file)) found.set(file, null);
+    for (const file of files) {
+      const key = canonicalGitPath(file);
+      if (!found.has(key)) found.set(key, null);
+    }
     return found;
   }
 
