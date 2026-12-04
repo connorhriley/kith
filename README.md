@@ -13,19 +13,21 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="#demo">Demo</a> · <a href="#why-not-just-git-worktrees">Why not worktrees</a> · <a href="#how-kith-compares">Compare</a> · <a href="docs/install.md">Install</a> · <a href="https://marketplace.visualstudio.com/items?itemName=kith-coord.kith">VS Code</a> · <a href="https://open-vsx.org/extension/kith-coord/kith">Cursor / Open VSX</a> · <a href="docs/integrations.md">Integrations</a> · <a href="docs/usage.md">CLI &amp; API</a> · <a href="CONTRIBUTING.md">Contribute</a>
+  <a href="#quick-start">Quick start</a> · <a href="#demo">Demo</a> · <a href="#why-not-just-git-worktrees">Why not worktrees</a> · <a href="#how-kith-compares">Compare</a> · <a href="docs/install.md">Install</a> · <a href="docs/usage.md">CLI &amp; API</a>
 </p>
 
 Two agents on one repository collide when they edit the same file, fight over a port, run competing installs, or let `git add -A` sweep up another agent's work.
 
-File ownership for the coding agents you already run.
+Kith is file ownership for the coding agents you already run.
 
 ## Quick start
 
 Requires **Git 2.38+** and **Node.js 22.13+ on 22.x, or Node.js 24+**.
 
 ```sh
-npm i -g kith-coord && kith install
+npm i -g kith-coord
+kith install
+kith doctor
 ```
 
 When Claude Code is the only client, install the plugin instead of a global npm package. In Claude Code:
