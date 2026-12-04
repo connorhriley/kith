@@ -130,12 +130,28 @@ describe('live auto-session claims', () => {
   });
 
   it('treats a reused pid as a different process once the cached start time is stale', async () => {
-    // Darwin refreshes `ps` in the background so a hook heartbeat is not blocked.
-    if (process.platform === 'darwin') return;
     const start = FencingAndAgentManager.getProcessStartTime(process.pid);
     expect(start).toBeTruthy();
     await new Promise((resolve) => setTimeout(resolve, 300));
     vi.spyOn(FencingAndAgentManager, 'getProcessStartTime').mockReturnValue('replaced-start');
+    expect(FencingAndAgentManager.isProcessAlive(process.pid, start!)).toBe(false);
+  });
+
+  it('does not let a late start-time refresh restore a replaced process', () => {
+    const start = FencingAndAgentManager.getProcessStartTime(process.pid);
+    expect(start).toBeTruthy();
+    const internal = FencingAndAgentManager as unknown as {
+      applyRecheck(pid: number, generation: number, start: string | null): void;
+      confirmedStarts: Map<number, { start: string; at: number; generation: number }>;
+    };
+    const observed = internal.confirmedStarts.get(process.pid);
+    expect(observed).toBeTruthy();
+    internal.confirmedStarts.set(process.pid, {
+      start: 'newer-start', at: Date.now(), generation: observed!.generation + 1,
+    });
+    internal.applyRecheck(process.pid, observed!.generation, start);
+    expect(internal.confirmedStarts.get(process.pid)?.start).toBe('newer-start');
+    vi.spyOn(FencingAndAgentManager, 'getProcessStartTime').mockReturnValue('newer-start');
     expect(FencingAndAgentManager.isProcessAlive(process.pid, start!)).toBe(false);
   });
 

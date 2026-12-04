@@ -48,7 +48,8 @@ export class FencingAndAgentManager {
   private static ownWindowsStart: string | null = null;
   private static inspectionFailure: string | null = null;
   /** Confirmed start times. Heartbeats must not spawn `ps` on every 100ms tick: on macOS that blocks the event loop longer than a short mutex lease and the lease is lost before the command starts. */
-  private static confirmedStarts = new Map<number, { start: string; at: number }>();
+  private static confirmedStarts = new Map<number, { start: string; at: number; generation: number }>();
+  private static nextStartGeneration = 1;
   private static rechecking = new Set<number>();
 
   constructor(private readonly coordDb: CoordDatabase) {}
@@ -106,7 +107,7 @@ export class FencingAndAgentManager {
       const start = process.platform === 'darwin'
         ? await this.readDarwinStartTime(pid, Math.min(800, Math.max(50, deadline - Date.now())))
         : this.getProcessStartTime(pid);
-      if (start) return start;
+      if (start) return process.platform === 'darwin' ? this.rememberStart(pid, start) : start;
       await new Promise((resolve) => setTimeout(resolve, 20));
     }
     return null;
@@ -131,20 +132,25 @@ export class FencingAndAgentManager {
     }
     const cached = this.confirmedStarts.get(pid);
     if (cached?.start === expectedStartTime) {
-      if (process.platform === 'darwin') {
-        this.scheduleStartRecheck(pid);
+      const age = Date.now() - cached.at;
+      // A fresh observation can be reused. On macOS, refresh it in the background
+      // before it goes stale so the next check usually does not block on `ps`.
+      if (age < 250) {
+        if (process.platform === 'darwin' && age >= 150) this.scheduleStartRecheck(pid);
         return true;
       }
-      // A synchronous recheck has to observe a reused pid. Returning the cached
-      // answer after storing a different start time kept the old claim alive.
-      if (Date.now() - cached.at >= 250) {
-        const start = this.getProcessStartTime(pid);
-        if (start && start !== expectedStartTime) {
-          this.confirmedStarts.delete(pid);
-          return false;
-        }
-        if (start) this.rememberStart(pid, start);
+      const refreshed = this.confirmedStarts.get(pid);
+      if (refreshed && refreshed.generation !== cached.generation) {
+        return refreshed.start === expectedStartTime;
       }
+      // A synchronous recheck has to observe a reused pid. Returning the cached
+      // answer while an async `ps` is still in flight kept the old claim alive.
+      const start = this.getProcessStartTime(pid);
+      if (start && start !== expectedStartTime) {
+        this.confirmedStarts.delete(pid);
+        return false;
+      }
+      if (start) this.rememberStart(pid, start);
       return true;
     }
     const current = this.getProcessStartTime(pid);
@@ -166,23 +172,37 @@ export class FencingAndAgentManager {
   }
 
   private static rememberStart(pid: number, start: string): string {
-    this.confirmedStarts.set(pid, { start, at: Date.now() });
+    this.confirmedStarts.set(pid, { start, at: Date.now(), generation: this.nextStartGeneration++ });
     return start;
+  }
+
+  /**
+   * Apply a background `ps` sample only if it still belongs to the observation
+   * that started it. A late sample must not overwrite a newer start time.
+   */
+  private static applyRecheck(pid: number, generation: number, start: string | null): void {
+    this.rechecking.delete(pid);
+    const current = this.confirmedStarts.get(pid);
+    if (!current || current.generation !== generation) return;
+    if (start) {
+      this.rememberStart(pid, start);
+      return;
+    }
+    try { process.kill(pid, 0); }
+    catch (err) { if ((err as NodeJS.ErrnoException).code === 'ESRCH') this.confirmedStarts.delete(pid); }
   }
 
   /** Refresh identity in the background so a slow `ps` cannot stall mutex renewal. */
   private static scheduleStartRecheck(pid: number): void {
     const cached = this.confirmedStarts.get(pid);
-    if (!cached || this.rechecking.has(pid) || Date.now() - cached.at < 250) return;
+    if (!cached || this.rechecking.has(pid) || Date.now() - cached.at < 150) return;
+    const generation = cached.generation;
     this.rechecking.add(pid);
-    const finish = (start: string | null) => {
-      this.rechecking.delete(pid);
-      if (start) { this.rememberStart(pid, start); return; }
-      try { process.kill(pid, 0); }
-      catch (err) { if ((err as NodeJS.ErrnoException).code === 'ESRCH') this.confirmedStarts.delete(pid); }
-    };
-    if (process.platform === 'darwin') void this.readDarwinStartTime(pid, 800).then(finish);
-    else finish(this.getProcessStartTime(pid));
+    if (process.platform === 'darwin') {
+      void this.readDarwinStartTime(pid, 800).then((start) => this.applyRecheck(pid, generation, start));
+      return;
+    }
+    this.applyRecheck(pid, generation, this.getProcessStartTime(pid));
   }
 
   private static readDarwinStartTime(pid: number, timeoutMs: number): Promise<string | null> {
@@ -192,7 +212,7 @@ export class FencingAndAgentManager {
       }, (err, stdout) => {
         if (err) { resolve(null); return; }
         const value = stdout.trim();
-        resolve(value ? this.rememberStart(pid, value) : null);
+        resolve(value || null);
       });
       child.unref();
     });
