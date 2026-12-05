@@ -47,6 +47,8 @@ export class FencingAndAgentManager {
   private readonly capabilities = new Map<string, string>();
   private static ownWindowsStart: string | null = null;
   private static inspectionFailure: string | null = null;
+  /** Real start times learned after a Windows query failed open. Keyed by pid. */
+  private static resolvedUnresolvedStarts = new Map<number, string>();
   /** Confirmed start times. Heartbeats must not spawn `ps` on every 100ms tick: on macOS that blocks the event loop longer than a short mutex lease and the lease is lost before the command starts. */
   private static confirmedStarts = new Map<number, { start: string; at: number }>();
   private static rechecking = new Set<number>();
@@ -58,6 +60,50 @@ export class FencingAndAgentManager {
       throw new Error('Lease duration must be an integer between 100 and 86400000 milliseconds');
     }
     return duration;
+  }
+
+  /**
+   * Windows creation-time lookup. PowerShell is retried because a cold start can
+   * exceed one call, then CIM is tried once. A live pid with no answer becomes
+   * `windows:unresolved:<pid>` so the owner is not treated as dead.
+   */
+  public static lookupWindowsStart(pid: number, read: () => string | null, fallback: () => string | null, isAlive: boolean): string | null {
+    const take = (fn: () => string | null) => {
+      try {
+        const ticks = fn();
+        return ticks && /^\d+$/.test(ticks) ? ticks : null;
+      } catch {
+        return null;
+      }
+    };
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const ticks = take(read);
+      if (ticks) return `windows:${ticks}`;
+    }
+    const extra = take(fallback);
+    if (extra) return `windows:${extra}`;
+    return isAlive ? `windows:unresolved:${pid}` : null;
+  }
+
+  private static windowsCreationTicks(pid: number, source: 'process' | 'cim'): string | null {
+    const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
+    // Query the kernel-backed Process API directly, avoiding cold Get-Process module auto-loading.
+    const command = source === 'process'
+      ? `([System.Diagnostics.Process]::GetProcessById(${pid})).StartTime.ToUniversalTime().Ticks.ToString([System.Globalization.CultureInfo]::InvariantCulture)`
+      : `(Get-CimInstance -ClassName Win32_Process -Filter "ProcessId=${pid}").CreationDate.ToUniversalTime().Ticks.ToString([System.Globalization.CultureInfo]::InvariantCulture)`;
+    const ticks = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command', command], {
+      encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 8000, windowsHide: true,
+    }).trim();
+    if (!/^\d+$/.test(ticks)) {
+      this.inspectionFailure = 'invalid kernel creation-time response';
+      return null;
+    }
+    return ticks;
+  }
+
+  private static processExists(pid: number): boolean {
+    try { process.kill(pid, 0); return true; }
+    catch (err) { return (err as NodeJS.ErrnoException).code !== 'ESRCH'; }
   }
 
   /** A real kernel process identity; tests must not supply liveness sentinels. */
@@ -72,14 +118,14 @@ export class FencingAndAgentManager {
       if (process.platform === 'win32') {
         // Only our own identity is immutable for this process lifetime. Never cache other PIDs.
         if (pid === process.pid && this.ownWindowsStart) return this.ownWindowsStart;
-        const powershell = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe');
-        // Query the kernel-backed Process API directly, avoiding cold Get-Process module auto-loading.
-        const ticks = execFileSync(powershell, ['-NoProfile', '-NonInteractive', '-Command',
-          `([System.Diagnostics.Process]::GetProcessById(${pid})).StartTime.ToUniversalTime().Ticks.ToString([System.Globalization.CultureInfo]::InvariantCulture)`],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 15000, windowsHide: true }).trim();
-        if (!/^\d+$/.test(ticks)) { this.inspectionFailure = 'invalid kernel creation-time response'; return null; }
-        const identity = `windows:${ticks}`;
-        if (pid === process.pid) this.ownWindowsStart = identity;
+        const identity = this.lookupWindowsStart(
+          pid,
+          () => this.windowsCreationTicks(pid, 'process'),
+          () => this.windowsCreationTicks(pid, 'cim'),
+          this.processExists(pid),
+        );
+        if (!identity) return null;
+        if (pid === process.pid && !identity.startsWith('windows:unresolved:')) this.ownWindowsStart = identity;
         return this.rememberStart(pid, identity);
       }
       const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
@@ -118,8 +164,20 @@ export class FencingAndAgentManager {
     catch (err) {
       if ((err as NodeJS.ErrnoException).code === 'ESRCH') {
         this.confirmedStarts.delete(pid);
+        this.resolvedUnresolvedStarts.delete(pid);
         return false;
       }
+    }
+    if (expectedStartTime.startsWith('windows:unresolved:')) {
+      const current = this.getProcessStartTime(pid);
+      // A missed query is not proof the owner died. The first real answer binds the pid.
+      if (current === null || current.startsWith('windows:unresolved:')) return true;
+      const bound = this.resolvedUnresolvedStarts.get(pid);
+      if (!bound) {
+        this.resolvedUnresolvedStarts.set(pid, current);
+        return true;
+      }
+      return bound === current;
     }
     if (process.platform === 'linux') {
       const state = this.linuxProcessState(pid);
