@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="#demo">Demo</a> · <a href="#why-not-just-git-worktrees">Why not worktrees</a> · <a href="#how-kith-compares">Compare</a> · <a href="docs/install.md">Install</a> · <a href="docs/usage.md">CLI &amp; API</a>
+  <a href="#quick-start">Quick start</a> · <a href="#demo">Demo</a> · <a href="#why-not-just-git-worktrees">Why not worktrees</a> · <a href="#how-kith-compares">Compare</a> · <a href="docs/install.md">Install</a> · <a href="docs/usage.md#walk-through-two-agents-in-one-shell">Try the two-agent walkthrough</a> · <a href="docs/usage.md">CLI &amp; API</a>
 </p>
 
 Two agents on one repository collide when they edit the same file, fight over a port, run competing installs, or let `git add -A` sweep up another agent's work.

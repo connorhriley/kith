@@ -1,5 +1,42 @@
 # MCP, CLI and library workflows
 
+## Walk through two agents in one shell
+
+With `kith` on your PATH, run these commands in one POSIX shell. Start in an empty directory with Git configured to make commits. The example creates a disposable repository.
+
+```sh
+mkdir demo && cd demo
+git init -q -b main
+mkdir src && echo a > src/a.txt
+git add src/a.txt && git commit -qm "Add example file"
+kith init
+
+eval "$(kith session start --agent a1 --owner-pid "$$" --shell)"
+kith begin --agent a1 --title "A work" --scope 'src/a.txt' --worktree --owner-pid "$$"
+```
+
+The response includes `"ok": true` and the newly created worktree. Keep the first session in this shell. Start the second session in a subshell so its exported credentials go out of scope when it exits.
+
+```sh
+(
+  eval "$(kith session start --agent a2 --owner-pid "$$" --shell)"
+  kith begin --agent a2 --title "Overlapping work" --scope 'src/a.txt'
+)
+```
+
+The second `begin` exits unsuccessfully. Its response includes `"ok": false` and a `lockConflicts` entry with `"requestedPattern": "src/a.txt"` and `"ownerAgentName": "a1"`.
+
+```sh
+echo b >> .coord/worktrees/a1/src/a.txt
+git -C .coord/worktrees/a1 add src/a.txt
+git -C .coord/worktrees/a1 commit -qm "Extend example file"
+kith mutex --agent a1 --name npm -- echo hello
+kith complete --agent a1 --merge --verify 'grep -qx b src/a.txt'
+cat src/a.txt
+```
+
+The mutex command prints `hello`. Completion returns `"merged": true` under `mergeResult`, and the file in the original checkout now contains `a` and `b` on separate lines.
+
 ## Recommended: MCP and isolated worktrees
 
 Connect through the [MCP-only client setup](integrations.md). Each parallel agent uses its own MCP connection and worktree. No shell exports are needed when using only MCP. Omit `sessionToken` on subsequent calls on the same connection; the initial grant reply still contains it, so keep client transcripts private. The connection retains its granted capability; another connection needs that capability to resume the same ID.
