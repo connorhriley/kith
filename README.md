@@ -20,6 +20,8 @@ Two agents on one repository collide when they edit the same file, fight over a 
 
 Kith is file ownership for the coding agents you already run.
 
+**Status: pre-1.0 beta.** The CLI and MCP tool surface may change between minor versions; CHANGELOG.md records every change.
+
 ## Quick start
 
 Requires **Git 2.38+** and **Node.js 22.13+ on 22.x, or Node.js 24+**.

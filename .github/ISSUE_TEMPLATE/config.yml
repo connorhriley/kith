@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security policy
+    url: https://github.com/connorhriley/kith/security/policy
+    about: Report a vulnerability in private. SECURITY.md points at GitHub private vulnerability reporting.
+  - name: Discussions
+    url: https://github.com/connorhriley/kith/discussions
+    about: Ask a question or start a conversation that is not a bug report or feature request.
