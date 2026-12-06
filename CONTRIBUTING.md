@@ -14,6 +14,8 @@ pnpm test
 pnpm test:package
 ```
 
+This repository is pnpm-only. There is no `package-lock.json`. `npm ci` and `npm install` are not supported. Use `corepack enable && pnpm install --frozen-lockfile`. If `corepack enable` fails with `Failed to create cache directory`, set `COREPACK_HOME=$HOME/.corepack` and run that command again.
+
 `pnpm test` builds first because subprocess tests exercise the distributed JavaScript. Run `pnpm test -- tests/reliability.test.ts` for focused work. Test files run sequentially to avoid multiplying lifecycle timing workloads on constrained CI hosts; concurrency is exercised explicitly inside the tests. The 50-process test deliberately uses OS processes and a start barrier; do not replace it with synchronous callbacks wrapped in Promise.all.
 
 Run `pnpm demo` for a disposable two-MCP-client/worktree workflow. Ownership and supervision tests use real process identities, signals, expiry and client disconnects; keep those paths covered when changing lifecycle behavior.
