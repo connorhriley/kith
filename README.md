@@ -22,6 +22,10 @@ Kith is file ownership for the coding agents you already run.
 
 **Status: pre-1.0 beta.** The CLI and MCP tool surface may change between minor versions; CHANGELOG.md records every change.
 
+![auth claims src/auth.mjs, billing is refused that file, auth lands a verified merge, and git log shows the commits](docs/demo/demo.gif)
+
+`auth` claims `src/auth.mjs` in a worktree. `billing` is refused the same file. `auth` merges after `node --check`, and `git log` shows the result. Re-render from [docs/demo](docs/demo/README.md).
+
 ## Quick start
 
 Requires **Git 2.38+** and **Node.js 22.13+ on 22.x, or Node.js 24+**.
