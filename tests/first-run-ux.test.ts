@@ -37,20 +37,40 @@ function env(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
 function run(args: string[], extra: Record<string, string> = {}) {
   return spawnSync(process.execPath, [cli, ...args], { cwd: root, env: env(extra), encoding: 'utf8' });
 }
-function quote(value: string) {
-  return "'" + value.replace(/'/g, "'\\''") + "'";
-}
 function visible(text: string) {
   return text.replace(/\u001b\[[0-9;?]*[A-Za-z]/g, '').replace(/\r/g, '');
 }
+/** macOS `script` and util-linux `script` do not share flags. A Python pty works on both. */
 function runOnTty(args: string[], extra: Record<string, string> = {}) {
-  const command = [quote(process.execPath), quote(cli), ...args.map(quote)].join(' ');
-  const transcript = path.join(root, 'tty-transcript');
-  const result = spawnSync('script', ['-qefc', command, transcript], {
+  const program = `
+import os, pty, select, sys
+command = sys.argv[1:]
+pid, fd = pty.fork()
+if pid == 0:
+    os.execv(command[0], command)
+output = bytearray()
+while True:
+    try:
+        ready, _, _ = select.select([fd], [], [], 60)
+    except InterruptedError:
+        continue
+    if not ready:
+        break
+    try:
+        chunk = os.read(fd, 65536)
+    except OSError:
+        break
+    if not chunk:
+        break
+    output.extend(chunk)
+_, status = os.waitpid(pid, 0)
+sys.stdout.buffer.write(output)
+sys.exit(os.WEXITSTATUS(status) if os.WIFEXITED(status) else 1)
+`;
+  const result = spawnSync('python3', ['-c', program, process.execPath, cli, ...args], {
     cwd: root, env: env(extra), encoding: 'utf8',
   });
-  const captured = fs.existsSync(transcript) ? fs.readFileSync(transcript, 'utf8') : (result.stdout ?? '');
-  return { status: result.status, output: visible(captured + (result.stdout ?? '') + (result.stderr ?? '')) };
+  return { status: result.status, output: visible((result.stdout ?? '') + (result.stderr ?? '')) };
 }
 
 const installReport = {
