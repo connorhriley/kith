@@ -5,38 +5,37 @@ import type { TaskRecord } from '../core/intents.js';
 import { ownedByCaller } from './auto-session.js';
 import type { InstallReport } from './install.js';
 
-export function shouldUseHumanOutput(flags: Record<string, string | boolean>): boolean {
+export function shouldUseHumanOutput(flags: Record<string, string | boolean>, stdoutIsTTY = Boolean(process.stdout.isTTY)): boolean {
   if (flags.json || flags.raw) return false;
-  return Boolean(flags.human || process.stdout.isTTY);
+  return Boolean(flags.human || stdoutIsTTY);
 }
 
 export function formatInstallHuman(report: InstallReport): string {
-  const lines: string[] = [];
-  lines.push(`Kith installed (${report.profile} MCP)${report.dryRun ? ' [dry run]' : ''}`);
-  lines.push(`Runtime: ${report.cliPath}`);
-  lines.push('');
-  for (const client of report.clients) {
-    const icon = client.configured ? '+' : client.found ? '!' : '-';
-    lines.push(`  ${icon} ${client.clientName}: ${client.notes}`);
+  const clients = report.clients.filter(client => client.clientName !== 'Setup backup');
+  const configured = clients.filter(client => client.configured).map(client => client.clientName);
+  const verb = report.dryRun ? 'Would install' : 'Installed';
+  const headline = configured.length
+    ? `${verb} ${report.profile} MCP for ${configured.join(', ')}.`
+    : `${verb} nothing: no MCP client was detected.`;
+  const lines = [`Kith install: ${headline}`];
+  for (const client of clients) {
+    const mark = client.configured ? 'pass' : client.found ? 'fail' : 'skip';
+    const note = client.configured ? 'configured' : client.found ? 'found, left unchanged' : 'not detected';
+    lines.push(`  ${mark}  ${client.clientName}: ${note}`);
   }
-  if (report.clients.some(c => c.clientName === 'Codex' && c.configured)) {
-    lines.push('  * Codex note: Codex CLI lacks native tool hooks; Codex coordinates via --compact MCP and Radar.');
-  }
-  lines.push(`  ${report.globalHooks.configured ? '+' : '-'} Claude hooks (${report.globalHooks.configPath}): ${report.globalHooks.notes}`);
-  if (report.cursorHooks) {
-    lines.push(`  ${report.cursorHooks.configured ? '+' : '-'} Cursor hooks (${report.cursorHooks.configPath}): ${report.cursorHooks.notes}`);
-  }
-  if (report.autostart?.configured) {
-    lines.push(`  + Autostart (${report.autostart.configPath}): ${report.autostart.notes}`);
-  }
+  lines.push(`  ${report.globalHooks.configured ? 'pass' : 'skip'}  Claude hooks`);
+  if (report.cursorHooks) lines.push(`  ${report.cursorHooks.configured ? 'pass' : 'skip'}  Cursor hooks`);
+  const radarMark = report.radar.state === 'failed' ? 'fail'
+    : report.radar.state === 'started' || report.radar.state === 'running' ? 'pass' : 'skip';
+  lines.push(`  ${radarMark}  Radar`);
   if (report.prunedRuntimes?.length) {
-    lines.push(`  * Removed ${report.prunedRuntimes.length} unreferenced runtime${report.prunedRuntimes.length === 1 ? '' : 's'}.`);
+    lines.push(`  pass  Removed ${report.prunedRuntimes.length} unreferenced runtime${report.prunedRuntimes.length === 1 ? '' : 's'}`);
   }
-  lines.push(`  * ${report.radar.notes}`);
-  for (const warning of report.warnings) lines.push(`  ! ${warning}`);
+  for (const warning of report.warnings) lines.push(`  fail  ${warning}`);
   lines.push('');
-  lines.push('Restart open MCP clients once to pick up the server.');
-  lines.push('Everything else runs automatically across sessions — or use: kith status | kith run -- <cmd> | kith gc');
+  if (!report.ok) lines.push('Next: fix the failed checks, then run `kith doctor`. Full report: kith install --json');
+  else if (!configured.length) lines.push('Next: install Claude Code, Cursor, or Codex and run `kith install` again, or use the Claude Code plugin. Full report: kith install --json');
+  else lines.push('Next: restart open MCP clients, then run `kith doctor`. Full report: kith install --json');
   return lines.join('\n');
 }
 
@@ -67,13 +66,31 @@ export function formatDoctorHuman(report: Record<string, any>): string {
   const repoLabel = typeof report.repository === 'string'
     ? report.repository
     : report.repository?.root ?? '';
-  const lines: string[] = [
-    `Kith doctor · ${report.ok ? 'OK' : 'ISSUES FOUND'}${repoLabel ? ` · ${repoLabel}` : ''}`,
+  const checks: Array<{ name?: string; ok?: boolean; detail?: string }> = Array.isArray(report.checks) ? report.checks : [];
+  const failed = checks.filter(check => !check.ok);
+  const lines = [
+    `Kith doctor: ${report.ok ? 'passed' : 'failed'}${repoLabel ? ` · ${repoLabel}` : ''} (${checks.length - failed.length} passed, ${failed.length} failed)`,
   ];
-  const checks = Array.isArray(report.checks) ? report.checks : [];
   for (const check of checks) {
-    const icon = check.ok ? '+' : '!';
-    lines.push(`  ${icon} ${check.name}: ${check.detail ?? (check.ok ? 'ok' : 'failed')}`);
+    if (check.ok) {
+      lines.push(`  pass  ${check.name}`);
+      continue;
+    }
+    if (check.name === 'mcp-configuration') {
+      lines.push('  fail  mcp-configuration: no MCP client detected');
+      continue;
+    }
+    const detail = String(check.detail ?? 'failed').replace(/\s+/g, ' ');
+    const short = detail.length > 140 ? `${detail.slice(0, 137)}...` : detail;
+    lines.push(`  fail  ${check.name}: ${short}`);
+  }
+  lines.push('');
+  if (failed.some(check => check.name === 'mcp-configuration')) {
+    lines.push('Next: no MCP client detected. Run `kith install`, install the Claude Code plugin, or run `kith init` for your client. Full report: kith doctor --json');
+  } else if (failed.length) {
+    lines.push(`Next: fix ${failed.map(check => check.name).join(', ')}. Full report: kith doctor --json`);
+  } else {
+    lines.push('Next: nothing to fix. Full report: kith doctor --json');
   }
   return lines.join('\n');
 }

@@ -24,10 +24,21 @@ export interface AgentRecord {
   lease_expires_at: number;
 }
 
+/** CLI and MCP share this error. The CLI text names the shell command; MCP names the tool that creates a session. */
+export function sessionOwnershipMessage(agentId: string, surface: 'cli' | 'mcp' = 'cli'): string {
+  const base = `No valid active session capability for '${agentId}'.`;
+  if (surface === 'mcp') {
+    return `${base} Call kith_work or kith_begin_work to create the session, or resume it with its session token.`;
+  }
+  return `${base} Run this in a persistent shell: eval "$(kith session start --agent ${agentId} --owner-pid "$$" --shell)". The session ends when that owning process exits. You can also resume an existing session with its session token.`;
+}
+
 export class SessionOwnershipError extends Error {
+  readonly agentId: string;
   constructor(agentId: string) {
-    super(`No valid active session capability for '${agentId}'. Start a session, or resume it with its session token.`);
+    super(sessionOwnershipMessage(agentId, 'cli'));
     this.name = 'SessionOwnershipError';
+    this.agentId = agentId;
   }
 }
 

@@ -1,7 +1,7 @@
 import crypto from 'node:crypto';
 import type { CallToolResult } from '@modelcontextprotocol/sdk/types.js';
 import { CoordDatabase } from '../core/db.js';
-import { FencingAndAgentManager, SessionOwnershipError, StaleFencingTokenError } from '../core/fencing.js';
+import { FencingAndAgentManager, SessionOwnershipError, StaleFencingTokenError, sessionOwnershipMessage } from '../core/fencing.js';
 
 type Data = Record<string, unknown>;
 export class RetryError extends Error {
@@ -10,10 +10,13 @@ export class RetryError extends Error {
 
 /** Preserve legacy fields; classify operational failures additively. Unknown failures never invite blind retries. */
 export function failureData(error: unknown): Data {
-  const message = error instanceof Error ? error.message : String(error);
+  let message = error instanceof Error ? error.message : String(error);
   let code = 'OPERATION_FAILED', retryable = false;
   if (error instanceof RetryError) { code = error.code; retryable = error.retryable; }
-  else if (error instanceof SessionOwnershipError) code = 'SESSION_OWNERSHIP';
+  else if (error instanceof SessionOwnershipError) {
+    code = 'SESSION_OWNERSHIP';
+    message = sessionOwnershipMessage(error.agentId, 'mcp');
+  }
   else if (error instanceof StaleFencingTokenError) code = 'STALE_FENCING_TOKEN';
   else if (error instanceof Error && error.name === 'AbortError') code = 'CANCELLED';
   else if (message.startsWith('Timed out waiting for mutex ')) { code = 'MUTEX_WAIT_TIMEOUT'; retryable = true; }
