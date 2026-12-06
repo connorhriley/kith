@@ -91,7 +91,7 @@ The [extension guide](../extensions/editor/README.md) covers settings and existi
 Configure detected clients and add project instructions with:
 
 ```sh
-npx --yes --package kith-coord@0.2.1 kith setup
+npx --yes --package kith-coord@0.2.2 kith setup
 ```
 
 **`kith install`** is the one-command onboarding path. `kith setup` remains a compatible alias:

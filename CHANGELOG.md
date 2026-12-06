@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.2 — 2026-12-06
+
+- A reused macOS pid no longer matches a stale process start time. The cached start time is used only while it is fresh. Once it is stale, the liveness check reads the start time before it answers. A background refresh still runs so a heartbeat usually does not block on `ps`, and that sample is applied only when it belongs to the observation that started it.
+- Shadow-index paths are stored as NFC, which is what `core.precomposeUnicode` uses. Paths read from Git are decoded when `core.quotePath` prints them as quoted octal C strings such as `"caf\303\251.ts"`. Commands that print paths pass `-z` and `core.quotePath=false`. An NFD name and its NFC form share one shadow path.
+- Windows process start-time lookup is retried before a session open fails. The lookup uses an 8 second timeout, retries the Process API three times, and tries CIM once. If the pid is still alive and none of those return ticks, the session is recorded as `windows:unresolved:<pid>`. A missed query does not make that owner dead. The first real creation time later binds the pid, and a different time after that is a reuse.
+- After upgrading, run `kith install` so hooks and client entries use this runtime. Protocol stays 1.6.0. The storage schema stays 3. There is no database migration and no new table. Stop existing Kith connections first, and upgrade every coordinator that shares a repository together. The editor extension stays at 0.2.1.
+
 ## 0.2.1 — 2026-11-30
 
 - Staging verification no longer shares the primary `node_modules`. The merge stage used to symlink that directory into the temporary worktree, so a check that deleted its children, including `rm -rf node_modules/*`, deleted the primary install. Staging now gets the same copy-on-write or independent copy as an agent worktree. Untracked `node_modules` paths from that copy do not fail the read-only verification check.
