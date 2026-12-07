@@ -13,7 +13,7 @@ import { clearAutoSession, listRepoPresence, resolveHomeDir } from './auto-sessi
 import { bootoutHostAutostart } from './autostart.js';
 import { runEngineCommand } from './coord-commands.js';
 import { doctorReport } from './doctor.js';
-import { interruptible, parseFlags, printHelp } from './flags.js';
+import { helpTopic, interruptible, parseFlags, printCommandHelp, printHelp } from './flags.js';
 import { formatDoctorHuman, formatGcHuman, formatInstallHuman, formatStatusHuman, formatWorkspaceStatusHuman, shouldUseHumanOutput } from './format.js';
 import { handleHookCommand } from './hook-commands.js';
 import { enforcementMode } from './hook-handler.js';
@@ -84,8 +84,14 @@ async function main(): Promise<void> {
     ? path.resolve(flags.repo)
     : (targetFromPositional ?? (cmd === 'mcp' ? process.env.CLAUDE_PROJECT_DIR : undefined) ?? process.cwd());
 
-  if (flags.version || cmd === 'version') { console.log(KITH_VERSION); return; }
-  if (flags.help || cmd === 'help') { printHelp(Boolean(flags.all)); return; }
+  if (flags.version && !flags.help) { console.log(KITH_VERSION); return; }
+  if (flags.help || cmd === 'help') {
+    const topic = helpTopic(positional);
+    if (topic) printCommandHelp(topic);
+    else printHelp(Boolean(flags.all));
+    return;
+  }
+  if (cmd === 'version') { console.log(KITH_VERSION); return; }
 
   if (cmd === 'init') {
     const integrations = typeof flags.only === 'string' ? flags.only.split(',') : undefined;

@@ -22,6 +22,78 @@ it('help, version, and invalid commands do not create local state', () => {
   }
   expect(fs.readdirSync(root)).toEqual([]);
 });
+
+it('prints subcommand help for -h and --help without starting work', () => {
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: root, USERPROFILE: root };
+  for (const key of Object.keys(env)) if (key.startsWith('KITH_')) delete env[key];
+  const help = (...args: string[]) => spawnSync(process.execPath, [cli, ...args], {
+    cwd: root, encoding: 'utf8', env, input: '',
+  });
+  const invocations = [
+    ['begin', '-h'],
+    ['begin', '--help'],
+    ['begin', '--title', 'Work', '-h'],
+    ['begin', '--scope', '-h'],
+    ['begin', '--scope', '--help'],
+    ['session', 'start', '-h'],
+    ['session', 'start', '--agent', 'worker', '--help'],
+    ['session', '-h', 'start'],
+    ['complete', '-h'],
+    ['complete', '--help'],
+    ['mutex', '-h'],
+    ['mutex', '-h', '--', process.execPath, '-e', 'process.exit(0)'],
+    ['port', '--help'],
+    ['install', '-h'],
+    ['doctor', '--help'],
+    ['help', 'begin'],
+    ['help', 'session', 'start'],
+    ['help', 'complete'],
+    ['help', 'mutex'],
+    ['help', 'port'],
+    ['help', 'install'],
+    ['help', 'doctor'],
+    ['session', 'end', '-h'],
+    ['session', 'clear', '-h'],
+  ];
+  for (const args of invocations) {
+    const result = help(...args);
+    expect(result.status, `${args.join(' ')}\n${result.stdout}\n${result.stderr}`).toBe(0);
+    expect(result.stdout, args.join(' ')).not.toContain('sessionToken');
+    expect(fs.existsSync(path.join(root, '.coord')), args.join(' ')).toBe(false);
+  }
+  expect(fs.readdirSync(root)).toEqual([]);
+
+  const begin = help('begin', '-h').stdout;
+  expect(begin).toBe(help('begin', '--help').stdout);
+  expect(begin).toBe(help('help', 'begin').stdout);
+  expect(begin).toContain('--owner-pid');
+  expect(begin).toContain('--scope');
+  expect(begin).toContain('--worktree');
+  expect(begin).toContain('Example:');
+  expect(begin).not.toContain('kith uninstall');
+
+  const session = help('session', 'start', '-h').stdout;
+  expect(session).toBe(help('session', 'start', '--help').stdout);
+  expect(session).toBe(help('help', 'session', 'start').stdout);
+  expect(session).toContain('--owner-pid');
+  expect(session).toContain('--shell');
+  expect(session).toContain('eval "$(kith session start --agent auth-worker --owner-pid "$$" --shell)"');
+
+  expect(help('complete', '--help').stdout).toContain('--verify');
+  expect(help('complete', '--help').stdout).toContain('--merge');
+  expect(help('complete', '-h').stdout).toBe(help('help', 'complete').stdout);
+  expect(help('mutex', '--help').stdout).toContain('kith mutex --agent worker-1 --name package-install -- pnpm install');
+  expect(help('port', '-h').stdout).toContain('kith port --agent worker-1 --service web');
+  expect(help('install', '--help').stdout).toContain('--json');
+  expect(help('doctor', '-h').stdout).toContain('--json');
+  expect(help('help', '--all').stdout).toContain('--shell');
+  expect(help('--help').stdout).toContain('Usage:');
+  const unknown = help('typo', '-h');
+  expect(unknown.status).toBe(0);
+  expect(unknown.stdout).toContain('Usage:');
+  expect(fs.existsSync(path.join(root, '.coord'))).toBe(false);
+  expect(fs.readdirSync(root)).toEqual([]);
+});
 it('previews setup and rejects an invalid integration without writes', () => {
   const preview = run('init', '--dry-run', '--only', 'agents');
   expect(preview.status).toBe(0); expect(JSON.parse(preview.stdout).dryRun).toBe(true);
