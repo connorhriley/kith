@@ -24,6 +24,8 @@ unset KITH_AGENT_ID KITH_SESSION_TOKEN
 
 CLI sessions are anchored to their parent process unless `--owner-pid` is supplied. Shell export mode requires `--owner-pid "$$"`: sh/bash command substitution can create a transient parent, so the outer shell PID must be passed explicitly. Library and MCP sessions default to their own process. Resuming a session does not rebind that anchor. Keep the owner process alive; use heartbeats before the default five-minute expiry. Completed, expired, and replaced capabilities cannot renew or mutate the new owner’s state.
 
+An auto-joined hook session renews only when that session's own hook or tool call runs. The renewal covers the idle window, 20 minutes by default. Set `KITH_IDLE_SESSION_MS` to change it, from 1 minute through 6 hours; an unreadable value keeps the default. A live process id is not activity. A Claude desktop tab keeps a `claude` process open for hours while the tab sits idle, and another agent's command does not refresh that session. A session with no claims, locks, resources, or worktree, and no activity of its own inside the idle window, does not block Git guards. The next engine open reaps it. Its own next hook registers it again.
+
 `kith session end` abandons a session and requeues unfinished tasks. `kith complete` explicitly completes work. To reuse a completed/expired ID intentionally, create a new generation:
 
 ```sh
@@ -41,15 +43,18 @@ An auto-joined hook session (`auto-<client>-<hash>`) normally recovers by itself
 ```sh
 kith session clear claude:<session-id>      # or the agent id, e.g. auto-claude-1a2b3c4d
 kith session clear --conflicts              # only delete recorded conflicts, keep sessions
+kith session clear auto-claude-1a2b3c4d --force   # person override when the session still holds work
 ```
 
-`kith session clear <target>` forgets the session's saved capability and presence, releases its claims, marks the agent dead and deletes conflicts recorded against it. The session registers again on its next tool call. It needs no session token, so run it only for sessions you own.
+`kith session clear <target>` forgets the session's saved capability and presence, releases its claims, marks the agent dead and deletes conflicts recorded against it. The session registers again on its next tool call. It needs no session token. Another agent may clear a session that is idle: no claims, locks, resources, or worktree, and no activity of its own inside the idle window. That clear writes a `session_reaped` audit event. A session that still holds live claims, locks, resources, a worktree, or recent activity is refused. The refusal names the hold and the command a person can run: `kith session clear <id> --force`. A shell with no `KITH_AGENT_ID` is that person and can clear without `--force`.
 
 When a client with `--auto` hooks also registers an MCP session (`kith_begin_work` or `kith_work`), Kith automatically binds the MCP capability to the parent client's `presence.db` session and transfers any locks held by its `auto-*` agent ID so subsequent hook calls and MCP calls share a single session.
 
 ## Committing while other sessions are active
 
-The Bash guard refuses Git commands that can replace another session's checkout or refs.
+The Bash guard refuses Git commands that can replace another session's checkout or refs. A registered session counts as a peer only when it is genuinely active in that checkout, or it holds claims, locks, resources, or a worktree there. An idle session does not.
+
+`git merge` is one of those commands only when the git subcommand is `merge`. The guard reads argv, so `git merge-base`, `git log --merges`, `git merge-file`, and a branch name that contains "merge" are not merges.
 
 In a shared checkout (`kith mode main`, or any checkout another active session is also using), `git reset`, `git checkout`, and the other recognized checkout-rewriting commands are blocked while a peer is active. A compare-and-swap `git update-ref` of `HEAD` or `refs/heads/<the current branch>` is allowed when the pre-hook can prove it is a fast-forward of exactly one commit and every changed path belongs to the caller. The same shape with shell variables is checked after the command and reverted if that proof fails. Anything else, including an `update-ref` with no old value, stays blocked. To commit only your own files there, run:
 

@@ -13,8 +13,8 @@ import type { RecordedTask } from './recorded-files.js';
 import { ShadowGitEngine } from './shadow-git.js';
 import {
   DESTRUCTIVE_SHARED_REFS,
-  DESTRUCTIVE_SHARED_TREE,
   assessSharedCheckoutUpdate,
+  commandRewritesSharedTree,
   casCommandDirectories,
   commandMovesSharedCheckout,
   firewallReason,
@@ -585,7 +585,9 @@ export class BashMerkleGuard {
     const agent = this.fencing.getAgent(params.agentId);
     const repoRoot = this.coordDb.repoRoot;
     const root = physicalPath(agent?.worktree_path ?? repoRoot);
-    const peers = this.fencing.listAgents(true).filter(a => a.id !== params.agentId);
+    // A registered session with a live pid, no holdings, and no recent activity of its own
+    // is not a peer. listAgents reaps those; this filter covers a session that is still active.
+    const peers = this.fencing.listAgents(true).filter(a => a.id !== params.agentId && !this.fencing.isIdleSession(a));
     const sharesCheckout = peers.some(a => physicalPath(a.worktree_path ?? repoRoot) === root);
     const startDir = agent?.worktree_path ?? repoRoot;
     const refuse = (specific?: string) => ({
@@ -612,7 +614,7 @@ export class BashMerkleGuard {
       }
       return refuse();
     }
-    if (sharesCheckout && DESTRUCTIVE_SHARED_TREE.test(params.command)) {
+    if (sharesCheckout && commandRewritesSharedTree(params.command)) {
       return refuse();
     }
     return { safe: true };

@@ -35,7 +35,16 @@ const LEASE_MS = 30_000;
 const GIT_GLOBAL = String.raw`(?:\s+(?:-C(?:=|\s*)(?:"[^"]*"|'[^']*'|[^\s;&|]+)|(?:-c|--git-dir|--work-tree)(?:=|\s+)(?:"[^"]*"|'[^']*'|[^\s;&|]+)|--[A-Za-z0-9][\w.-]*(?:=(?:"[^"]*"|'[^']*'|[^\s;&|]+))?|-[A-Za-z0-9]+))`;
 const GIT_PREFIX = String.raw`\bgit(?:\.exe)?${GIT_GLOBAL}*\s+`;
 export const DESTRUCTIVE_SHARED_REFS = new RegExp(GIT_PREFIX + String.raw`(?:update-ref|symbolic-ref|worktree\s+(?:remove|prune)|branch\s+(?:-[dDmMfF]|--(?:delete|move|force)))\b`);
-export const DESTRUCTIVE_SHARED_TREE = new RegExp(GIT_PREFIX + String.raw`(?:reset|clean|checkout|restore|switch|stash|merge|rebase|pull|cherry-pick|revert|am)\b`);
+// The subcommand must be the whole token. `\b` treats the hyphen in `merge-base` as a boundary.
+export const DESTRUCTIVE_SHARED_TREE = new RegExp(GIT_PREFIX + String.raw`(?:reset|clean|checkout|restore|switch|stash|merge|rebase|pull|cherry-pick|revert|am)(?![\w-])`);
+const COMMIT_REWRITE = new RegExp(GIT_PREFIX + String.raw`commit(?![\w-])`);
+const TREE_SUBCOMMANDS = new Set([
+  'reset', 'clean', 'checkout', 'restore', 'switch', 'stash', 'merge', 'rebase',
+  'pull', 'cherry-pick', 'revert', 'am', 'commit',
+]);
+const GIT_VALUE_OPTIONS = new Set([
+  '-C', '-c', '--git-dir', '--work-tree', '--namespace', '--super-prefix', '--exec-path', '--config-env',
+]);
 
 const SAFE_GIT_GLOBALS = new Set([
   '--no-pager', '-P', '--paginate', '-p',
@@ -91,9 +100,60 @@ interface PendingFile {
 }
 
 export function commandMovesSharedCheckout(command: string): boolean {
-  return DESTRUCTIVE_SHARED_REFS.test(command)
-    || DESTRUCTIVE_SHARED_TREE.test(command)
-    || new RegExp(GIT_PREFIX + String.raw`commit(?![\w-])`).test(command);
+  return DESTRUCTIVE_SHARED_REFS.test(command) || commandRewritesSharedTree(command);
+}
+
+/**
+ * True when a parsed git argv subcommand rewrites the checkout (`git merge`, not `git merge-base`,
+ * `git log --merges`, or a branch name that contains "merge"). Unparseable text falls back to the
+ * same whole-token check.
+ */
+export function commandRewritesSharedTree(command: string): boolean {
+  const segments = splitShellSegments(command);
+  if (!segments) return legacyTreeRewrite(command);
+  return segments.some((segment) => segmentRewritesTree(segment.raw));
+}
+
+function legacyTreeRewrite(command: string): boolean {
+  return DESTRUCTIVE_SHARED_TREE.test(command) || COMMIT_REWRITE.test(command);
+}
+
+function segmentRewritesTree(raw: string): boolean {
+  const words = tokenizeShell(raw);
+  if (!words) return legacyTreeRewrite(raw);
+  const { argv } = stripLeadingEnv(words);
+  if (argv.length === 0 || argv[0]!.expansion || !isGitBinary(argv[0]!.text)) return false;
+  const sub = gitSubcommand(argv);
+  if (sub === null) return legacyTreeRewrite(raw);
+  return TREE_SUBCOMMANDS.has(sub);
+}
+
+/** The git subcommand after global options, or null when argv cannot be trusted. */
+function gitSubcommand(argv: ShellWord[]): string | null {
+  let i = 1;
+  while (i < argv.length) {
+    const token = argv[i]!;
+    if (token.expansion) return null;
+    const text = token.text;
+    if (text === '--') {
+      i++;
+      break;
+    }
+    if (GIT_VALUE_OPTIONS.has(text)) {
+      const next = argv[i + 1];
+      if (!next || next.expansion) return null;
+      i += 2;
+      continue;
+    }
+    if (text.startsWith('-')) {
+      i++;
+      continue;
+    }
+    return text;
+  }
+  const sub = argv[i];
+  if (!sub || sub.expansion) return null;
+  return sub.text;
 }
 
 export function firewallReason(suggestion: string, specific?: string): string {
