@@ -29,7 +29,8 @@ export function parseFlags(argv: string[]): {
       } else {
         const key = arg.slice(2);
         const next = mainArgs[i + 1];
-        if (!BOOLEAN_FLAGS.has(key) && next && !next.startsWith('--')) {
+        // `-h` is help in any position. Do not take it as the value of a preceding flag.
+        if (!BOOLEAN_FLAGS.has(key) && next && next !== '-h' && !next.startsWith('--')) {
           flags[key] = next;
           i++;
         } else {
@@ -51,6 +52,8 @@ export function parseFlags(argv: string[]): {
       flags.message = val;
     } else if (arg === '-w') {
       flags.watch = true;
+    } else if (arg === '-h') {
+      flags.help = true;
     } else {
       positional.push(arg);
     }
@@ -107,7 +110,7 @@ Low-level coordination & plumbing commands:
   kith setup [checkout] [--no-radar] [--dry-run]         Legacy alias for install with project guidance
   kith watch [checkout] [--once --json]                  Observe worktree file overlaps without locks
   kith menubar [checkout]                                Open read-only macOS menu-bar radar
-  kith session start|end --agent <id> --owner-pid <pid>  Manage capability-owned session
+  kith session start|end --agent <id> --owner-pid <pid> [--shell]  Manage capability-owned session
   kith heartbeat --agent <id>                            Renew session lease
   kith begin --agent <id> --title <t> --scope <g>        Declare task intent & acquire scope locks
   kith complete --agent <id> [--merge] [--verify <cmd>]  Integrate branch & run verification
@@ -122,4 +125,136 @@ Low-level coordination & plumbing commands:
   kith hook session-start|pre|post|pre-commit|stop       Claude/Cursor/Git hook entrypoints
   kith handoff write|list                                Read or write cross-session handoff notes
 `);
+}
+
+function commandHelp(summary: string, usage: string, flags: Array<[string, string]>, example: string, footer?: string): string {
+  const width = Math.max(...flags.map(([flag]) => flag.length));
+  const body = flags.map(([flag, description]) => `  ${flag.padEnd(width)}  ${description}`).join('\n');
+  return `${summary}\n\nUsage:\n  ${usage}\n\nFlags:\n${body}\n\nExample:\n  ${example}${footer ? `\n\n${footer}` : ''}`;
+}
+
+const sessionStartHelp = commandHelp(
+  'Start or resume a capability-owned session. --shell prints exports for eval; pass --owner-pid "$$" so the session stays tied to this shell.',
+  'kith session start [--agent <id>] [--owner-pid <pid>] [--shell] [--new]',
+  [
+    ['--agent <id>', 'Agent id. Defaults to cli-<pid>'],
+    ['--owner-pid <pid>', 'Process that owns the session. With --shell, use "$$"'],
+    ['--shell', 'Print export lines for KITH_AGENT_ID and KITH_SESSION_TOKEN'],
+    ['--new', 'Start a new generation instead of resuming KITH_SESSION_TOKEN'],
+    ['--session-token <token>', 'Resume this token instead of KITH_SESSION_TOKEN'],
+    ['--client <name>', 'Client label stored on the session (default: cli)'],
+    ['--lease-ms <ms>', 'Lease length in milliseconds'],
+    ['--repo <path>', 'Repository checkout. Default is the current directory'],
+  ],
+  'eval "$(kith session start --agent auth-worker --owner-pid "$$" --shell)"',
+  'kith session end --agent <id> ends that session. kith session clear [<id>] releases a stuck auto-session (--conflicts releases conflicts only).',
+);
+
+const COMMAND_HELP: Record<string, string> = {
+  session: sessionStartHelp,
+  'session start': sessionStartHelp,
+  begin: commandHelp(
+    'Declare a task and acquire scope locks. Omitting --scope claims **.',
+    'kith begin [--agent <id>] [--title <text>] [--scope <globs>] [--worktree]',
+    [
+      ['--agent <id>', 'Agent id. Defaults to cli-<pid>'],
+      ['--owner-pid <pid>', 'Process that owns the session when this command starts one'],
+      ['--title <text>', 'Task title (default: Active work). --intent is an alias'],
+      ['--scope <globs>', 'Comma-separated scope globs. Default is **'],
+      ['--summary <text>', 'Intent summary. Defaults to the title'],
+      ['--worktree', 'Isolate the task in a new Git worktree. Ignored with --adopt'],
+      ['--adopt <path>', 'Use an existing linked worktree instead of spawning one'],
+      ['--wait', 'Wait until the scope locks are free'],
+      ['--wait-ms <ms>', 'Wait deadline in milliseconds (default 60000). Implies waiting'],
+      ['--client <name>', 'Client label stored on the session (default: cli)'],
+      ['--lease-ms <ms>', 'Lease length in milliseconds'],
+      ['--session-token <token>', 'Resume this session instead of KITH_SESSION_TOKEN'],
+      ['--repo <path>', 'Repository checkout. Default is the current directory'],
+    ],
+    'kith begin --agent auth-worker --title "Refresh authentication" --scope "src/auth/**" --worktree',
+  ),
+  complete: commandHelp(
+    'Integrate the agent branch and finish the task. Requires the session from kith session start.',
+    'kith complete --agent <id> [--merge] [--verify <cmd>]',
+    [
+      ['--agent <id>', 'Agent id of the session to complete'],
+      ['--verify <cmd>', 'Shell command that must succeed before integration'],
+      ['--merge[=<branch>]', 'Source branch to integrate. Defaults to the agent branch'],
+      ['--session-token <token>', 'Session token. Defaults to KITH_SESSION_TOKEN'],
+      ['--repo <path>', 'Repository checkout whose current branch receives the work'],
+    ],
+    'kith complete --agent auth-worker --merge --verify "pnpm typecheck"',
+  ),
+  mutex: commandHelp(
+    'Run a command while holding a named mutex. Arguments after -- are the command and are not parsed as Kith flags.',
+    'kith mutex --agent <id> [--name <name>] -- <command...>',
+    [
+      ['--agent <id>', 'Agent id'],
+      ['--name <name>', 'Mutex name (default: default-mutex)'],
+      ['--owner-pid <pid>', 'Process that owns the session when this command starts one'],
+      ['--wait-ms <ms>', 'How long to wait for the mutex'],
+      ['--timeout-ms <ms>', 'Stop the command after this many milliseconds'],
+      ['--lease-ms <ms>', 'Lease length while the command runs'],
+      ['--session-token <token>', 'Session token. Defaults to KITH_SESSION_TOKEN'],
+      ['--repo <path>', 'Repository checkout. Default is the current directory'],
+    ],
+    'kith mutex --agent worker-1 --name package-install -- pnpm install',
+  ),
+  port: commandHelp(
+    'Reserve an available local TCP port for one service name.',
+    'kith port --agent <id> [--service <name>] [--base <port>] [--raw]',
+    [
+      ['--agent <id>', 'Agent id'],
+      ['--service <name>', 'Service name (default: web). --name is an alias'],
+      ['--base <port>', 'First port to try (default: 3100)'],
+      ['--raw', 'Print only the port number'],
+      ['--owner-pid <pid>', 'Process that owns the session when this command starts one'],
+      ['--client <name>', 'Client label stored on the session (default: cli)'],
+      ['--lease-ms <ms>', 'Lease length in milliseconds'],
+      ['--session-token <token>', 'Session token. Defaults to KITH_SESSION_TOKEN'],
+      ['--repo <path>', 'Repository checkout. Default is the current directory'],
+    ],
+    'kith port --agent worker-1 --service web',
+  ),
+  install: commandHelp(
+    'Install compact MCP config, global hooks, and macOS autostart.',
+    'kith install [dir] [--dry-run] [--json]',
+    [
+      ['--dry-run', 'Report changes without writing'],
+      ['--full', 'Install the full MCP profile instead of compact'],
+      ['--no-hooks', 'Skip global Claude and Cursor hooks'],
+      ['--no-radar', 'Skip the macOS menu-bar radar'],
+      ['--no-autostart', 'Skip login autostart'],
+      ['--project', 'Also write repo-local guidance in the target checkout'],
+      ['--json', 'Print the JSON report. This is the default when stdout is not a terminal'],
+      ['--human', 'Print the text report even when stdout is not a terminal'],
+      ['--repo <path>', 'Checkout to target when [dir] is omitted'],
+    ],
+    'kith install --dry-run --json',
+  ),
+  doctor: commandHelp(
+    'Check the runtime, MCP clients, hooks, and autostart.',
+    'kith doctor [dir] [--json]',
+    [
+      ['--json', 'Print the JSON report. This is the default when stdout is not a terminal'],
+      ['--human', 'Print the text report even when stdout is not a terminal'],
+      ['--repo <path>', 'Checkout to inspect when [dir] is omitted'],
+    ],
+    'kith doctor --json',
+  ),
+};
+
+/** Command named by `kith <command> --help` or `kith help <command>`, when that command has its own page. */
+export function helpTopic(positional: string[]): string | undefined {
+  const words = positional[0] === 'help' ? positional.slice(1) : positional;
+  if (words.length === 0) return undefined;
+  const pair = words.length >= 2 ? `${words[0]} ${words[1]}` : '';
+  if (pair && Object.hasOwn(COMMAND_HELP, pair)) return pair;
+  if (Object.hasOwn(COMMAND_HELP, words[0])) return words[0];
+  return undefined;
+}
+
+export function printCommandHelp(topic: string): void {
+  const text = COMMAND_HELP[topic];
+  if (text) console.log(text);
 }
