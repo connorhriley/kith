@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.3 — 2026-12-08
+
+- `-h` is treated as help on every subcommand and prints that command's usage instead of executing it. Previously `kith begin -h` claimed `**` and wrote `.coord`. `kith session start -h` started a session. The help path exits 0 and does not create a session or write `.coord`.
+- Subcommand `--help` prints per-command usage, and `kith help <command>` prints the same page. `session start`, `begin`, `complete`, `mutex`, `port`, `install`, and `doctor` list their flags, including `--owner-pid`, `--shell`, `--scope`, `--worktree`, `--verify`, `--merge`, and `--json` where those flags apply, with one example each. `kith help --all` mentions `--shell`.
+- The release workflow waits until the new npm version is visible before it publishes `server.json` to the MCP Registry (#67).
+- The README includes a demo GIF of a verified worktree merge (#67).
+- The usage guide walks through two agents sharing one shell (#69, thanks @Tejaa11).
+- After upgrading, run `kith install` so hooks and client entries use this runtime. Protocol stays 1.6.0. The storage schema stays 3. There is no database migration and no new table. Stop existing Kith connections first, and upgrade every coordinator that shares a repository together. The editor extension stays at 0.2.1.
+
 ## 0.2.2 — 2026-12-06
 
 - A reused macOS pid no longer matches a stale process start time. The cached start time is used only while it is fresh. Once it is stale, the liveness check reads the start time before it answers. A background refresh still runs so a heartbeat usually does not block on `ps`, and that sample is applied only when it belongs to the observation that started it.
