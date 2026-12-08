@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.4 — 2026-12-08
 
 - An idle auto-session no longer blocks Git. A live process id is not activity. The heartbeat moves only when that session's own hook or tool call runs. Another agent's command, and the sweep that checks whether a pid exists, do not refresh it. A session with no claims, locks, resources, or worktree, and no activity of its own for 20 minutes, does not trigger the shared-checkout guard. The next engine open reaps it. `KITH_IDLE_SESSION_MS` changes that window (1 minute through 6 hours). The hook lease that used to last 12 hours is that same window.
 - `git merge` is blocked only when another session is genuinely active in the same checkout or holds claims, locks, resources, or a worktree there. The guard parses git argv. `git merge-base`, `git log --merges`, `git merge-file`, and a branch name that contains "merge" are not `git merge`.

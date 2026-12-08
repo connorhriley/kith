@@ -8,9 +8,14 @@ import { physicalPath } from './repository.js';
 
 const require = createRequire(import.meta.url);
 
-/** Same id the auto-session hook stores. Kept here so fencing can read presence without importing the CLI. */
+/**
+ * Same id the auto-session hook stores. Kept here so fencing can read presence without importing the CLI.
+ * SHA-1 is a stable public identifier, not a credential or a signature. Existing sessions are
+ * `auto-<client>-<8 hex>`, so this digest cannot change.
+ */
 export function deterministicAgentId(client: string, sessionKey: string): string {
   const cleanClient = client.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase() || 'agent';
+  // codeql[js/weak-cryptographic-algorithm]
   const hash = crypto.createHash('sha1').update(sessionKey).digest('hex').slice(0, 8);
   return `auto-${cleanClient}-${hash}`;
 }
