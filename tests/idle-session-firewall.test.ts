@@ -107,6 +107,8 @@ describe('idle sessions do not block the shared checkout', () => {
       const idle = engine.fencing.registerAgent({ id: idlePresence!.agentId, pid: process.pid, client: 'claude' });
       const stale = Date.now() - 2 * 60 * 60 * 1000;
       const db = new DatabaseSync(presenceDbPath(home));
+      db.prepare(`INSERT INTO capabilities (repo_common_dir, session_key, agent_id, session_token, updated_at)
+        VALUES (?, ?, ?, ?, ?)`).run(common, 'claude:idle-tab', idlePresence!.agentId, 'test-token', Date.now());
       db.prepare('UPDATE presence SET last_seen_at=?').run(stale);
       db.close();
       engine.coordDb.db.prepare('UPDATE agents SET worktree_path=NULL, branch=NULL WHERE id=?').run(idle.agent.id);

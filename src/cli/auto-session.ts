@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
@@ -7,7 +8,7 @@ import type { DatabaseSync as SqliteDatabaseSync } from 'node:sqlite';
 import { KithEngine } from '../core/engine.js';
 import { transferWorktreeRegistration } from '../core/worktree-adopt.js';
 import { FencingAndAgentManager, idleSessionThresholdMs } from '../core/fencing.js';
-import { deterministicAgentId, presenceLastSeenByAgent } from '../core/presence-activity.js';
+import { presenceLastSeenByAgent } from '../core/presence-activity.js';
 import { isWithin, physicalPath, type RepositoryLayout } from '../core/repository.js';
 
 /** How long a presence row is kept after that session's own last hook. This is not a coordination lease. */
@@ -442,6 +443,12 @@ export function clearPresenceAndCapability(
       db.prepare('DELETE FROM capabilities WHERE session_key = ?').run(sessionKey);
     }
   });
+}
+
+function deterministicAgentId(client: string, sessionKey: string): string {
+  const cleanClient = client.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase() || 'agent';
+  const hash = crypto.createHash('sha1').update(sessionKey).digest('hex').slice(0, 8);
+  return `auto-${cleanClient}-${hash}`;
 }
 
 function loadCapMap(home: string | undefined, repoCommonDir: string): Map<string, { agentId: string; sessionToken: string }> {

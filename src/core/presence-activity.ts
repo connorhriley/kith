@@ -1,4 +1,3 @@
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import { createRequire } from 'node:module';
 import os from 'node:os';
@@ -7,18 +6,6 @@ import type { DatabaseSync as SqliteDatabaseSync } from 'node:sqlite';
 import { physicalPath } from './repository.js';
 
 const require = createRequire(import.meta.url);
-
-/**
- * Same id the auto-session hook stores. Kept here so fencing can read presence without importing the CLI.
- * SHA-1 is a stable public identifier, not a credential or a signature. Existing sessions are
- * `auto-<client>-<8 hex>`, so this digest cannot change.
- */
-export function deterministicAgentId(client: string, sessionKey: string): string {
-  const cleanClient = client.replace(/[^a-zA-Z0-9_-]/g, '').toLowerCase() || 'agent';
-  // codeql[js/weak-cryptographic-algorithm]
-  const hash = crypto.createHash('sha1').update(sessionKey).digest('hex').slice(0, 8);
-  return `auto-${cleanClient}-${hash}`;
-}
 
 function presenceFile(home?: string): string {
   const raw = home || process.env.KITH_HOME || process.env.HOME || os.homedir();
@@ -43,16 +30,15 @@ export function presenceLastSeenByAgent(repoCommonDir: string, home?: string): M
   }
   try {
     const rows = db.prepare(`
-      SELECT p.session_key, p.client, p.last_seen_at, c.agent_id
+      SELECT p.last_seen_at, c.agent_id
       FROM presence p
-      LEFT JOIN capabilities c
+      INNER JOIN capabilities c
         ON c.repo_common_dir = p.repo_common_dir AND c.session_key = p.session_key
       WHERE p.repo_common_dir = ?
-    `).all(repoCommonDir) as Array<{ session_key: string; client: string; last_seen_at: number; agent_id: string | null }>;
+    `).all(repoCommonDir) as Array<{ last_seen_at: number; agent_id: string }>;
     for (const row of rows) {
-      const agentId = row.agent_id || deterministicAgentId(String(row.client), String(row.session_key));
       const seen = Number(row.last_seen_at);
-      if ((map.get(agentId) ?? 0) < seen) map.set(agentId, seen);
+      if ((map.get(row.agent_id) ?? 0) < seen) map.set(row.agent_id, seen);
     }
   } catch {
     return map;
