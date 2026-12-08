@@ -92,7 +92,7 @@ Usage:
   kith brief [--scope <globs>]                Quick summary for a new session or subagent
   kith commit -m <msg> [files...]             Commit only your recorded/specified files via a temp index
   kith run [--scope <g>] [--worktree] -- <cmd> Launch an agent/command inside a managed worktree session
-  kith session clear [<agent-id|session-key>]  Release a stuck auto-session and its conflicts (--conflicts: conflicts only)
+  kith session clear [<agent-id|session-key>] [--force]  Release an idle auto-session (--force releases one that still holds claims)
   kith gc [--dry-run] [--force]               Clean up merged worktrees, expired locks, and stale data
   kith doctor                                 Check runtime, MCP clients, hooks, and autostart health
   kith uninstall [--dry-run]                  Restore original client configs, hooks, and LaunchAgent
@@ -147,7 +147,7 @@ const sessionStartHelp = commandHelp(
     ['--repo <path>', 'Repository checkout. Default is the current directory'],
   ],
   'eval "$(kith session start --agent auth-worker --owner-pid "$$" --shell)"',
-  'kith session end --agent <id> ends that session. kith session clear [<id>] releases a stuck auto-session (--conflicts releases conflicts only).',
+  'kith session end --agent <id> ends that session. kith session clear [<id>] reaps an idle auto-session. Another agent is refused while that session holds live claims, locks, a worktree, or recent activity; a person releases it with kith session clear <id> --force. --conflicts releases conflicts only.',
 );
 
 const COMMAND_HELP: Record<string, string> = {

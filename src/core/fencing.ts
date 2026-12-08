@@ -5,6 +5,7 @@ import path from 'node:path';
 import { CoordDatabase } from './db.js';
 import { captureAbandoned } from './handoff-store.js';
 import { ignoredPaths } from './git-ignore.js';
+import { presenceLastSeenByAgent } from './presence-activity.js';
 import { scopeSegments, scopesOverlap } from './glob.js';
 
 export interface AgentRecord {
@@ -52,9 +53,27 @@ export class StaleFencingTokenError extends Error {
 interface SessionRow { token_hash: string; epoch: number }
 export interface SessionRegistration { agent: AgentRecord; fencingToken: number; sessionToken: string; sessionEpoch: number }
 
+/** A session with no claims, locks, resources, or worktree is idle after this long without its own activity. */
+export const DEFAULT_IDLE_SESSION_MS = 20 * 60 * 1000;
+
+/**
+ * Idle window for auto-sessions. `KITH_IDLE_SESSION_MS` overrides it (1 minute through 6 hours).
+ * An unreadable value keeps the default so a bad setting cannot turn the guard off.
+ */
+export function idleSessionThresholdMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.KITH_IDLE_SESSION_MS;
+  if (raw == null || raw === '') return DEFAULT_IDLE_SESSION_MS;
+  const parsed = Number(raw);
+  if (!Number.isInteger(parsed) || parsed < 60_000 || parsed > 6 * 60 * 60 * 1000) return DEFAULT_IDLE_SESSION_MS;
+  return parsed;
+}
+
 export class FencingAndAgentManager {
   public static readonly DEFAULT_LEASE_MS = 5 * 60 * 1000;
   public static readonly IDLE_CONFLICT_MS = 60 * 60 * 1000;
+  /** Presence last-seen rows loaded once per reap, so a sweep does not open the database per agent. */
+  private presenceGeneration = 0;
+  private presenceLoad: { generation: number; common: string; byAgent: Map<string, number> } | null = null;
   private readonly capabilities = new Map<string, string>();
   private static ownWindowsStart: string | null = null;
   private static inspectionFailure: string | null = null;
@@ -358,8 +377,11 @@ export class FencingAndAgentManager {
       this.coordDb.withTransaction(() => {
         const current = this.getAgent(agentId);
         if (!current || current.status !== 'active' || current.lease_expires_at > Date.now()) return;
+        // A live pid is not activity. Extending a lease must not stamp a fresh heartbeat;
+        // only heartbeat() does that, and only the owning session's own calls reach it.
+        if (this.isIdleSession(current)) return;
         const extended = Date.now() + 30 * 60 * 1000;
-        this.coordDb.db.prepare('UPDATE agents SET last_heartbeat_at=?, lease_expires_at=? WHERE id=?').run(Date.now(), extended, agentId);
+        this.coordDb.db.prepare('UPDATE agents SET lease_expires_at=? WHERE id=?').run(extended, agentId);
         this.extendOwnedClaims(agentId, current.lease_expires_at, extended);
       });
     }
@@ -488,7 +510,87 @@ export class FencingAndAgentManager {
     }
   }
 
+  /**
+   * No claims, locks, resources, or worktree, and no recent activity from this session.
+   * A live pid is not activity. A heartbeat stamped by another session's sweep is not activity
+   * either: when this repository has a presence row, that row's own last hook is required too.
+   */
+  public isIdleSession(agent: AgentRecord, now = Date.now()): boolean {
+    if (agent.status !== 'active') return false;
+    if (agent.worktree_path) return false;
+    if (this.hasLiveHoldings(agent.id, now)) return false;
+    return this.activityIsStale(agent, now);
+  }
+
+  /**
+   * Why another agent must not clear `agent`, or null when the session is idle and may be reaped.
+   * The text names the hold and the command a person can run.
+   */
+  public sessionClearRefusal(agent: AgentRecord, now = Date.now()): string | null {
+    if (agent.status !== 'active' || this.isIdleSession(agent, now)) return null;
+    const details: string[] = [];
+    const locks = this.coordDb.db.prepare(
+      'SELECT pattern FROM locks WHERE owner_agent_id=? AND expires_at>? ORDER BY pattern'
+    ).all(agent.id, now) as Array<{ pattern: string }>;
+    if (locks.length) {
+      details.push(`it holds live file claims (${locks.slice(0, 5).map((row) => row.pattern).join(', ')})`);
+    }
+    const tasks = this.coordDb.db.prepare(
+      "SELECT id FROM tasks WHERE owner_agent_id=? AND status='active' ORDER BY id"
+    ).all(agent.id) as Array<{ id: string }>;
+    if (tasks.length) details.push(`it owns active tasks (${tasks.slice(0, 5).map((row) => row.id).join(', ')})`);
+    const resources = this.coordDb.db.prepare(
+      'SELECT type, name FROM resources WHERE owner_agent_id=? AND expires_at>? ORDER BY type, name'
+    ).all(agent.id, now) as Array<{ type: string; name: string }>;
+    if (resources.length) {
+      details.push(`it holds live resources (${resources.slice(0, 5).map((row) => `${row.type}:${row.name}`).join(', ')})`);
+    }
+    if (agent.worktree_path) details.push(`it has worktree ${agent.worktree_path}`);
+    if (!this.activityIsStale(agent, now)) {
+      details.push(`it is still active (last activity ${formatIdleAge(now - agent.last_heartbeat_at)} ago)`);
+    }
+    const why = details.length ? details.join('; ') : 'it is still active in this checkout';
+    return `Refusing to clear '${agent.id}': ${why}. A person can release it from a shell with: kith session clear ${agent.id} --force`;
+  }
+
+  private hasLiveHoldings(agentId: string, now: number): boolean {
+    const lock = this.coordDb.db.prepare(
+      'SELECT 1 AS ok FROM locks WHERE owner_agent_id=? AND expires_at>? LIMIT 1'
+    ).get(agentId, now);
+    if (lock) return true;
+    const task = this.coordDb.db.prepare(
+      "SELECT 1 AS ok FROM tasks WHERE owner_agent_id=? AND status='active' LIMIT 1"
+    ).get(agentId);
+    if (task) return true;
+    const resource = this.coordDb.db.prepare(
+      'SELECT 1 AS ok FROM resources WHERE owner_agent_id=? AND expires_at>? LIMIT 1'
+    ).get(agentId, now);
+    return Boolean(resource);
+  }
+
+  private activityIsStale(agent: AgentRecord, now: number): boolean {
+    const threshold = idleSessionThresholdMs();
+    const seen = this.presenceSeenAt(agent.id);
+    // Presence last_seen moves only when that session's own hook runs. A fresh heartbeat
+    // with a stale presence row was stamped by someone else's sweep.
+    if (seen != null && now - seen >= threshold) return true;
+    return now - agent.last_heartbeat_at >= threshold;
+  }
+
+  private presenceSeenAt(agentId: string): number | null {
+    const common = this.coordDb.commonGitDir;
+    if (!common) return null;
+    if (!this.presenceLoad || this.presenceLoad.generation !== this.presenceGeneration || this.presenceLoad.common !== common) {
+      let byAgent = new Map<string, number>();
+      try { byAgent = presenceLastSeenByAgent(common); } catch { byAgent = new Map(); }
+      this.presenceLoad = { generation: this.presenceGeneration, common, byAgent };
+    }
+    if (!this.presenceLoad.byAgent.has(agentId)) return null;
+    return this.presenceLoad.byAgent.get(agentId) ?? null;
+  }
+
   public reapDeadAgents(): string[] {
+    this.presenceGeneration++;
     try { this.purgeIgnoredClaims(); } catch { /* Housekeeping must never block a session. */ }
     const now = Date.now();
     const agents = this.coordDb.db.prepare("SELECT * FROM agents WHERE status='active'").all() as unknown as AgentRecord[];
@@ -499,6 +601,8 @@ export class FencingAndAgentManager {
       if (!liveness.has(key)) liveness.set(key, FencingAndAgentManager.isProcessAlive(a.pid, a.pid_start_time));
       const alive = Boolean(liveness.get(key));
       if (!alive) return true;
+      // An idle auto-session whose desktop process is still open is not a peer.
+      if (this.isIdleSession(a, now)) return true;
       if (a.lease_expires_at <= now) {
         if (a.id.startsWith('auto-')) {
           toExtend.push(a.id);
@@ -534,8 +638,9 @@ export class FencingAndAgentManager {
         // Recheck after taking the writer lock: a heartbeat or replacement may have won.
         if (!current || current.status !== 'active' || current.registered_at !== previous.registered_at ||
             current.pid !== previous.pid || current.pid_start_time !== previous.pid_start_time) continue;
-        if (current.lease_expires_at > Date.now() && FencingAndAgentManager.isProcessAlive(current.pid, current.pid_start_time)) continue;
-        this.reclaim(current.id, 'dead', 'process_died_or_lease_expired');
+        const idle = this.isIdleSession(current, Date.now());
+        if (!idle && current.lease_expires_at > Date.now() && FencingAndAgentManager.isProcessAlive(current.pid, current.pid_start_time)) continue;
+        this.reclaim(current.id, 'dead', idle ? 'idle_session' : 'process_died_or_lease_expired');
         reaped.push(current.id);
       }
       return reaped;
@@ -601,6 +706,14 @@ export class FencingAndAgentManager {
   }
 
   private hash(token: string): string { return crypto.createHash('sha256').update(token).digest('hex'); }
+}
+
+function formatIdleAge(ms: number): string {
+  const minutes = Math.max(0, Math.round(ms / 60_000));
+  if (minutes < 1) return 'less than a minute';
+  if (minutes < 60) return `${minutes} minute${minutes === 1 ? '' : 's'}`;
+  const hours = Math.round(minutes / 60);
+  return `${hours} hour${hours === 1 ? '' : 's'}`;
 }
 
 /** Same overlap rule as lock acquisition, inlined so fencing does not import the lock engine. */

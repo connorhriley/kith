@@ -18,6 +18,7 @@ import {
   getAutoCapability,
   listRepoPresence,
   listSessionPresence,
+  autoSessionLeaseMs,
   promoteAutoSession,
   recordPresence,
   resolveHomeDir,
@@ -392,7 +393,7 @@ function handleAutoHook(subCmd: string, flags: Record<string, string | boolean>)
       try {
         try {
           autoEngine.fencing.resumeSession(cap.agentId, cap.sessionToken);
-          autoEngine.fencing.heartbeat(cap.agentId, 12 * 60 * 60 * 1000);
+          autoEngine.fencing.heartbeat(cap.agentId, autoSessionLeaseMs());
           const hasActiveTask = autoEngine.intents
             .listTasks()
             .some((t) => t.status === 'active' && t.owner_agent_id === cap.agentId);

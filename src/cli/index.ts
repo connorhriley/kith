@@ -343,7 +343,14 @@ async function main(): Promise<void> {
     const engine = new KithEngine(layout.checkoutRoot);
     try {
       const target = positional[2];
-      const result = clearAutoSession(resolveHomeDir(), engine, { repoCommonDir: layout.commonGitDir, target, conflictsOnly: Boolean(flags.conflicts) });
+      const caller = typeof process.env.KITH_AGENT_ID === 'string' ? process.env.KITH_AGENT_ID : undefined;
+      const result = clearAutoSession(resolveHomeDir(), engine, {
+        repoCommonDir: layout.commonGitDir,
+        target,
+        conflictsOnly: Boolean(flags.conflicts),
+        force: Boolean(flags.force),
+        callerAgentId: caller,
+      });
       console.log(`Cleared ${result.conflictsCleared} conflict(s)${result.agentId ? `; session ${result.agentId} ${result.reclaimed ? 'released' : 'was not active'}` : ''}.`);
     } finally { engine.close(); }
     return;

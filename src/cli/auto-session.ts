@@ -7,10 +7,20 @@ import path from 'node:path';
 import type { DatabaseSync as SqliteDatabaseSync } from 'node:sqlite';
 import { KithEngine } from '../core/engine.js';
 import { transferWorktreeRegistration } from '../core/worktree-adopt.js';
-import { FencingAndAgentManager } from '../core/fencing.js';
+import { FencingAndAgentManager, idleSessionThresholdMs } from '../core/fencing.js';
+import { presenceLastSeenByAgent } from '../core/presence-activity.js';
 import { isWithin, physicalPath, type RepositoryLayout } from '../core/repository.js';
 
+/** How long a presence row is kept after that session's own last hook. This is not a coordination lease. */
 const PRESENCE_TTL_MS = 12 * 60 * 60 * 1000;
+
+/**
+ * Lease written by a session's own hook. One real hook covers the idle window (20 minutes
+ * by default), not twelve hours. Another session's command does not call this.
+ */
+export function autoSessionLeaseMs(): number {
+  return idleSessionThresholdMs();
+}
 const require = createRequire(import.meta.url);
 
 function openSqlite(filePath: string): SqliteDatabaseSync {
@@ -363,6 +373,8 @@ export function recordPresence(
   }) ?? [];
 }
 
+export { presenceLastSeenByAgent };
+
 export function listRepoPresence(home: string | undefined, repoCommonDir: string): ActivePresence[] {
   const now = Date.now();
   return withPresenceDb(home, false, (db) => {
@@ -517,12 +529,19 @@ export function ownedByCaller(agentPid: number, callerPid: number): boolean {
 }
 
 /** A concurrent hook of the same session may have registered since our capability read. */
-function resumeFresh(home: string | undefined, engine: KithEngine, repoCommonDir: string, sessionKey: string) {
+function resumeFresh(
+  home: string | undefined,
+  engine: KithEngine,
+  repoCommonDir: string,
+  sessionKey: string,
+  renewLease: boolean,
+) {
   const cap = loadCapMap(home, repoCommonDir).get(sessionKey);
   if (!cap) return null;
   try {
     engine.fencing.resumeSession(cap.agentId, cap.sessionToken);
-    engine.fencing.heartbeat(cap.agentId, PRESENCE_TTL_MS);
+    // Heartbeat is this session's own activity. A peer sweep must not renew it.
+    if (renewLease) engine.fencing.heartbeat(cap.agentId, autoSessionLeaseMs());
     return { ...cap, newlyJoined: false };
   } catch { return null; }
 }
@@ -531,19 +550,21 @@ function registerOrResumeAgent(
   home: string | undefined,
   engine: KithEngine,
   existingCaps: Map<string, { agentId: string; sessionToken: string }>,
-  params: { repoCommonDir: string; sessionKey: string; client: string; pid: number }
+  params: { repoCommonDir: string; sessionKey: string; client: string; pid: number },
+  options: { renewLease?: boolean; activityAt?: number } = {},
 ): { agentId: string; sessionToken: string; newlyJoined: boolean } | null {
+  const renewLease = options.renewLease !== false;
   const existingCap = existingCaps.get(params.sessionKey);
   if (existingCap) {
     try {
       engine.fencing.resumeSession(existingCap.agentId, existingCap.sessionToken);
-      engine.fencing.heartbeat(existingCap.agentId, PRESENCE_TTL_MS);
+      if (renewLease) engine.fencing.heartbeat(existingCap.agentId, autoSessionLeaseMs());
       return { ...existingCap, newlyJoined: false };
     } catch {
       const current = engine.fencing.getAgent(existingCap.agentId);
       if (current?.status === 'active' && current.lease_expires_at > Date.now() &&
           FencingAndAgentManager.isProcessAlive(current.pid, current.pid_start_time)) {
-        const fresh = resumeFresh(home, engine, params.repoCommonDir, params.sessionKey);
+        const fresh = resumeFresh(home, engine, params.repoCommonDir, params.sessionKey, renewLease);
         if (fresh) return fresh;
         if (!ownedByCaller(current.pid, params.pid)) return null;
         engine.fencing.forceReclaimAgent(current.id, 'auto_session_token_lost');
@@ -556,7 +577,7 @@ function registerOrResumeAgent(
       FencingAndAgentManager.isProcessAlive(current.pid, current.pid_start_time)) {
     // Same owner process tree, token unknown to us: the session is ours, so take it over rather
     // than blocking every command it runs. A different live owner still stays a conflict.
-    const fresh = resumeFresh(home, engine, params.repoCommonDir, params.sessionKey);
+    const fresh = resumeFresh(home, engine, params.repoCommonDir, params.sessionKey, renewLease);
     if (fresh) return fresh;
     if (!ownedByCaller(current.pid, params.pid)) return null;
     engine.fencing.forceReclaimAgent(agentId, 'auto_session_token_lost');
@@ -565,8 +586,14 @@ function registerOrResumeAgent(
     id: agentId,
     client: params.client,
     pid: params.pid,
-    leaseDurationMs: PRESENCE_TTL_MS,
+    leaseDurationMs: autoSessionLeaseMs(),
   });
+  // A peer registered from someone else's hook keeps the peer's own last-seen time.
+  if (!renewLease && options.activityAt != null) {
+    const at = options.activityAt;
+    engine.coordDb.db.prepare('UPDATE agents SET last_heartbeat_at=?, lease_expires_at=? WHERE id=?')
+      .run(at, at + autoSessionLeaseMs(), reg.agent.id);
+  }
   saveCap(home, params.repoCommonDir, params.sessionKey, agentId, reg.sessionToken);
   return { agentId, sessionToken: reg.sessionToken, newlyJoined: true };
 }
@@ -635,9 +662,13 @@ export function promoteAutoSession(
     throw new AutoSessionConflictError(params.sessionKey);
   }
 
+  const now = Date.now();
   for (const peer of params.peers) {
     if (peer.sessionKey === params.sessionKey) continue;
     if (!Number.isSafeInteger(peer.pid) || peer.pid <= 0) continue;
+    // A desktop process can sit idle for hours. Its pid being alive is not a reason to
+    // register it or refresh its heartbeat from this hook.
+    if (now - peer.lastSeenAt >= idleSessionThresholdMs()) continue;
     try {
       process.kill(peer.pid, 0);
     } catch {
@@ -649,7 +680,7 @@ export function promoteAutoSession(
         sessionKey: peer.sessionKey,
         client: peer.client,
         pid: peer.pid,
-      });
+      }, { renewLease: false, activityAt: peer.lastSeenAt });
       if (peerSession && peer.touchedFiles.length) {
         engine.locks.acquireLocks({
           agentId: peerSession.agentId,
@@ -679,18 +710,30 @@ export function promoteAutoSession(
   return self;
 }
 
+export class SessionClearError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'SessionClearError';
+  }
+}
+
 /**
  * Operator escape hatch behind `kith session clear`: forget an auto-session's capability and
  * presence, release its claims, and delete conflicts recorded against it (or every conflict).
  * `target` is a session key (`claude:<id>`), an agent id (`auto-claude-1a2b3c4d`), or omitted
  * to clear conflicts only.
+ *
+ * Another agent may reap a session that is idle (no claims, locks, resources, or worktree, and
+ * no recent activity of its own). A session that still holds live work is refused. `--force`
+ * is the person override.
  */
 export function clearAutoSession(
   home: string | undefined,
   engine: KithEngine,
-  params: { repoCommonDir: string; target?: string; conflictsOnly?: boolean }
+  params: { repoCommonDir: string; target?: string; conflictsOnly?: boolean; force?: boolean; callerAgentId?: string }
 ): { agentId: string | null; reclaimed: boolean; conflictsCleared: number } {
   let agentId: string | null = null;
+  let idle = false;
   if (params.target) {
     const caps = loadCapMap(home, params.repoCommonDir);
     const bySession = caps.get(params.target);
@@ -698,6 +741,15 @@ export function clearAutoSession(
     if (!agentId) {
       const m = /^([a-z0-9_-]+):/i.exec(params.target);
       if (m) agentId = deterministicAgentId(m[1], params.target);
+    }
+    const targetBefore = agentId ? engine.fencing.getAgent(agentId) : null;
+    // Read idleness before presence is deleted. A stale presence row is what shows that a
+    // fresh heartbeat was not this session's own activity.
+    idle = targetBefore ? engine.fencing.isIdleSession(targetBefore) : false;
+    const clearingAnother = Boolean(params.callerAgentId && agentId && params.callerAgentId !== agentId);
+    if (clearingAnother && !params.conflictsOnly && !params.force && targetBefore?.status === 'active') {
+      const refusal = engine.fencing.sessionClearRefusal(targetBefore);
+      if (refusal) throw new SessionClearError(refusal);
     }
     clearPresenceAndCapability(home, params.target, params.repoCommonDir);
     for (const [key, cap] of caps) {
@@ -709,7 +761,16 @@ export function clearAutoSession(
     ? engine.coordDb.db.prepare('SELECT COUNT(*) AS n FROM conflicts WHERE agent_a=? OR agent_b=?').get(scope, scope)
     : engine.coordDb.db.prepare('SELECT COUNT(*) AS n FROM conflicts').get()) as { n: number };
   let reclaimed = false;
-  if (agentId && !params.conflictsOnly) reclaimed = engine.fencing.forceReclaimAgent(agentId);
+  if (agentId && !params.conflictsOnly) {
+    reclaimed = engine.fencing.forceReclaimAgent(agentId, params.force ? 'forced_clear' : idle ? 'idle_session_reaped' : 'manual_clear');
+  }
+  if (reclaimed && agentId) {
+    engine.coordDb.logEvent(params.callerAgentId ?? null, 'session_reaped', {
+      target: agentId,
+      reason: params.force ? 'forced' : idle ? 'idle' : 'manual',
+      caller: params.callerAgentId ?? null,
+    });
+  }
   engine.fencing.clearConflicts(scope);
   const conflictsCleared = Number(before.n);
   return { agentId, reclaimed, conflictsCleared };

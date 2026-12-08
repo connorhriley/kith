@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.4 — 2026-12-08
+
+- An idle auto-session no longer blocks Git. A live process id is not activity. The heartbeat moves only when that session's own hook or tool call runs. Another agent's command, and the sweep that checks whether a pid exists, do not refresh it. A session with no claims, locks, resources, or worktree, and no activity of its own for 20 minutes, does not trigger the shared-checkout guard. The next engine open reaps it. `KITH_IDLE_SESSION_MS` changes that window (1 minute through 6 hours). The hook lease that used to last 12 hours is that same window.
+- `git merge` is blocked only when another session is genuinely active in the same checkout or holds claims, locks, resources, or a worktree there. The guard parses git argv. `git merge-base`, `git log --merges`, `git merge-file`, and a branch name that contains "merge" are not `git merge`.
+- Another agent can `kith session clear <id>` when that session is idle. The clear writes a `session_reaped` audit event. A session that still holds live claims, locks, resources, a worktree, or recent activity is refused. The refusal names the reason and the command a person can run: `kith session clear <id> --force`.
+- After upgrading, run `kith install` so hooks and client entries use this runtime. Protocol stays 1.6.0. The storage schema stays 3. There is no database migration and no new table. Stop existing Kith connections first, and upgrade every coordinator that shares a repository together. The editor extension stays at 0.2.1.
+
 ## 0.2.3 — 2026-12-08
 
 - `-h` is treated as help on every subcommand and prints that command's usage instead of executing it. Previously `kith begin -h` claimed `**` and wrote `.coord`. `kith session start -h` started a session. The help path exits 0 and does not create a session or write `.coord`.
