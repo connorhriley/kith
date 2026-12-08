@@ -138,7 +138,8 @@ jobs:
     name: Publish MCP Registry
     needs: publish-npm
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    # The wait below is 10 minutes, and publish still retries after that.
+    timeout-minutes: 30
     environment: release
     permissions:
       id-token: write
@@ -147,6 +148,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
       - name: Install mcp-publisher
         run: |
           set -euo pipefail
@@ -156,6 +160,41 @@ jobs:
           echo "4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8  $archive" | sha256sum -c -
           tar -xzf "$archive" mcp-publisher
           chmod +x mcp-publisher
+      # 0.2.1 and 0.2.2 failed this job because the registry still returned 404
+      # for the version npm had just published. Wait until that version exists,
+      # then keep the publish retries below.
+      - name: Wait for the published npm version
+        run: |
+          set -euo pipefail
+          version="$(node -p "require('./package.json').version")"
+          echo "Waiting until kith-coord@${version} is visible (npm view, or https://registry.npmjs.org/kith-coord/${version})."
+          deadline=$((SECONDS + 600))
+          while true; do
+            cache="$(mktemp -d)"
+            if published="$(npm view "kith-coord@${version}" version --registry https://registry.npmjs.org --prefer-online --cache "$cache" 2>/dev/null)"; then
+              published="$(printf '%s' "$published" | tr -d '[:space:]')"
+            else
+              published=""
+            fi
+            rm -rf "$cache"
+            if [ "$published" = "$version" ]; then
+              echo "kith-coord@${version} is on the npm registry."
+              exit 0
+            fi
+            remaining=$((deadline - SECONDS))
+            if [ "$remaining" -le 0 ]; then
+              echo "kith-coord@${version} was not visible on the npm registry after 10 minutes."
+              echo "Last check: npm view kith-coord@${version} version --registry https://registry.npmjs.org"
+              echo "Registry URL: https://registry.npmjs.org/kith-coord/${version}"
+              exit 1
+            fi
+            pause=15
+            if [ "$remaining" -lt "$pause" ]; then
+              pause="$remaining"
+            fi
+            echo "kith-coord@${version} is not on the registry yet. Waiting ${pause}s."
+            sleep "$pause"
+          done
       - name: Publish server.json
         run: |
           set -euo pipefail
