@@ -7,6 +7,7 @@ import { CoordDatabase } from './db.js';
 import { FencingAndAgentManager } from './fencing.js';
 import { LockEngine } from './locks.js';
 import { ignoredPaths } from './git-ignore.js';
+import { createOwnedTempDir, removeOwnedTempDir, sweepStaleKithTempDirsOnce } from './temp-dirs.js';
 
 function isGitBlob(value: unknown): value is string {
   return typeof value === 'string' && /^[0-9a-f]{40,64}$/i.test(value);
@@ -531,7 +532,9 @@ export class ShadowGitEngine {
       && !mergeSettled.has(row.id));
     const batch = needMerge.slice(0, Math.max(0, maxMergeProbes));
     if (batch.length) {
-      const dir = fs.mkdtempSync(path.join(this.mergeProbeParent(), 'kith-merge-probe-'));
+      const parent = this.mergeProbeParent();
+      sweepStaleKithTempDirsOnce(parent);
+      const dir = createOwnedTempDir('kith-merge-probe-', parent);
       stats.probeDir = dir;
       try {
         for (const row of batch) {
@@ -541,7 +544,7 @@ export class ShadowGitEngine {
           else if (merged === 'conflict') mergeSettled.add(row.id);
         }
       } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
+        removeOwnedTempDir(dir);
       }
     }
     for (const row of parsed) {

@@ -91,7 +91,7 @@ The [extension guide](../extensions/editor/README.md) covers settings and existi
 Configure detected clients and add project instructions with:
 
 ```sh
-npx --yes --package kith-coord@0.2.4 kith setup
+npx --yes --package kith-coord@0.2.5 kith setup
 ```
 
 **`kith install`** is the one-command onboarding path. `kith setup` remains a compatible alias:
@@ -180,4 +180,4 @@ kith menubar /path/to/workspace  # macOS 12+, Intel or Apple Silicon
 
 The menu and editor lead with recorded tasks, current file claims, shared-resource waits and integrations that need inspection. A registered session without a task is shown separately. Saved checkouts and path comparisons stay in details; nothing is automatically deleted. The menu's default view omits the file-timestamp feed.
 
-**Watching only** means no active Kith task is recorded. Shared dirty paths are files to review before integration, not a proven merge conflict. **Status unavailable** remains explicit when state cannot be inspected safely. Reads use private snapshots without renewing owners or migrating the original database. See [observation limits](usage.md#optional-read-only-worktree-observations).
+**Watching only** means no active Kith task is recorded. Shared dirty paths are files to review before integration, not a proven merge conflict. **Status unavailable** remains explicit when state cannot be inspected safely. Reads use private snapshots without renewing owners or migrating the original database. The snapshot directory is removed before the command returns, and a startup sweep deletes leftovers older than an hour. See [observation limits](usage.md#optional-read-only-worktree-observations).

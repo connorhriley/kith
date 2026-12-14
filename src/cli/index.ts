@@ -24,6 +24,7 @@ import { runWithKith } from './run.js';
 import { installedCliPath } from './runtime.js';
 import { uninstallKith } from './setup-ledger.js';
 import { runWatchCommand } from './watch-command.js';
+import { sweepStaleKithTempDirsOnce } from '../core/temp-dirs.js';
 
 function suppressSqliteExperimentalWarning(): void {
   // Node's experimental SQLite warning adds noise to short-lived CLI and hook invocations.
@@ -74,6 +75,7 @@ async function runLegacySetupCommand(
 
 async function main(): Promise<void> {
   suppressSqliteExperimentalWarning();
+  sweepStaleKithTempDirsOnce();
   const { positional, flags, passthroughCmd } = parseFlags(process.argv.slice(2));
   const cmd = positional[0] ?? (!flags.help && !flags.version && !flags.json && (process.stdout.isTTY || Boolean(flags.human) || Boolean(flags.watch)) ? 'overview' : 'help');
   const subCmd = positional[1];
