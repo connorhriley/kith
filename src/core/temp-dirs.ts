@@ -1,0 +1,205 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { sqliteDatabase } from './db.js';
+import { FencingAndAgentManager } from './fencing.js';
+
+/** Marker inside a temp directory this process created. The sweep uses it to keep a live owner. */
+export const KITH_TEMP_OWNER_FILE = '.kith-owner.json';
+/** Leftover conflict snapshots older than this are removed. A live owner is kept. */
+export const OBSERVE_TEMP_MAX_AGE_MS = 60 * 60 * 1000;
+
+const TEMP_DIR_NAME = /^(?:kith-observe|kith-merge-probe)-[A-Za-z0-9]+$/;
+const WAL_COMPACT_MIN_BYTES = 1_048_576;
+
+interface OwnerMarker {
+  pid: number;
+  startTime: string | null;
+  createdAt: number;
+}
+
+const live = new Set<string>();
+const swept = new Set<string>();
+let signalsInstalled = false;
+
+function cleanupTracked(): void {
+  for (const dir of [...live]) {
+    live.delete(dir);
+    try { fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 }); } catch { /* The startup sweep removes anything still left. */ }
+  }
+}
+
+function installSignalCleanup(): void {
+  if (signalsInstalled) return;
+  signalsInstalled = true;
+  const onSignal = (signal: NodeJS.Signals) => {
+    cleanupTracked();
+    const others = process.listeners(signal).filter((listener) => listener !== onSignal);
+    if (others.length === 0) process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
+  // process.exit and an uncaught exception skip finally blocks. This still runs.
+  process.on('exit', cleanupTracked);
+}
+
+function ownStartTime(): string | null {
+  try { return FencingAndAgentManager.getProcessStartTime(process.pid); }
+  catch { return null; }
+}
+
+/** A private directory that is removed on success, failure, process.exit, SIGINT, and SIGTERM. */
+export function createOwnedTempDir(prefix: string, parent = os.tmpdir()): string {
+  installSignalCleanup();
+  const dir = fs.mkdtempSync(path.join(parent, prefix));
+  live.add(dir);
+  const marker: OwnerMarker = { pid: process.pid, startTime: ownStartTime(), createdAt: Date.now() };
+  try {
+    fs.writeFileSync(path.join(dir, KITH_TEMP_OWNER_FILE), JSON.stringify(marker), { mode: 0o600 });
+  } catch { /* This process still tracks the directory, and age covers a crash before the marker exists. */ }
+  return dir;
+}
+
+export function removeOwnedTempDir(dir: string): void {
+  live.delete(dir);
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+  } catch {
+    live.add(dir);
+  }
+}
+
+export function withOwnedTempDir<T>(prefix: string, fn: (dir: string) => T, parent?: string): T {
+  const dir = createOwnedTempDir(prefix, parent);
+  try {
+    return fn(dir);
+  } finally {
+    removeOwnedTempDir(dir);
+  }
+}
+
+function readMarker(dir: string): OwnerMarker | null {
+  try {
+    const raw = JSON.parse(fs.readFileSync(path.join(dir, KITH_TEMP_OWNER_FILE), 'utf8')) as Partial<OwnerMarker>;
+    if (!raw || typeof raw !== 'object') return null;
+    return {
+      pid: typeof raw.pid === 'number' ? raw.pid : -1,
+      startTime: typeof raw.startTime === 'string' && raw.startTime ? raw.startTime : null,
+      createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : Number.NaN,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function markerIsLive(marker: OwnerMarker): boolean {
+  if (!Number.isSafeInteger(marker.pid) || marker.pid <= 0) return false;
+  if (marker.startTime) {
+    try { return FencingAndAgentManager.isProcessAlive(marker.pid, marker.startTime); }
+    catch { return false; }
+  }
+  return marker.pid === process.pid;
+}
+
+/**
+ * Delete leftover `kith-observe-*` and `kith-merge-probe-*` directories in `directory`.
+ * A directory younger than an hour is kept. An older one is kept only when its marker
+ * names a process that is still alive, so a long read is not removed out from under it.
+ * Directories with no marker are the leaks left by older releases; the name is how Kith
+ * recognizes them.
+ */
+export function sweepStaleKithTempDirs(directory = os.tmpdir(), options: { maxAgeMs?: number; now?: number } = {}): number {
+  const maxAgeMs = options.maxAgeMs ?? OBSERVE_TEMP_MAX_AGE_MS;
+  const now = options.now ?? Date.now();
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(directory, { withFileTypes: true }); }
+  catch { return 0; }
+  let removed = 0;
+  for (const entry of entries) {
+    if (!TEMP_DIR_NAME.test(entry.name) || entry.isSymbolicLink() || !entry.isDirectory()) continue;
+    const full = path.join(directory, entry.name);
+    if (live.has(full)) continue;
+    const marker = readMarker(full);
+    if (marker && markerIsLive(marker)) continue;
+    const createdAt = marker && Number.isFinite(marker.createdAt) ? marker.createdAt : fs.statSync(full).mtimeMs;
+    if (now - createdAt < maxAgeMs) continue;
+    try {
+      fs.rmSync(full, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
+      removed++;
+    } catch { /* Leave a directory another process is already removing. */ }
+  }
+  return removed;
+}
+
+/** One sweep per directory per process. Safe to call from every command and hook. */
+export function sweepStaleKithTempDirsOnce(directory = os.tmpdir()): void {
+  let key = directory;
+  try { key = fs.realpathSync(directory); } catch { return; }
+  if (swept.has(key)) return;
+  swept.add(key);
+  try { sweepStaleKithTempDirs(directory); } catch { /* Cleanup must not break the command that triggered it. */ }
+}
+
+function copySnapshotFile(src: string, dest: string): void {
+  const flag = fs.constants.COPYFILE_FICLONE;
+  if (typeof flag === 'number') {
+    try {
+      fs.copyFileSync(src, dest, flag);
+      return;
+    } catch { /* Reflink is not available on this volume. */ }
+  }
+  fs.copyFileSync(src, dest);
+}
+
+function sqlString(value: string): string {
+  return `'${value.replaceAll("'", "''")}'`;
+}
+
+/**
+ * Copy `state.db` and its sidecars into `scratch` without opening the original.
+ * A WAL that is still large because a reader blocked checkpoint is then compacted
+ * to the logical database, so the directory is not a second copy of that WAL.
+ * The original files are not opened and their bytes are left unchanged.
+ */
+export function snapshotCoordinationDatabase(sourceDb: string, scratch: string): void {
+  for (const suffix of ['', '-wal', '-shm', '-journal']) {
+    const src = sourceDb + suffix;
+    if (!fs.existsSync(src)) continue;
+    const info = fs.lstatSync(src);
+    if (info.isSymbolicLink() || !info.isFile()) throw new Error('Database or sidecar is redirected or not a regular file');
+    const dest = path.join(scratch, `state.db${suffix}`);
+    copySnapshotFile(src, dest);
+    fs.chmodSync(dest, 0o600);
+  }
+  compactWalSnapshot(path.join(scratch, 'state.db'));
+}
+
+function compactWalSnapshot(dbFile: string): void {
+  const wal = `${dbFile}-wal`;
+  if (!fs.existsSync(wal) || fs.statSync(wal).size <= WAL_COMPACT_MIN_BYTES) return;
+  const compact = `${dbFile}.compact`;
+  let opened: { close(): void; exec(sql: string): void } | undefined;
+  try {
+    const DatabaseSync = sqliteDatabase();
+    opened = new DatabaseSync(dbFile, { readOnly: true });
+    opened.exec(`VACUUM INTO ${sqlString(compact)}`);
+  } catch {
+    fs.rmSync(compact, { force: true });
+    return;
+  } finally {
+    try { opened?.close(); } catch { /* Compaction already finished or never started. */ }
+  }
+  let compactSize = 0;
+  try { compactSize = fs.statSync(compact).size; } catch { return; }
+  const rawSize = ['', '-wal', '-shm', '-journal'].reduce((sum, suffix) => {
+    const file = dbFile + suffix;
+    return sum + (fs.existsSync(file) ? fs.statSync(file).size : 0);
+  }, 0);
+  if (compactSize <= 0 || compactSize >= rawSize) {
+    fs.rmSync(compact, { force: true });
+    return;
+  }
+  for (const suffix of ['', '-wal', '-shm', '-journal']) fs.rmSync(dbFile + suffix, { force: true });
+  fs.renameSync(compact, dbFile);
+  fs.chmodSync(dbFile, 0o600);
+}

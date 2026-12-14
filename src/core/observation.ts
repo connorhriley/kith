@@ -1,7 +1,6 @@
 import { KITH_PROTOCOL_VERSION } from '../version.js';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
-import os from 'node:os';
 import path from 'node:path';
 import type { DatabaseSync as Database } from 'node:sqlite';
 import { listRepoPresence, ownedByCaller } from '../cli/auto-session.js';
@@ -14,6 +13,7 @@ import { HANDOFF_SELECT, rowToHandoff, type HandoffRecord } from './handoff-stor
 import { workflowModeFrom, type WorkflowMode } from './mode.js';
 import { registrationFromRow, type WorktreeRegistration } from './worktree-adopt.js';
 import { buildBrief, type Brief } from './brief.js';
+import { createOwnedTempDir, removeOwnedTempDir, snapshotCoordinationDatabase, sweepStaleKithTempDirsOnce } from './temp-dirs.js';
 
 export function extractRecentAgentFiles(
   rows: Array<{ agent_id: string; event_type: string; payload_json: string }>
@@ -48,8 +48,9 @@ export function extractRecentAgentFiles(
   return result;
 }
 
-/** Copies a consistent stopped-state set before opening SQLite, so even SHM reconstruction cannot touch original recovery files. */
+/** Reads a private snapshot so SQLite cannot rewrite the original database or its sidecars. The snapshot directory is always removed. */
 export function readCoordinationState(directory = process.cwd(), options: { ownersOnly?: boolean; coordinationOnly?: boolean } = {}) {
+  sweepStaleKithTempDirsOnce();
   const layout = discoverRepository(directory), observedAt = Date.now();
   const empty = { protocolVersion: KITH_PROTOCOL_VERSION, observedAt, repository: { root: layout.checkoutRoot, commonGitDir: layout.commonGitDir, coordDir: layout.coordDir },
     runtime: { node: process.version }, state: 'missing' as 'ready'|'missing'|'unavailable', error: undefined as string|undefined,
@@ -79,10 +80,8 @@ export function readCoordinationState(directory = process.cwd(), options: { owne
       const s=fs.statSync(f,{bigint:true}); return [s.dev,s.ino,s.size,s.mtimeNs,s.ctimeNs].join(':');
     };
     const before = files.map(identity);
-    scratch = fs.mkdtempSync(path.join(os.tmpdir(),'kith-observe-'));
-    for (let i=0;i<files.length;i++) if (before[i]) {
-      const target = path.join(scratch,path.basename(files[i])); fs.copyFileSync(files[i],target); fs.chmodSync(target,0o600);
-    }
+    scratch = createOwnedTempDir('kith-observe-');
+    snapshotCoordinationDatabase(file, scratch);
     if (JSON.stringify(before)!==JSON.stringify(files.map(identity))) throw new Error('Coordination state changed during snapshot; stop writers or retry');
     db = new (sqliteDatabase())(path.join(scratch,'state.db'), {readOnly:true});
     db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000; BEGIN');
@@ -133,7 +132,10 @@ export function readCoordinationState(directory = process.cwd(), options: { owne
     };
     db.exec('COMMIT'); return state;
   } catch(error) { return {...empty,state:'unavailable' as const,error:error instanceof Error ? error.message : String(error)}; }
-  finally { db?.close(); if(scratch) fs.rmSync(scratch,{recursive:true,force:true}); }
+  finally {
+    try { db?.close(); } catch { /* Closing the snapshot must not keep the directory. */ }
+    if (scratch) removeOwnedTempDir(scratch);
+  }
 }
 
 /**

@@ -14,6 +14,7 @@ export * from './core/commit.js';
 export * from './core/broker.js';
 export * from './core/repository.js';
 export * from './core/observation.js';
+export { createOwnedTempDir, removeOwnedTempDir, sweepStaleKithTempDirs, withOwnedTempDir } from './core/temp-dirs.js';
 export * from './core/workspace-observation.js';
 export * from './core/gc.js';
 export * from './version.js';

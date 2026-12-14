@@ -35,6 +35,7 @@ import {
 import { CoWWorktreeManager } from './worktree-cow.js';
 import { isKithOwnedWorktree, type WorktreeBinding } from './worktree-adopt.js';
 import { recoverAbandonedRefGuards } from './shared-ref-update.js';
+import { sweepStaleKithTempDirsOnce } from './temp-dirs.js';
 
 export interface AgentUnreadDelta {
   events: CoordEvent[];
@@ -64,6 +65,7 @@ export class KithEngine {
   public readonly handoffs: HandoffEngine;
 
   constructor(repoRoot = process.cwd(), customDbPath?: string) {
+    sweepStaleKithTempDirsOnce();
     this.coordDb = new CoordDatabase(repoRoot, customDbPath);
     this.fencing = new FencingAndAgentManager(this.coordDb);
     this.locks = new LockEngine(this.coordDb, this.fencing);
