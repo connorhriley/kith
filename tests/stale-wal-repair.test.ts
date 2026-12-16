@@ -6,8 +6,8 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, expect, it } from 'vitest';
 import { doctorReport } from '../src/cli/doctor.js';
-import { repairCoordinationDatabase } from '../src/core/coord-wal.js';
-import { isCoordinationStateError } from '../src/core/state-error.js';
+import { interpretLsofOutput, repairCoordinationDatabase } from '../src/core/coord-wal.js';
+import { columnCheckError, isCoordinationStateError, isDatabaseLockError } from '../src/core/state-error.js';
 import { KithEngine, readCoordinationState } from '../src/index.js';
 
 const cli = path.resolve('dist/cli/index.js');
@@ -282,8 +282,12 @@ it('still blocks a pre-hook when the database is locked', () => {
     expect(output).not.toMatch(/was allowed/i);
     expect(isCoordinationStateError({ errcode: 5, message: 'database is locked' })).toBe(false);
     expect(isCoordinationStateError({ errcode: 6, message: 'database is locked' })).toBe(false);
+    const locked = Object.assign(new Error('database is locked'), { errcode: 5 });
+    expect(isDatabaseLockError(locked)).toBe(true);
+    expect(columnCheckError('locks', locked)).toBe(locked);
+    expect(columnCheckError('locks', new Error('no such column: expires_at')).name).toBe('CoordinationStateError');
   } finally { holder.close(); }
-}, 180_000);
+}, 45_000);
 
 it('still blocks a pre-hook when coordination paths are symlinks or legacy state is present', () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-symlink-hook-'));
@@ -392,6 +396,15 @@ it('does not move a WAL whose replay is damaged and whose epoch cannot be proved
   expect(report.action).not.toBe('moved-sidecars');
   expect(report.moved ?? []).not.toContain('state.db-wal');
   expect(fs.readFileSync(walPath)).toEqual(wal);
+});
+
+it('reads lsof holders even when the command exits 1', () => {
+  expect(interpretLsofOutput(1, 'p4242\n', 'lsof: WARNING: can\'t stat() state (1).db-wal\n', '99')).toEqual({
+    holders: ['4242'], checked: true,
+  });
+  expect(interpretLsofOutput(1, '', 'lsof: WARNING: can\'t stat() /tmp/state.db\n', '99').checked).toBe(false);
+  expect(interpretLsofOutput(1, '', '', '99')).toEqual({ holders: [], checked: true });
+  expect(interpretLsofOutput(0, 'p99\n', '', '99')).toEqual({ holders: [], checked: true });
 });
 
 it('prints repair in help', () => {

@@ -86,9 +86,9 @@ export function withOwnedTempDir<T>(prefix: string, fn: (dir: string) => T, pare
 function readMarker(dir: string): OwnerMarker | null {
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(dir, KITH_TEMP_OWNER_FILE), 'utf8')) as Partial<OwnerMarker>;
-    if (!raw || typeof raw !== 'object') return null;
+    if (!raw || typeof raw !== 'object' || typeof raw.pid !== 'number' || !Number.isSafeInteger(raw.pid)) return null;
     return {
-      pid: typeof raw.pid === 'number' ? raw.pid : -1,
+      pid: raw.pid,
       startTime: typeof raw.startTime === 'string' && raw.startTime ? raw.startTime : null,
       createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : Number.NaN,
     };

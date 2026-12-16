@@ -36,3 +36,17 @@ export function isCoordinationStateError(error: unknown): boolean {
   if (code === null || code === SQLITE_BUSY || code === SQLITE_LOCKED) return false;
   return UNREADABLE_SQLITE.has(code);
 }
+
+/** Another connection holds the database. This is contention, not unreadable state. */
+export function isDatabaseLockError(error: unknown): boolean {
+  const code = sqlitePrimaryCode(error);
+  if (code === SQLITE_BUSY || code === SQLITE_LOCKED) return true;
+  const message = error instanceof Error ? error.message : String(error);
+  return /database is locked|SQLITE_BUSY|SQLITE_LOCKED/i.test(message);
+}
+
+/** Column probes must not turn a lock error into a schema failure. */
+export function columnCheckError(table: string, error: unknown): Error {
+  if (isDatabaseLockError(error)) return error instanceof Error ? error : new Error(String(error));
+  return new CoordinationStateError(`Incomplete coordination schema (${table}). Preserve the database before repair.`, 'schema');
+}

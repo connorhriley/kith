@@ -333,13 +333,55 @@ function linuxHolders(files: string[]): string[] {
   return [...holders];
 }
 
+/** PIDs from one lsof invocation. Exit status 1 still lists holders when a sibling path only warned. */
+export function interpretLsofOutput(
+  status: number | null,
+  stdout: string,
+  stderr: string,
+  selfPid = String(process.pid),
+): { holders: string[]; checked: boolean } {
+  const holders = [...new Set([...stdout.matchAll(/^p(\d+)$/gm)].map((match) => match[1]))]
+    .filter((pid) => pid !== selfPid && pid !== '0');
+  if (holders.length > 0) return { holders, checked: true };
+  const warning = /warning|can't stat|permission denied|unknown file/i.test(stderr);
+  if (warning || (status !== 0 && status !== 1)) return { holders: [], checked: false };
+  return { holders: [], checked: true };
+}
+
+function lsofPaths(files: string[]): string[] {
+  const paths = new Set<string>();
+  for (const file of files) {
+    paths.add(file);
+    try { paths.add(fs.realpathSync(file)); } catch { /* Keep the path that exists. */ }
+  }
+  return [...paths];
+}
+
+function liveDatabaseFiles(files: string[]): string[] {
+  const live = files.filter((file) => {
+    const name = path.basename(file);
+    return name === 'state.db' || name === 'state.db-wal' || name === 'state.db-shm' || name === 'state.db-journal';
+  });
+  return live.length > 0 ? live : files;
+}
+
 function lsofHolders(files: string[]): { holders: string[]; checked: boolean } {
-  const result = spawnSync('lsof', ['-F', 'p', ...files], { encoding: 'utf8' });
-  if (result.error || (result.status !== 0 && result.status !== 1)) return { holders: [], checked: false };
-  if (result.status === 1) return { holders: [], checked: true };
-  const holders = [...new Set([...result.stdout.matchAll(/^p(\d+)$/gm)].map((match) => match[1]))]
-    .filter((pid) => pid !== String(process.pid));
-  return { holders, checked: true };
+  const holders = new Set<string>();
+  let unclear = false;
+  for (const file of lsofPaths(liveDatabaseFiles(files))) {
+    // -n -P skips name lookups. -t prints one pid per line. One file per call so a
+    // warning about `state (1).db-wal` cannot hide a holder of state.db, and so a
+    // /tmp symlink and its /private/tmp target are both asked about.
+    const result = spawnSync('lsof', ['-n', '-P', '-t', file], { encoding: 'utf8' });
+    if (result.error) return { holders: [], checked: false };
+    const stdout = (result.stdout ?? '').split(/\s+/).filter(Boolean).map((pid) => `p${pid}`).join('\n');
+    const parsed = interpretLsofOutput(result.status, stdout, result.stderr ?? '');
+    for (const pid of parsed.holders) holders.add(pid);
+    if (!parsed.checked) unclear = true;
+  }
+  if (holders.size > 0) return { holders: [...holders], checked: true };
+  if (unclear) return { holders: [], checked: false };
+  return { holders: [], checked: true };
 }
 
 function windowsBusy(file: string): { busy: boolean; checked: boolean } {

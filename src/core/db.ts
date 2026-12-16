@@ -3,7 +3,7 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { discoverRepository, isWithin, physicalPath } from './repository.js';
-import { CoordinationStateError } from './state-error.js';
+import { columnCheckError, CoordinationStateError, isDatabaseLockError } from './state-error.js';
 
 const require = createRequire(import.meta.url);
 let sqlite: { DatabaseSync: typeof DatabaseSyncType } | undefined;
@@ -13,6 +13,24 @@ let sqlite: { DatabaseSync: typeof DatabaseSyncType } | undefined;
  */
 export function sqliteDatabase(): typeof DatabaseSyncType {
   return (sqlite ??= require('node:sqlite') as { DatabaseSync: typeof DatabaseSyncType }).DatabaseSync;
+}
+
+const BUSY_TIMEOUT_MS = 10_000;
+
+/**
+ * Open SQLite with a busy handler installed before the first lock.
+ * `timeout` exists from Node 22.16; older 22.13 builds reject the option, and the
+ * pragma below is the fallback. Without a handler, macOS can block in fcntl until
+ * the other connection commits.
+ */
+function openSqlite(file: string, readOnly: boolean): DatabaseSyncType {
+  const DatabaseSync = sqliteDatabase();
+  const common = readOnly ? { readOnly: true as const } : {};
+  try {
+    return new DatabaseSync(file, { ...common, timeout: BUSY_TIMEOUT_MS });
+  } catch {
+    return new DatabaseSync(file, common);
+  }
 }
 
 export interface CoordEvent {
@@ -59,7 +77,7 @@ export class CoordDatabase {
     }
     // Reject unknown state through a read-only connection before pragmas, checkpoints or setup writes.
     if (fs.existsSync(this.dbPath)) {
-      const probe = new (sqliteDatabase())(this.dbPath, { readOnly: true });
+      const probe = openSqlite(this.dbPath, true);
       try {
         probe.exec('PRAGMA busy_timeout=10000; BEGIN');
         CoordDatabase.schemaVersion(probe, !recoveryFiles);
@@ -76,7 +94,7 @@ export class CoordDatabase {
       fs.mkdirSync(target, { recursive: true });
     }
 
-    this.db = new (sqliteDatabase())(this.dbPath);
+    this.db = openSqlite(this.dbPath, false);
 
     try {
       this.configurePragmas(); this.migrate(!recoveryFiles);
@@ -135,7 +153,7 @@ export class CoordDatabase {
     };
     for (const [table, fields] of Object.entries(columns)) {
       try { db.prepare(`SELECT ${fields} FROM ${table} LIMIT 0`); }
-      catch { throw new CoordinationStateError(`Incomplete coordination schema (${table}). Preserve the database before repair.`, 'schema'); }
+      catch (err) { throw columnCheckError(table, err); }
     }
     const epoch = CoordDatabase.fencingEpoch(db);
     const tokens = ['SELECT fencing_token AS token FROM locks', 'SELECT fencing_token FROM tasks',
@@ -404,12 +422,15 @@ export class CoordDatabase {
         }
       } catch (err: unknown) {
         this.inTransaction = false;
-        const msg = err instanceof Error ? err.message : String(err);
-        if (
-          attempt < maxRetries &&
-          (msg.includes('SQLITE_BUSY') || msg.includes('database is locked'))
-        ) {
+        if (attempt < maxRetries && isDatabaseLockError(err)) {
           attempt++;
+          // BEGIN IMMEDIATE already waited busy_timeout. Further attempts must not
+          // each wait that long again: twelve full waits run past three minutes on
+          // macOS and the hook never returns. A short retry still catches a lock
+          // released as the first wait ended.
+          if (attempt === 1) {
+            try { this.db.exec('PRAGMA busy_timeout = 50'); } catch { /* Keep the previous timeout. */ }
+          }
           const sleepMs = Math.min(250, 5 * Math.pow(1.5, attempt) + Math.random() * 10);
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.round(sleepMs));
           continue;
