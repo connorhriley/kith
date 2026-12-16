@@ -237,41 +237,36 @@ function judge(dbPath: string): Judgement {
   let moveCanonical = false;
   let verdict: WalDiagnosis['verdict'] = 'none';
   let detail = 'No WAL sidecars.';
+  const framesLookNewer = frameEpoch !== null && main.fencingEpoch !== null && frameEpoch > main.fencingEpoch;
+  const sqliteEpoch = replay?.integrity === 'ok' ? replay.fencingEpoch : null;
   if (!hasWal && !hasShm) {
     verdict = 'none';
   } else if (!hasWal && hasShm) {
     moveCanonical = true;
     verdict = 'stale';
     detail = `state.db-shm has no WAL beside a healthy main file (fencing epoch ${main.fencingEpoch ?? 'unknown'}). Run \`kith repair\`. It copies a backup, then moves the SHM aside without deleting it.`;
-  } else if (replay && replay.integrity === 'ok' && replay.fencingEpoch !== null && main.fencingEpoch !== null && replay.fencingEpoch > main.fencingEpoch) {
+  } else if (framesLookNewer || (sqliteEpoch !== null && main.fencingEpoch !== null && sqliteEpoch > main.fencingEpoch)) {
     verdict = 'newer';
-    detail = `state.db-wal is newer than the checkpointed main file (epoch ${replay.fencingEpoch}, main ${main.fencingEpoch}). It was kept.`;
-  } else if (replay && replay.integrity === 'ok' && replay.fencingEpoch !== null && main.fencingEpoch !== null && replay.fencingEpoch === main.fencingEpoch) {
+    detail = `state.db-wal is newer than the checkpointed main file (epoch ${sqliteEpoch ?? frameEpoch}, main ${main.fencingEpoch}). It was kept.`;
+  } else if (sqliteEpoch !== null && main.fencingEpoch !== null && sqliteEpoch === main.fencingEpoch && !framesLookNewer) {
     verdict = 'healthy';
     detail = `state.db-wal matches the main file (fencing epoch ${main.fencingEpoch}).`;
-  } else if (replay && main.fencingEpoch !== null && replay.fencingEpoch !== null && replay.fencingEpoch < main.fencingEpoch && (frameEpoch === null || frameEpoch <= main.fencingEpoch)) {
+  } else if (sqliteEpoch !== null && main.fencingEpoch !== null && sqliteEpoch < main.fencingEpoch && !framesLookNewer) {
     moveCanonical = true;
     verdict = 'stale';
-    detail = `Stale state.db-wal is older than the healthy main file (epoch ${main.fencingEpoch}; replaying the WAL shows ${replay.fencingEpoch}). Run \`kith repair\`. Repair copies a backup, then moves the WAL and SHM aside without deleting them.`;
-  } else if (replay && replay.integrity !== 'ok' && main.fencingEpoch !== null && frameEpoch !== null && frameEpoch <= main.fencingEpoch) {
-    moveCanonical = true;
-    verdict = 'stale';
-    detail = `Stale state.db-wal makes the healthy main file look damaged (${replay.error ?? replay.integrity}; main epoch ${main.fencingEpoch}, WAL frames reach ${frameEpoch}). Run \`kith repair\`. Repair copies a backup, then moves the WAL and SHM aside without deleting them.`;
-  } else if (frameEpoch !== null && main.fencingEpoch !== null && frameEpoch > main.fencingEpoch) {
-    verdict = 'newer';
-    detail = `state.db-wal frames contain fencing epoch ${frameEpoch}, newer than the main file's ${main.fencingEpoch}. It was kept.`;
+    detail = `Stale state.db-wal is older than the healthy main file (epoch ${main.fencingEpoch}; replaying the WAL shows ${sqliteEpoch}). Run \`kith repair\`. Repair copies a backup, then moves the WAL and SHM aside without deleting them.`;
   } else if (hasWal || hasShm) {
     verdict = 'uncertain';
-    detail = 'The WAL sidecar could not be proved older or newer than the main file. It was left in place. Do not delete it.';
+    detail = 'The WAL sidecar could not be proved older or newer than the main file. A damaged replay can hide newer pages, so it was left in place. Do not delete it.';
   }
   const moveStrays: string[] = [];
   const keepStrays: string[] = [];
   const strayMightBeNewer = (view: SidecarView, frame: number | null): boolean => {
     if (main.fencingEpoch === null) return true;
-    if (view.fencingEpoch !== null && view.fencingEpoch > main.fencingEpoch) return true;
     if (frame !== null && frame > main.fencingEpoch) return true;
-    // A file we cannot parse and cannot read might still hold a newer page.
-    return frame === null && view.fencingEpoch === null;
+    // Only a consistent SQLite read of an older epoch proves the stray is safe to move.
+    if (view.integrity !== 'ok' || view.fencingEpoch === null) return true;
+    return view.fencingEpoch >= main.fencingEpoch;
   };
   for (const name of strays) {
     const strayPath = path.join(coordDir, name);
@@ -387,7 +382,12 @@ function sidecarFiles(dbPath: string): string[] {
   return files;
 }
 
-export function repairCoordinationDatabase(directory: string): RepairReport {
+export interface RepairOptions {
+  /** Runs after the backup and the decision to move, immediately before the holder recheck. */
+  beforeMove?: () => void;
+}
+
+export function repairCoordinationDatabase(directory: string, options: RepairOptions = {}): RepairReport {
   const layout = discoverRepository(directory);
   const dbPath = path.join(layout.coordDir, 'state.db');
   const notes: string[] = [];
@@ -455,6 +455,16 @@ export function repairCoordinationDatabase(directory: string): RepairReport {
       main: { integrity: diagnosis.main.integrity, fencingEpoch: diagnosis.main.fencingEpoch },
       ...(diagnosis.withWal ? { withWal: { integrity: diagnosis.withWal.integrity, fencingEpoch: diagnosis.withWal.fencingEpoch, ...(diagnosis.withWal.error ? { error: diagnosis.withWal.error } : {}) } } : {}),
       notes: [diagnosis.detail, `Backup: ${backupDir}`],
+    });
+  }
+  options.beforeMove?.();
+  const again = openHolders(watched);
+  if (!again.checked || again.holders.length > 0) {
+    const who = again.holders.length ? again.holders.map((pid) => `pid ${pid}`).join(', ') : 'an unknown process';
+    return report({
+      ok: false, action: 'refused', backupDir, moved: [], kept,
+      main: { integrity: diagnosis.main.integrity, fencingEpoch: diagnosis.main.fencingEpoch },
+      notes: [`A process opened the coordination database after the backup was written (${who}). Nothing was moved. Stop Kith clients and run kith repair again.`, `Backup: ${backupDir}`],
     });
   }
   const asideDir = path.join(layout.coordDir, 'repair-aside', path.basename(backupDir));

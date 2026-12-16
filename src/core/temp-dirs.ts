@@ -110,6 +110,8 @@ function markerIsLive(marker: OwnerMarker): boolean {
  * Delete leftover `kith-observe-*` and `kith-merge-probe-*` directories in `directory`.
  * A directory younger than an hour is kept. An older one is kept only when its marker
  * names a process that is still alive, so a long read is not removed out from under it.
+ * A marker with a negative pid was abandoned after a failed delete and is removed
+ * on the next sweep even when the directory is younger than an hour.
  * Directories with no marker are the leaks left by older releases; the name is how Kith
  * recognizes them.
  */
@@ -125,9 +127,12 @@ export function sweepStaleKithTempDirs(directory = os.tmpdir(), options: { maxAg
     const full = path.join(directory, entry.name);
     if (live.has(full)) continue;
     const marker = readMarker(full);
-    if (marker && markerIsLive(marker)) continue;
-    const createdAt = marker && Number.isFinite(marker.createdAt) ? marker.createdAt : fs.statSync(full).mtimeMs;
-    if (now - createdAt < maxAgeMs) continue;
+    const abandoned = Boolean(marker && marker.pid < 0);
+    if (!abandoned) {
+      if (marker && markerIsLive(marker)) continue;
+      const createdAt = marker && Number.isFinite(marker.createdAt) ? marker.createdAt : fs.statSync(full).mtimeMs;
+      if (now - createdAt < maxAgeMs) continue;
+    }
     try {
       fs.rmSync(full, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       removed++;

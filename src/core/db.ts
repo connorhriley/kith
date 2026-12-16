@@ -3,6 +3,7 @@ import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { discoverRepository, isWithin, physicalPath } from './repository.js';
+import { CoordinationStateError } from './state-error.js';
 
 const require = createRequire(import.meta.url);
 let sqlite: { DatabaseSync: typeof DatabaseSyncType } | undefined;
@@ -63,7 +64,7 @@ export class CoordDatabase {
         probe.exec('PRAGMA busy_timeout=10000; BEGIN');
         CoordDatabase.schemaVersion(probe, !recoveryFiles);
         const check = probe.prepare('PRAGMA quick_check(1)').get() as { quick_check: string };
-        if (check.quick_check !== 'ok') throw new Error('Damaged coordination database. Preserve all state before repair.');
+        if (check.quick_check !== 'ok') throw new CoordinationStateError('Damaged coordination database. Preserve all state before repair.', 'corrupt');
       } finally { probe.close(); }
     }
     fs.mkdirSync(this.coordDir, { recursive: true, mode: 0o700 });
@@ -87,7 +88,7 @@ export class CoordDatabase {
   public static inspectSchema(db: DatabaseSyncType): number {
     const version = this.schemaVersion(db, false);
     const check = db.prepare('PRAGMA quick_check(1)').get() as { quick_check: string };
-    if (check.quick_check !== 'ok') throw new Error('Damaged coordination database. Preserve all state before repair.');
+    if (check.quick_check !== 'ok') throw new CoordinationStateError('Damaged coordination database. Preserve all state before repair.', 'corrupt');
     return version;
   }
 
@@ -104,20 +105,20 @@ export class CoordDatabase {
   private static schemaVersion(db: DatabaseSyncType, allowEmpty: boolean): number {
     const tables = db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name NOT GLOB 'sqlite_*'").all() as Array<{ name: string }>;
     if (!tables.length) {
-      if (!allowEmpty) throw new Error('Empty coordination database with existing recovery files. Preserve all state before repair.');
+      if (!allowEmpty) throw new CoordinationStateError('Empty coordination database with existing recovery files. Preserve all state before repair.', 'schema');
       return 1; // Fresh or interrupted first initialization, with no recovery files.
     }
-    if (!tables.some(table => table.name === 'meta')) throw new Error('Missing coordination schema metadata. Preserve the database before repair.');
+    if (!tables.some(table => table.name === 'meta')) throw new CoordinationStateError('Missing coordination schema metadata. Preserve the database before repair.', 'schema');
     const row = db.prepare("SELECT value FROM meta WHERE key='schema_version'").get() as { value: string } | undefined;
     if (row?.value !== '1' && row?.value !== '2' && row?.value !== '3') {
-      throw new Error(`Unsupported coordination schema version: ${String(row?.value)}. Preserve the database before upgrading or repairing it.`);
+      throw new CoordinationStateError(`Unsupported coordination schema version: ${String(row?.value)}. Preserve the database before upgrading or repairing it.`, 'schema');
     }
     const version = Number(row.value);
     const required = ['agents', 'tasks', 'locks', 'file_deps', 'contracts', 'conflicts', 'merge_queue', 'resources', 'quarantine', 'events',
       ...(version >= 2 ? ['agent_sessions', 'mutex_waiters', 'mutex_runs'] : []),
       ...(version >= 3 ? ['mcp_operations'] : [])];
     if (required.some(name => !tables.some(table => table.name === name))) {
-      throw new Error('Incomplete coordination schema. Preserve the database before repair.');
+      throw new CoordinationStateError('Incomplete coordination schema. Preserve the database before repair.', 'schema');
     }
     // Check ownership fields that could otherwise make live owners or guards appear absent.
     const columns: Record<string, string> = {
@@ -134,7 +135,7 @@ export class CoordDatabase {
     };
     for (const [table, fields] of Object.entries(columns)) {
       try { db.prepare(`SELECT ${fields} FROM ${table} LIMIT 0`); }
-      catch { throw new Error(`Incomplete coordination schema (${table}). Preserve the database before repair.`); }
+      catch { throw new CoordinationStateError(`Incomplete coordination schema (${table}). Preserve the database before repair.`, 'schema'); }
     }
     const epoch = CoordDatabase.fencingEpoch(db);
     const tokens = ['SELECT fencing_token AS token FROM locks', 'SELECT fencing_token FROM tasks',
@@ -142,7 +143,7 @@ export class CoordDatabase {
       ...(version >= 2 ? ['SELECT epoch FROM agent_sessions', 'SELECT session_epoch FROM mutex_waiters', 'SELECT fencing_token FROM mutex_runs'] : []),
       ...(version >= 3 ? ['SELECT session_epoch FROM mcp_operations'] : [])];
     if (db.prepare(`SELECT 1 FROM (${tokens.join(' UNION ALL ')}) WHERE token IS NOT NULL AND (typeof(token)!='integer' OR token<0 OR token>?) LIMIT 1`).get(epoch)) {
-      throw new Error('Invalid or regressed fencing counter. Preserve the database before repair.');
+      throw new CoordinationStateError('Invalid or regressed fencing counter. Preserve the database before repair.', 'fencing');
     }
     return version;
   }
@@ -151,7 +152,7 @@ export class CoordDatabase {
     const row = db.prepare("SELECT value FROM meta WHERE key='fencing_epoch'").get() as { value: string } | undefined;
     const epoch = Number(row?.value);
     if (!row || typeof row.value !== 'string' || !/^(0|[1-9][0-9]*)$/.test(row.value) || !Number.isSafeInteger(epoch)) {
-      throw new Error('Missing or invalid fencing counter. Preserve the database before repair.');
+      throw new CoordinationStateError('Missing or invalid fencing counter. Preserve the database before repair.', 'fencing');
     }
     return epoch;
   }

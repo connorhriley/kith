@@ -2,9 +2,9 @@
 
 ## Unreleased
 
-- A pre-tool hook no longer blocks every shell command when Kith cannot read its own coordination database. Schema errors, a regressed fencing counter, a stale WAL, and SQLite corruption allow the action and tell you to run `kith doctor`. A hook still exits 2 when it has found a lock conflict or other policy violation for that action. `KITH_HOOKS=off` skips hooks for that process without editing hook config.
-- `kith repair` copies `state.db` and its sidecars into `.coord/repair-backups/`, then moves a stale WAL, SHM, or stray sidecar into `.coord/repair-aside/` when the main file is healthy and the WAL is older. It does not delete those files. It refuses while a process has the database open, when the WAL holds a newer fencing epoch, when the main file itself is damaged, or when a rollback journal may hold newer pages. `kith doctor` explains this stale-WAL case.
-- Failed coordination reads remove their `kith-observe-*` snapshot before returning. A snapshot that cannot be removed is marked so the next startup sweep can delete it.
+- A pre-tool hook no longer blocks every shell command when the coordination database is unreadable or invalid: schema errors, a regressed fencing counter, a stale WAL, and SQLite corruption allow the action and tell you to run `kith doctor`. A hook still exits 2 for a lock conflict, a database that is locked by another process, a symlink in the coordination directory, and legacy checkout-local state. `KITH_HOOKS=off` skips hooks for that process without editing hook config.
+- `kith repair` copies `state.db` and its sidecars into `.coord/repair-backups/`, checks again that no process has the database open, then moves a stale WAL, SHM, or stray sidecar into `.coord/repair-aside/` only when SQLite can read the replay as a consistent older database. It does not delete those files. It leaves a WAL in place when the replay is newer, damaged, or its epoch cannot be read, when the main file itself is damaged, or when a rollback journal may hold newer pages. `kith doctor` explains this stale-WAL case.
+- Failed coordination reads remove their `kith-observe-*` snapshot before returning. If removal fails, the snapshot is marked abandoned and the next startup sweep deletes it even when the directory is younger than an hour. Other leftovers are still kept until they are an hour old.
 
 ## 0.2.5 — 2026-12-14
 
