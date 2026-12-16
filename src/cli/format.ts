@@ -62,6 +62,15 @@ export function formatGcHuman(report: GcReport): string {
   return lines.join('\n');
 }
 
+export function formatRepairHuman(report: { ok?: boolean; action?: string; notes?: string[]; moved?: string[]; backupDir?: string; asideDir?: string }): string {
+  const lines = [`Kith repair: ${report.action ?? (report.ok ? 'done' : 'refused')}`];
+  for (const note of report.notes ?? []) lines.push(`  ${note}`);
+  if (report.moved?.length) lines.push(`  Moved aside: ${report.moved.join(', ')}`);
+  if (report.backupDir) lines.push(`  Backup: ${report.backupDir}`);
+  if (report.asideDir) lines.push(`  Aside: ${report.asideDir}`);
+  return lines.join('\n');
+}
+
 export function formatDoctorHuman(report: Record<string, any>): string {
   const repoLabel = typeof report.repository === 'string'
     ? report.repository

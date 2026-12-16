@@ -131,7 +131,17 @@ export function readCoordinationState(directory = process.cwd(), options: { owne
       workspaces:options.coordinationOnly ? [] : observeWorkspaces(layout.checkoutRoot,agents,observedAt),
     };
     db.exec('COMMIT'); return state;
-  } catch(error) { return {...empty,state:'unavailable' as const,error:error instanceof Error ? error.message : String(error)}; }
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    try { db?.exec('ROLLBACK'); } catch { /* The snapshot may have no open transaction. */ }
+    try { db?.close(); } catch { /* Closing the snapshot must not keep the directory. */ }
+    db = undefined;
+    if (scratch) {
+      removeOwnedTempDir(scratch);
+      scratch = undefined;
+    }
+    return { ...empty, state: 'unavailable' as const, error: message };
+  }
   finally {
     try { db?.close(); } catch { /* Closing the snapshot must not keep the directory. */ }
     if (scratch) removeOwnedTempDir(scratch);

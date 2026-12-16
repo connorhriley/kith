@@ -6,6 +6,7 @@ import { parse as parseToml } from 'smol-toml';
 import { branchIsCheckedOutElsewhere, listGitWorktrees } from '../core/worktree-adopt.js';
 import { isWithin, physicalPath, discoverRepository } from '../core/repository.js';
 import { recoverAbandonedRefGuards } from '../core/shared-ref-update.js';
+import { diagnoseCoordinationWal } from '../core/coord-wal.js';
 import { readCoordinationState } from '../core/observation.js';
 import { launchAgentPath } from './autostart.js';
 import { claudeKithPluginStatus } from './claude-plugin.js';
@@ -77,6 +78,10 @@ export function doctorReport(directory=process.cwd(), home=os.homedir()) {
   else check('mcp-configuration', false, 'Use global kith install, the Claude Code plugin, or project kith init for your client; configuration alone does not establish a connection');
   if(state.state==='ready') check('workflow-mode',true,state.workflowMode==='main'?'main-checkout mode: agents share the main checkout and no worktrees are created (change with kith mode worktrees)':state.workflowModeConfigured?'worktree mode: each agent can work in an isolated worktree (change with kith mode main)':'worktree mode (default, not explicitly set — run kith mode main or kith mode worktrees to pin)');
   check('coordination-state',state.state!=='unavailable',state.state==='ready'?'Schema and counters validated on a private snapshot':state.error??'No project state yet; the first owned task initializes it. No state was created by doctor');
+  const wal = diagnoseCoordinationWal(path.join(state.repository.coordDir, 'state.db'));
+  if (wal.applicable && wal.verdict !== 'none' && wal.verdict !== 'healthy' && wal.verdict !== 'newer') {
+    check('wal-sidecars', wal.ok, wal.detail);
+  }
   const globalClaudeHooks = path.join(realHome, '.claude/settings.json');
   const pluginHookDetail = 'Claude Code plugin hooks are configured and run npx -y kith-coord. Use kith install when you also want Cursor, Codex, and the macOS menu bar.';
   if (fs.existsSync(globalClaudeHooks)) {

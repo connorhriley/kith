@@ -133,6 +133,21 @@ it('sweeps stale kith-observe and merge-probe dirs and keeps fresh or live ones'
   sweepStaleKithTempDirs(os.tmpdir(), { now: Date.now() });
   expect(fs.existsSync(deadMarker)).toBe(false);
   expect(fs.existsSync(fresh)).toBe(true);
+
+  const abandoned = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-observe-'));
+  scratchDirs.push(abandoned);
+  fs.writeFileSync(path.join(abandoned, KITH_TEMP_OWNER_FILE), JSON.stringify({
+    pid: -1, startTime: null, createdAt: Date.now(),
+  }));
+  sweepStaleKithTempDirs(os.tmpdir(), { now: Date.now() });
+  expect(fs.existsSync(abandoned)).toBe(false);
+  expect(fs.existsSync(fresh)).toBe(true);
+
+  const garbled = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-observe-'));
+  scratchDirs.push(garbled);
+  fs.writeFileSync(path.join(garbled, KITH_TEMP_OWNER_FILE), JSON.stringify({ pid: 'nope', createdAt: Date.now() }));
+  sweepStaleKithTempDirs(os.tmpdir(), { now: Date.now() });
+  expect(fs.existsSync(garbled)).toBe(true);
 });
 
 it('compacts a checkpoint-blocked WAL instead of keeping a second full copy', () => {

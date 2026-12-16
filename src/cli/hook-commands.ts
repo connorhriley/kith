@@ -25,6 +25,7 @@ import {
   resolveHookStartDir,
   resolvePersistentOwnerPid,
 } from './auto-session.js';
+import { isCoordinationStateError } from '../core/state-error.js';
 import { enforcementMode, HookHandler } from './hook-handler.js';
 import { newerGlobalKithVersion, staleRuntimeNotice } from './runtime-pin.js';
 
@@ -116,6 +117,29 @@ export function presentHookMessage(message: string): string {
 }
 
 const HOOK_SUBCOMMANDS = ['pre', 'post', 'pre-commit', 'session-start', 'stop'] as const;
+
+/** `KITH_HOOKS=off` skips every hook for this process and the children that inherit it. */
+export function hooksDisabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return typeof env.KITH_HOOKS === 'string' && env.KITH_HOOKS.trim().toLowerCase() === 'off';
+}
+
+function allowDespiteStateError(phase: string, flags: Record<string, string | boolean>, err: unknown): void {
+  const detail = err instanceof Error ? err.message : String(err);
+  const warning = presentHookMessage(
+    `[kith] Could not check coordination state, so this was allowed. ${detail} Run \`kith doctor\`. If it reports a stale WAL, run \`kith repair\`.`
+  );
+  if (flags.client === 'cursor' && (phase === 'pre' || phase === 'post')) {
+    console.log(JSON.stringify(phase === 'pre'
+      ? { permission: 'allow', user_message: warning, agent_message: warning }
+      : { additional_context: warning }));
+  } else if (phase === 'pre') {
+    console.error(warning);
+    console.log(JSON.stringify({ hookSpecificOutput: { hookEventName: 'PreToolUse', additionalContext: warning } }));
+  } else {
+    console.error(warning);
+  }
+  process.exitCode = 0;
+}
 
 /** True when the caller presented any Kith identity: an agent ID or session token by flag or environment. */
 export function hasKithIdentity(flags: Record<string, string | boolean>): boolean {
@@ -503,8 +527,12 @@ function handleAutoHook(subCmd: string, flags: Record<string, string | boolean>)
         : undefined,
     });
   } catch (err) {
-    // Enforcement was required (state exists, or a second session is present). A pre-hook
-    // that cannot finish the check must not allow the edit.
+    // A conflict the check actually found still blocks. Kith's own database, schema,
+    // fencing, or WAL failure must not block the edit; the user is told to run doctor.
+    if (isCoordinationStateError(err)) {
+      allowDespiteStateError(subCmd, flags, err);
+      return;
+    }
     if (subCmd === 'pre') {
       blockUncheckedPre(flags, err);
       return;
@@ -524,6 +552,10 @@ export function handleHookCommand(params: {
   if (!subCmd || !(HOOK_SUBCOMMANDS as readonly string[]).includes(subCmd)) {
     throw new Error(`Expected kith hook ${HOOK_SUBCOMMANDS.join('|')}`);
   }
+  if (hooksDisabled()) {
+    passThroughHook(subCmd, flags.client);
+    return;
+  }
   if (subCmd === 'session-start') {
     handleSessionStartHook(flags);
     return;
@@ -534,7 +566,16 @@ export function handleHookCommand(params: {
     return;
   }
 
-  const engine = new KithEngine(repoRoot);
+  let engine: KithEngine;
+  try {
+    engine = new KithEngine(repoRoot);
+  } catch (err) {
+    if (isCoordinationStateError(err)) {
+      allowDespiteStateError(subCmd, flags, err);
+      return;
+    }
+    throw err;
+  }
   try {
     const agentId = String(flags.agent ?? process.env.KITH_AGENT_ID ?? `cli-${process.pid}`);
     const sessionToken = typeof flags['session-token'] === 'string' ? flags['session-token']
@@ -547,6 +588,12 @@ export function handleHookCommand(params: {
     if (!sessionToken) throw new SessionOwnershipError(hookAgentId);
     engine.fencing.resumeSession(hookAgentId, sessionToken);
     runHookPhase({ engine, subCmd, flags, stdinPayload, agentId: hookAgentId });
+  } catch (err) {
+    if (isCoordinationStateError(err)) {
+      allowDespiteStateError(subCmd, flags, err);
+      return;
+    }
+    throw err;
   } finally {
     engine.close();
   }

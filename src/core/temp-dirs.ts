@@ -65,6 +65,11 @@ export function removeOwnedTempDir(dir: string): void {
   try {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   } catch {
+    // The sweep keeps a directory whose marker names a live process. This snapshot is
+    // already abandoned, so the next sweep can remove it without waiting an hour.
+    try {
+      fs.writeFileSync(path.join(dir, KITH_TEMP_OWNER_FILE), JSON.stringify({ pid: -1, startTime: null, createdAt: 0 }));
+    } catch { /* The directory's age still bounds the leak. */ }
     live.add(dir);
   }
 }
@@ -81,9 +86,9 @@ export function withOwnedTempDir<T>(prefix: string, fn: (dir: string) => T, pare
 function readMarker(dir: string): OwnerMarker | null {
   try {
     const raw = JSON.parse(fs.readFileSync(path.join(dir, KITH_TEMP_OWNER_FILE), 'utf8')) as Partial<OwnerMarker>;
-    if (!raw || typeof raw !== 'object') return null;
+    if (!raw || typeof raw !== 'object' || typeof raw.pid !== 'number' || !Number.isSafeInteger(raw.pid)) return null;
     return {
-      pid: typeof raw.pid === 'number' ? raw.pid : -1,
+      pid: raw.pid,
       startTime: typeof raw.startTime === 'string' && raw.startTime ? raw.startTime : null,
       createdAt: typeof raw.createdAt === 'number' ? raw.createdAt : Number.NaN,
     };
@@ -105,6 +110,8 @@ function markerIsLive(marker: OwnerMarker): boolean {
  * Delete leftover `kith-observe-*` and `kith-merge-probe-*` directories in `directory`.
  * A directory younger than an hour is kept. An older one is kept only when its marker
  * names a process that is still alive, so a long read is not removed out from under it.
+ * A marker with a negative pid was abandoned after a failed delete and is removed
+ * on the next sweep even when the directory is younger than an hour.
  * Directories with no marker are the leaks left by older releases; the name is how Kith
  * recognizes them.
  */
@@ -120,9 +127,12 @@ export function sweepStaleKithTempDirs(directory = os.tmpdir(), options: { maxAg
     const full = path.join(directory, entry.name);
     if (live.has(full)) continue;
     const marker = readMarker(full);
-    if (marker && markerIsLive(marker)) continue;
-    const createdAt = marker && Number.isFinite(marker.createdAt) ? marker.createdAt : fs.statSync(full).mtimeMs;
-    if (now - createdAt < maxAgeMs) continue;
+    const abandoned = Boolean(marker && marker.pid < 0);
+    if (!abandoned) {
+      if (marker && markerIsLive(marker)) continue;
+      const createdAt = marker && Number.isFinite(marker.createdAt) ? marker.createdAt : fs.statSync(full).mtimeMs;
+      if (now - createdAt < maxAgeMs) continue;
+    }
     try {
       fs.rmSync(full, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
       removed++;
