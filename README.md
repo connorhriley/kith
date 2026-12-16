@@ -136,7 +136,7 @@ A port or command lock applies when the agent uses `kith dev`, `kith port`, or `
 
 The [reliability contract](docs/reliability.md) is the boundary: ownership, checks, recovery, and what is not enforced. Scope matching follows a [documented grammar](docs/path-and-scope-rules.md). Contract-change reports and exact-name reuse hints are advisory.
 
-Day to day: `kith`, `kith status`, `kith brief`, `kith run`, `kith gc`, `kith doctor`, or `kith help --all`. A task moves through begin, claim, edit, handoff, and complete; the commands are in [Workflows](docs/usage.md#how-a-task-moves-through-kith). Dev servers, waiting claims, and Radar are in [Install](docs/install.md) and [Usage](docs/usage.md).
+Day to day: `kith`, `kith status`, `kith brief`, `kith run`, `kith gc`, `kith doctor`, `kith repair` when doctor reports a stale WAL, or `kith help --all`. `KITH_HOOKS=off` skips hooks for the current process. A task moves through begin, claim, edit, handoff, and complete; the commands are in [Workflows](docs/usage.md#how-a-task-moves-through-kith). Dev servers, waiting claims, and Radar are in [Install](docs/install.md) and [Usage](docs/usage.md).
 
 ## Project status
 

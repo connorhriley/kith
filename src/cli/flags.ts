@@ -95,6 +95,7 @@ Usage:
   kith session clear [<agent-id|session-key>] [--force]  Release an idle auto-session (--force releases one that still holds claims)
   kith gc [--dry-run] [--force]               Clean up merged worktrees, expired locks, and stale data
   kith doctor                                 Check runtime, MCP clients, hooks, and autostart health
+  kith repair                                 Back up state.db and move a stale WAL aside
   kith uninstall [--dry-run]                  Restore original client configs, hooks, and LaunchAgent
 
 Other setup & diagnostics:
@@ -241,6 +242,18 @@ const COMMAND_HELP: Record<string, string> = {
       ['--repo <path>', 'Checkout to inspect when [dir] is omitted'],
     ],
     'kith doctor --json',
+    'A stale state.db-wal is reported here. Repair it with kith repair. Set KITH_HOOKS=off to let the current process skip hooks without editing hook config.',
+  ),
+  repair: commandHelp(
+    'Back up the coordination database and move aside a stale WAL that makes a healthy main file look damaged.',
+    'kith repair [dir] [--json]',
+    [
+      ['--json', 'Print the JSON report. This is the default when stdout is not a terminal'],
+      ['--human', 'Print the text report even when stdout is not a terminal'],
+      ['--repo <path>', 'Checkout to repair when [dir] is omitted'],
+    ],
+    'kith repair --json',
+    'Stop other Kith processes first. Repair refuses while any process has the database open. It copies state.db and its sidecars into .coord/repair-backups/, then moves a stale WAL, SHM, or stray sidecar into .coord/repair-aside/. It does not delete them, and it leaves a WAL in place when that WAL holds a newer fencing epoch. Set KITH_HOOKS=off to skip hooks in this process without editing hook config.',
   ),
 };
 

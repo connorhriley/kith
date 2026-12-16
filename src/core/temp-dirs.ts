@@ -65,6 +65,11 @@ export function removeOwnedTempDir(dir: string): void {
   try {
     fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3, retryDelay: 50 });
   } catch {
+    // The sweep keeps a directory whose marker names a live process. This snapshot is
+    // already abandoned, so the next sweep can remove it without waiting an hour.
+    try {
+      fs.writeFileSync(path.join(dir, KITH_TEMP_OWNER_FILE), JSON.stringify({ pid: -1, startTime: null, createdAt: 0 }));
+    } catch { /* The directory's age still bounds the leak. */ }
     live.add(dir);
   }
 }

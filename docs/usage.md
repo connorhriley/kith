@@ -284,4 +284,10 @@ kith recover
 kith doctor
 ```
 
-Optional Claude and Cursor hooks support `--enforcement block` (default), `warn` and `off`; see [setup and safe uninstall](integrations.md). The [versioned protocol](protocol.md) records the tool schemas and ownership semantics.
+Optional Claude and Cursor hooks support `--enforcement block` (default), `warn` and `off`; see [setup and safe uninstall](integrations.md). Hooks block a tool call when they find a conflict. If Kith cannot read its own database, the hook allows the action and tells you to run `kith doctor`. `KITH_HOOKS=off` skips every Kith hook for that process and the programs it starts. Export it in one shell to finish a command, or set it in the environment that launches the client to turn hooks off until you unset it. It does not edit hook settings and it does not turn off MCP.
+
+```sh
+KITH_HOOKS=off kith repair
+```
+
+`kith repair` copies the coordination database and its sidecars, then moves a stale WAL aside without deleting it. It refuses to move a WAL that holds a newer fencing epoch. The [versioned protocol](protocol.md) records the tool schemas and ownership semantics.
