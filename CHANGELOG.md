@@ -1,10 +1,11 @@
 # Changelog
 
-## Unreleased
+## 0.2.6 — 2026-12-16
 
 - A pre-tool hook no longer blocks every shell command when the coordination database is unreadable or invalid: schema errors, a regressed fencing counter, a stale WAL, and SQLite corruption allow the action and tell you to run `kith doctor`. A hook still exits 2 for a lock conflict, a database that is locked by another process, a symlink in the coordination directory, and legacy checkout-local state. A lock is reported after one busy timeout instead of repeating that wait, so a held database does not freeze the hook for minutes. The shorter retry timeout lasts only for that attempt and is restored to 10 seconds when the transaction commits or gives up, including on a long-lived connection. `KITH_HOOKS=off` skips hooks for that process without editing hook config.
 - `kith repair` copies `state.db` and its sidecars into `.coord/repair-backups/`, checks again that no process has the database open, then moves a stale WAL, SHM, or stray sidecar into `.coord/repair-aside/` only when SQLite can read the replay as a consistent older database. It does not delete those files. It leaves a WAL in place when the replay is newer, damaged, or its epoch cannot be read, when the main file itself is damaged, or when a rollback journal may hold newer pages. `kith doctor` explains this stale-WAL case.
 - Failed coordination reads remove their `kith-observe-*` snapshot before returning. If removal fails, the snapshot is marked abandoned and the next startup sweep deletes it even when the directory is younger than an hour. Other leftovers are still kept until they are an hour old.
+- After upgrading, run `kith install` so hooks and client entries use this runtime. Hooks that still point at the previous runtime keep exiting 2 when the coordination database cannot be read. Protocol stays 1.6.0. The storage schema stays 3. There is no database migration and no new table. Stop existing Kith connections first, and upgrade every coordinator that shares a repository together. The editor extension stays at 0.2.1.
 
 ## 0.2.5 — 2026-12-14
 
