@@ -1,6 +1,8 @@
+import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { afterEach, beforeEach, expect, it } from 'vitest';
 import { KithEngine } from '../src/index.js';
 
@@ -10,6 +12,53 @@ const open = () => { const engine = new KithEngine(root); engines.push(engine); 
 const source = (name: string) => `export function ${name}(value: number): string { return String(value); }\n`;
 beforeEach(() => { root = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-sqlite-')); });
 afterEach(() => { for (const engine of engines.splice(0)) engine.close(); fs.rmSync(root, { recursive: true, force: true }); });
+
+function busyTimeout(engine: KithEngine): number {
+  return (engine.coordDb.db.prepare('PRAGMA busy_timeout').get() as { timeout: number }).timeout;
+}
+
+it('restores the normal busy timeout after a contended transaction', () => {
+  const engine = open();
+  expect(busyTimeout(engine)).toBe(10_000);
+  // The first wait is shortened only so this test does not spend 10 seconds in
+  // SQLite. The assertion is that the retry path puts the connection back to
+  // the timeout configured at open, rather than leaving the 50ms retry value.
+  engine.coordDb.db.exec('PRAGMA busy_timeout = 40');
+  const holder = new DatabaseSync(engine.coordDb.dbPath);
+  holder.exec('BEGIN IMMEDIATE');
+  try {
+    expect(() => engine.coordDb.withTransaction(() => undefined, 2)).toThrow(/locked/i);
+  } finally {
+    holder.close();
+  }
+  expect(busyTimeout(engine)).toBe(10_000);
+
+  const ready = path.join(root, 'lock-ready');
+  const child = spawn(process.execPath, ['--input-type=module', '-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    import fs from 'node:fs';
+    const db = new DatabaseSync(process.argv[1]);
+    db.exec('BEGIN IMMEDIATE');
+    fs.writeFileSync(process.argv[2], 'open');
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 400);
+    db.exec('COMMIT');
+    db.close();
+  `, engine.coordDb.dbPath, ready], { stdio: 'ignore' });
+  try {
+    const deadline = Date.now() + 5000;
+    while (!fs.existsSync(ready)) {
+      if (child.exitCode !== null || Date.now() > deadline) throw new Error('holder did not keep the database open');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+    engine.coordDb.db.exec('PRAGMA busy_timeout = 40');
+    engine.coordDb.withTransaction(() => {
+      engine.coordDb.db.prepare("UPDATE meta SET value=value WHERE key='fencing_epoch'").run();
+    });
+    expect(busyTimeout(engine)).toBe(10_000);
+  } finally {
+    child.kill('SIGKILL');
+  }
+});
 
 it('indexes, updates and removes contracts using only canonical coordination tables', () => {
   const engine = open();

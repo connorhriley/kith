@@ -16,19 +16,34 @@ export function sqliteDatabase(): typeof DatabaseSyncType {
 }
 
 const BUSY_TIMEOUT_MS = 10_000;
+const RETRY_BUSY_TIMEOUT_MS = 50;
+
+/**
+ * Node 22.16+ honors `timeout` and installs the busy handler before the database
+ * is opened. Node 22.13 ignores the unknown key. A build that rejects it throws
+ * a TypeError naming `options.timeout` before creating or opening the file.
+ * Cannot-open, lock, and corruption errors are not that case and must surface
+ * from the first attempt.
+ */
+function isUnsupportedTimeoutOption(error: unknown): boolean {
+  if (!(error instanceof TypeError)) return false;
+  const message = error.message;
+  if (!/options\.timeout/i.test(message)) return false;
+  if (/must be (?:an integer|a number)/i.test(message)) return false;
+  return /not supported|unsupported|unknown option|is not a valid/i.test(message);
+}
 
 /**
  * Open SQLite with a busy handler installed before the first lock.
- * `timeout` exists from Node 22.16; older 22.13 builds reject the option, and the
- * pragma below is the fallback. Without a handler, macOS can block in fcntl until
- * the other connection commits.
+ * Without a handler, macOS can block in fcntl until the other connection commits.
  */
 function openSqlite(file: string, readOnly: boolean): DatabaseSyncType {
   const DatabaseSync = sqliteDatabase();
   const common = readOnly ? { readOnly: true as const } : {};
   try {
     return new DatabaseSync(file, { ...common, timeout: BUSY_TIMEOUT_MS });
-  } catch {
+  } catch (error) {
+    if (!isUnsupportedTimeoutOption(error)) throw error;
     return new DatabaseSync(file, common);
   }
 }
@@ -402,40 +417,52 @@ export class CoordDatabase {
     }
 
     let attempt = 0;
-    while (true) {
-      try {
-        this.db.exec('BEGIN IMMEDIATE');
-        this.inTransaction = true;
+    let shortenedBusyTimeout = false;
+    try {
+      while (true) {
         try {
-          const result = fn();
-          this.db.exec('COMMIT');
-          this.inTransaction = false;
-          return result;
-        } catch (innerErr) {
+          this.db.exec('BEGIN IMMEDIATE');
+          this.inTransaction = true;
           try {
-            this.db.exec('ROLLBACK');
-          } catch {
-            // Ignore rollback errors if connection already rolled back
+            const result = fn();
+            this.db.exec('COMMIT');
+            this.inTransaction = false;
+            return result;
+          } catch (innerErr) {
+            try {
+              this.db.exec('ROLLBACK');
+            } catch {
+              // Ignore rollback errors if connection already rolled back
+            }
+            this.inTransaction = false;
+            throw innerErr;
           }
+        } catch (err: unknown) {
           this.inTransaction = false;
-          throw innerErr;
-        }
-      } catch (err: unknown) {
-        this.inTransaction = false;
-        if (attempt < maxRetries && isDatabaseLockError(err)) {
-          attempt++;
-          // BEGIN IMMEDIATE already waited busy_timeout. Further attempts must not
-          // each wait that long again: twelve full waits run past three minutes on
-          // macOS and the hook never returns. A short retry still catches a lock
-          // released as the first wait ended.
-          if (attempt === 1) {
-            try { this.db.exec('PRAGMA busy_timeout = 50'); } catch { /* Keep the previous timeout. */ }
+          if (attempt < maxRetries && isDatabaseLockError(err)) {
+            attempt++;
+            // BEGIN IMMEDIATE already waited busy_timeout. Further attempts must not
+            // each wait that long again: twelve full waits run past three minutes on
+            // macOS and the hook never returns. A short retry still catches a lock
+            // released as the first wait ended. The short value lasts only for those
+            // retries; the connection returns to its normal timeout afterwards.
+            if (attempt === 1) {
+              try {
+                this.db.exec(`PRAGMA busy_timeout = ${RETRY_BUSY_TIMEOUT_MS}`);
+                shortenedBusyTimeout = true;
+              } catch { /* Keep the previous timeout. */ }
+            }
+            const sleepMs = Math.min(250, 5 * Math.pow(1.5, attempt) + Math.random() * 10);
+            Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.round(sleepMs));
+            continue;
           }
-          const sleepMs = Math.min(250, 5 * Math.pow(1.5, attempt) + Math.random() * 10);
-          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, Math.round(sleepMs));
-          continue;
+          throw err;
         }
-        throw err;
+      }
+    } finally {
+      if (shortenedBusyTimeout) {
+        try { this.db.exec(`PRAGMA busy_timeout = ${BUSY_TIMEOUT_MS}`); }
+        catch { /* Prefer the transaction result when the connection is already unusable. */ }
       }
     }
   }
