@@ -36,6 +36,8 @@ kith install
 kith doctor
 ```
 
+This setup requires a supported MCP client. If Kith detects none, `kith install` skips client setup and `kith doctor` exits with status 1. Set up a client and rerun both commands.
+
 When Claude Code is the only client, install the plugin instead of a global npm package. In Claude Code:
 
 ```text
