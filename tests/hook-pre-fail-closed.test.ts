@@ -15,7 +15,7 @@ function git(cwd: string, ...args: string[]): void {
   execFileSync('git', args, { cwd, stdio: 'ignore' });
 }
 
-it('blocks an auto pre-hook when enforcement is required and the check cannot run', () => {
+it('allows an auto pre-hook when the coordination database cannot be read', () => {
   const repo = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-hook-closed-'));
   temps.push(repo);
   git(repo, 'init', '-b', 'main');
@@ -53,6 +53,7 @@ it('blocks an auto pre-hook when enforcement is required and the check cannot ru
       KITH_HOME: home,
     },
   });
-  expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(2);
-  expect(`${result.stdout}\n${result.stderr}`).toMatch(/blocked|could not check/i);
+  expect(result.status, `${result.stdout}\n${result.stderr}`).toBe(0);
+  expect(`${result.stdout}\n${result.stderr}`).toMatch(/kith doctor/);
+  expect(`${result.stdout}\n${result.stderr}`).not.toMatch(/blocked/i);
 });

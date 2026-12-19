@@ -34,6 +34,8 @@ The workflow then:
 
 That second Windows run is the existing registry check. It is a separate job after the npm job because a tag push used to start it immediately, and the registry did not have the new version yet. The Windows workflow retries a fresh npm install for about five minutes to cover registry propagation. When the version was published before the tag, that install is the copy already on npm.
 
+The MCP Registry job waits before `mcp-publisher publish`. It polls `npm view kith-coord@X.Y.Z version` against `https://registry.npmjs.org` every 15 seconds for up to 10 minutes, with a fresh npm cache on each attempt, because 0.2.1 and 0.2.2 published `server.json` while that version still returned 404. The same document is `https://registry.npmjs.org/kith-coord/X.Y.Z`. The existing publish retries still run after the version is visible.
+
 Publishing jobs use the GitHub environment `release`. No job reads `NPM_TOKEN`.
 
 ## Already on npm

@@ -91,7 +91,7 @@ The [extension guide](../extensions/editor/README.md) covers settings and existi
 Configure detected clients and add project instructions with:
 
 ```sh
-npx --yes --package kith-coord@0.2.2 kith setup
+npx --yes --package kith-coord@0.2.6 kith setup
 ```
 
 **`kith install`** is the one-command onboarding path. `kith setup` remains a compatible alias:
@@ -105,7 +105,7 @@ Note the platform and client boundaries: **Codex CLI** does not expose native pr
 
 Durable setup starts with **0.1.7** (retaining an exact self-contained runtime outside npx's cache, verifying MCP discovery, and backing up modified files). Existing custom Kith launchers, peer servers, hooks and permissions are preserved. Reconnect the client and approve its MCP server through the client's normal controls.
 
-Day to day, run `kith` (a read-only status overview in a terminal), `kith status`, `kith brief`, `kith run`, `kith gc`, `kith doctor [path]`, or `kith help --all`. The view says **Watching only** until a task or concurrent overlap is recorded. `kith install --dry-run` and `kith setup --dry-run` preview without writes.
+Day to day, run `kith` (a read-only status overview in a terminal), `kith status`, `kith brief`, `kith run`, `kith gc`, `kith doctor [path]`, `kith repair` when doctor reports a stale WAL, or `kith help --all`. `KITH_HOOKS=off` skips hooks for the current process. The view says **Watching only** until a task or concurrent overlap is recorded. `kith install --dry-run` and `kith setup --dry-run` preview without writes.
 
 [`.mcp.json`](../.mcp.json) is the directory discovery entry: `npx -y kith-coord mcp`. It is not a pin to this repository. `kith install` does not read or edit it, and `kith doctor` only reports that the launcher file is present; neither command starts the server or creates `.coord` state. A client that loads project MCP config, such as Claude Code, can start that published package from the file. Because `--repo` is omitted, the process does not pin this checkout or open the database until a tool call names one. `kith init` still replaces the `kith` server in a project `.mcp.json` with a launcher for the machine you are on; do not commit that rewrite over the discovery entry.
 
@@ -180,4 +180,4 @@ kith menubar /path/to/workspace  # macOS 12+, Intel or Apple Silicon
 
 The menu and editor lead with recorded tasks, current file claims, shared-resource waits and integrations that need inspection. A registered session without a task is shown separately. Saved checkouts and path comparisons stay in details; nothing is automatically deleted. The menu's default view omits the file-timestamp feed.
 
-**Watching only** means no active Kith task is recorded. Shared dirty paths are files to review before integration, not a proven merge conflict. **Status unavailable** remains explicit when state cannot be inspected safely. Reads use private snapshots without renewing owners or migrating the original database. See [observation limits](usage.md#optional-read-only-worktree-observations).
+**Watching only** means no active Kith task is recorded. Shared dirty paths are files to review before integration, not a proven merge conflict. **Status unavailable** remains explicit when state cannot be inspected safely. Reads use private snapshots without renewing owners or migrating the original database. The snapshot directory is removed before the command returns, and a startup sweep deletes leftovers older than an hour. See [observation limits](usage.md#optional-read-only-worktree-observations).

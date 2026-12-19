@@ -21,6 +21,24 @@ function command(id: string, duration: number) {
   return [process.execPath, '-e', `const fs=require('node:fs');const file=${JSON.stringify(path.join(root, 'events'))};fs.appendFileSync(file, '${id}:start\\n');setTimeout(()=>{fs.appendFileSync(file,'${id}:end\\n')},${duration});`];
 }
 function events() { try { return fs.readFileSync(path.join(root, 'events'), 'utf8').trim().split('\n'); } catch { return []; } }
+
+/** A zombie still answers `kill(pid, 0)` until it is reaped. The kill grace has finished once the pid is gone or no longer executing. */
+function processHasStopped(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'ESRCH';
+  }
+  if (process.platform !== 'linux') return false;
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const state = stat.slice(stat.lastIndexOf(')') + 2).split(' ')[0];
+    return state === 'Z' || state === 'X';
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    return code === 'ENOENT' || code === 'ESRCH';
+  }
+}
 beforeEach(() => {
   root = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-mutex-'));
   a = new KithEngine(root); b = new KithEngine(root);
@@ -114,8 +132,12 @@ it('cancels an entire command process group, including a child that ignores SIGT
   const rejected = expect(run).rejects.toMatchObject({ name: 'AbortError' });
   await until(() => fs.existsSync(pidFile));
   const descendant = Number(fs.readFileSync(pidFile, 'utf8'));
-  controller.abort(); await rejected;
-  expect(() => process.kill(descendant, 0)).toThrow();
+  controller.abort();
+  await rejected;
+  // SIGKILL follows the 100ms grace. Wait until the descendant is gone or a zombie,
+  // which is the state the supervisor treats as stopped. `kill(pid, 0)` still succeeds on a zombie.
+  await until(() => processHasStopped(descendant), 2_000);
+  expect(processHasStopped(descendant)).toBe(true);
   expect(b.broker.tryAcquireMutex({ agentId: 'b', mutexName: 'tree' }).acquired).toBe(true);
 });
 

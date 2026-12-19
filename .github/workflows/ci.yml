@@ -3,9 +3,11 @@ on:
   push:
     # Release tags are checked by release.yml before it publishes. Running this
     # workflow on the tag as well would share the concurrency group below and
-    # cancel that pre-publish run.
+    # cancel that pre-publish run. Feature-branch pushes are covered by
+    # pull_request. A second macOS matrix on the same commit was cancelled:
+    # GitHub never assigned those jobs a hosted runner.
     branches:
-      - '**'
+      - main
   pull_request:
   workflow_dispatch:
   workflow_call:
@@ -22,13 +24,13 @@ jobs:
         os: [ubuntu-latest, macos-latest]
         node: ['22.13.0', '22', '24']
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: ${{ matrix.node }}
           cache: pnpm

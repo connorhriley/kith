@@ -22,6 +22,10 @@ Kith is file ownership for the coding agents you already run.
 
 **Status: pre-1.0 beta.** The CLI and MCP tool surface may change between minor versions; CHANGELOG.md records every change.
 
+![auth claims src/auth.mjs, billing is refused that file, auth lands a verified merge, and git log shows the commits](docs/demo/demo.gif)
+
+`auth` claims `src/auth.mjs` in a worktree. `billing` is refused the same file. `auth` merges after `node --check`, and `git log` shows the result. Re-render from [docs/demo](docs/demo/README.md).
+
 ## Quick start
 
 Requires **Git 2.38+** and **Node.js 22.13+ on 22.x, or Node.js 24+**.
@@ -134,7 +138,7 @@ A port or command lock applies when the agent uses `kith dev`, `kith port`, or `
 
 The [reliability contract](docs/reliability.md) is the boundary: ownership, checks, recovery, and what is not enforced. Scope matching follows a [documented grammar](docs/path-and-scope-rules.md). Contract-change reports and exact-name reuse hints are advisory.
 
-Day to day: `kith`, `kith status`, `kith brief`, `kith run`, `kith gc`, `kith doctor`, or `kith help --all`. A task moves through begin, claim, edit, handoff, and complete; the commands are in [Workflows](docs/usage.md#how-a-task-moves-through-kith). Dev servers, waiting claims, and Radar are in [Install](docs/install.md) and [Usage](docs/usage.md).
+Day to day: `kith`, `kith status`, `kith brief`, `kith run`, `kith gc`, `kith doctor`, `kith repair` when doctor reports a stale WAL, or `kith help --all`. `KITH_HOOKS=off` skips hooks for the current process. A task moves through begin, claim, edit, handoff, and complete; the commands are in [Workflows](docs/usage.md#how-a-task-moves-through-kith). Dev servers, waiting claims, and Radar are in [Install](docs/install.md) and [Usage](docs/usage.md).
 
 ## Project status
 

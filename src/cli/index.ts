@@ -12,9 +12,11 @@ import { discoverChildRepositories, discoverRepository, physicalPath } from '../
 import { clearAutoSession, listRepoPresence, resolveHomeDir } from './auto-session.js';
 import { bootoutHostAutostart } from './autostart.js';
 import { runEngineCommand } from './coord-commands.js';
+import { repairCoordinationDatabase } from '../core/coord-wal.js';
+import { isCoordinationStateError } from '../core/state-error.js';
 import { doctorReport } from './doctor.js';
-import { interruptible, parseFlags, printHelp } from './flags.js';
-import { formatDoctorHuman, formatGcHuman, formatInstallHuman, formatStatusHuman, formatWorkspaceStatusHuman, shouldUseHumanOutput } from './format.js';
+import { helpTopic, interruptible, parseFlags, printCommandHelp, printHelp } from './flags.js';
+import { formatDoctorHuman, formatGcHuman, formatInstallHuman, formatRepairHuman, formatStatusHuman, formatWorkspaceStatusHuman, shouldUseHumanOutput } from './format.js';
 import { handleHookCommand } from './hook-commands.js';
 import { enforcementMode } from './hook-handler.js';
 import { INTEGRATIONS, Integration, initializeKithRepository } from './init.js';
@@ -24,6 +26,7 @@ import { runWithKith } from './run.js';
 import { installedCliPath } from './runtime.js';
 import { uninstallKith } from './setup-ledger.js';
 import { runWatchCommand } from './watch-command.js';
+import { sweepStaleKithTempDirsOnce } from '../core/temp-dirs.js';
 
 function suppressSqliteExperimentalWarning(): void {
   // Node's experimental SQLite warning adds noise to short-lived CLI and hook invocations.
@@ -74,18 +77,25 @@ async function runLegacySetupCommand(
 
 async function main(): Promise<void> {
   suppressSqliteExperimentalWarning();
+  sweepStaleKithTempDirsOnce();
   const { positional, flags, passthroughCmd } = parseFlags(process.argv.slice(2));
   const cmd = positional[0] ?? (!flags.help && !flags.version && !flags.json && (process.stdout.isTTY || Boolean(flags.human) || Boolean(flags.watch)) ? 'overview' : 'help');
   const subCmd = positional[1];
-  const targetFromPositional = (['init', 'setup', 'install', 'gc', 'watch', 'menubar', 'bar', 'tray', 'doctor', 'recover'].includes(cmd) && positional[1])
+  const targetFromPositional = (['init', 'setup', 'install', 'gc', 'watch', 'menubar', 'bar', 'tray', 'doctor', 'recover', 'repair'].includes(cmd) && positional[1])
     ? path.resolve(positional[1])
     : undefined;
   const repoRoot = typeof flags.repo === 'string'
     ? path.resolve(flags.repo)
     : (targetFromPositional ?? (cmd === 'mcp' ? process.env.CLAUDE_PROJECT_DIR : undefined) ?? process.cwd());
 
-  if (flags.version || cmd === 'version') { console.log(KITH_VERSION); return; }
-  if (flags.help || cmd === 'help') { printHelp(Boolean(flags.all)); return; }
+  if (flags.version && !flags.help) { console.log(KITH_VERSION); return; }
+  if (flags.help || cmd === 'help') {
+    const topic = helpTopic(positional);
+    if (topic) printCommandHelp(topic);
+    else printHelp(Boolean(flags.all));
+    return;
+  }
+  if (cmd === 'version') { console.log(KITH_VERSION); return; }
 
   if (cmd === 'init') {
     const integrations = typeof flags.only === 'string' ? flags.only.split(',') : undefined;
@@ -292,6 +302,13 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'repair') {
+    const report = repairCoordinationDatabase(repoRoot);
+    console.log(shouldUseHumanOutput(flags) ? formatRepairHuman(report) : JSON.stringify(report, null, 2));
+    process.exitCode = report.ok ? 0 : 1;
+    return;
+  }
+
   if (cmd === 'recover' || (cmd === 'status' && (flags.offline || (!flags.live && !fs.existsSync(path.join(discoverRepository(repoRoot).coordDir, 'state.db')))))) {
     if (cmd === 'status' && shouldUseHumanOutput(flags)) {
       const { text } = renderStatusText();
@@ -337,7 +354,14 @@ async function main(): Promise<void> {
     const engine = new KithEngine(layout.checkoutRoot);
     try {
       const target = positional[2];
-      const result = clearAutoSession(resolveHomeDir(), engine, { repoCommonDir: layout.commonGitDir, target, conflictsOnly: Boolean(flags.conflicts) });
+      const caller = typeof process.env.KITH_AGENT_ID === 'string' ? process.env.KITH_AGENT_ID : undefined;
+      const result = clearAutoSession(resolveHomeDir(), engine, {
+        repoCommonDir: layout.commonGitDir,
+        target,
+        conflictsOnly: Boolean(flags.conflicts),
+        force: Boolean(flags.force),
+        callerAgentId: caller,
+      });
       console.log(`Cleared ${result.conflictsCleared} conflict(s)${result.agentId ? `; session ${result.agentId} ${result.reclaimed ? 'released' : 'was not active'}` : ''}.`);
     } finally { engine.close(); }
     return;
@@ -354,6 +378,9 @@ async function main(): Promise<void> {
 main().catch((err) => {
   const args = process.argv.slice(2);
   const isPre = args.includes('hook') && args.includes('pre');
+  const hookAt = args.indexOf('hook');
+  const hookPhase = hookAt >= 0 ? args[hookAt + 1] : undefined;
+  const isHookPhase = hookPhase === 'pre' || hookPhase === 'post' || hookPhase === 'pre-commit' || hookPhase === 'stop' || hookPhase === 'session-start';
   const isStrictHook =
     args.includes('--require-session') ||
     Boolean(process.env.KITH_REQUIRE_SESSION) ||
@@ -361,6 +388,19 @@ main().catch((err) => {
     Boolean(process.env.KITH_AGENT_ID) ||
     Boolean(process.env.KITH_SESSION_TOKEN);
   const message = err instanceof Error ? err.message : String(err);
+  if (isHookPhase && isCoordinationStateError(err)) {
+    const warning = `[kith] Could not check coordination state, so this was allowed. ${message} Run \`kith doctor\`. If it reports a stale WAL, run \`kith repair\`.`;
+    const clientAt = args.indexOf('--client');
+    if (clientAt >= 0 && args[clientAt + 1] === 'cursor' && (hookPhase === 'pre' || hookPhase === 'post')) {
+      console.log(JSON.stringify(hookPhase === 'pre'
+        ? { permission: 'allow', user_message: warning, agent_message: warning }
+        : { additional_context: warning }));
+    } else {
+      console.error(warning);
+    }
+    process.exitCode = 0;
+    return;
+  }
   if (isPre && args.includes('--auto') && !isStrictHook) {
     const cursorIdx = args.indexOf('--client');
     if (cursorIdx >= 0 && args[cursorIdx + 1] === 'cursor') {
