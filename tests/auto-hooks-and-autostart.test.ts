@@ -404,4 +404,57 @@ describe('autonomous hook promotion, reboot persistence, and intuitive CLI', () 
     expect(wsBrief.stdout).toContain('repo-a');
     expect(wsBrief.stdout).toContain('Active (2)');
   });
+
+  it('passes through out-of-repo scratch file edits in --auto hooks instead of blocking them', () => {
+    const repo = createRepo();
+    const home = path.join(temp, 'home');
+    const scratch = path.join(temp, 'scratch');
+    fs.mkdirSync(home, { recursive: true });
+    fs.mkdirSync(scratch, { recursive: true });
+    const env = isolatedEnv(home);
+    const scratchFile = path.join(scratch, 'last.py');
+
+    // Join with two sessions so auto-promotion is active for the repo.
+    const aPre = runCli(['hook', 'pre', '--client', 'claude', '--auto'], repo, env, {
+      session_id: 'sess-scratch-a',
+      cwd: repo,
+      tool_name: 'Edit',
+      tool_input: { file_path: path.join(repo, 'src/shared.ts') },
+    });
+    expect(aPre.status, aPre.stderr).toBe(0);
+
+    const bJoin = runCli(['hook', 'pre', '--client', 'claude', '--auto'], repo, env, {
+      session_id: 'sess-scratch-b',
+      cwd: repo,
+      tool_name: 'Edit',
+      tool_input: { file_path: path.join(repo, 'src/other.ts') },
+    });
+    expect(bJoin.status, bJoin.stderr).toBe(0);
+
+    // Editing a scratch file outside the repo must pass through cleanly in both Claude and Cursor.
+    const bScratchClaude = runCli(['hook', 'pre', '--client', 'claude', '--auto'], repo, env, {
+      session_id: 'sess-scratch-b',
+      cwd: repo,
+      tool_name: 'Write',
+      tool_input: { file_path: scratchFile },
+    });
+    expect(bScratchClaude.status, bScratchClaude.stderr).toBe(0);
+
+    const bScratchPost = runCli(['hook', 'post', '--client', 'claude', '--auto'], repo, env, {
+      session_id: 'sess-scratch-b',
+      cwd: repo,
+      tool_name: 'Write',
+      tool_input: { file_path: scratchFile },
+    });
+    expect(bScratchPost.status, bScratchPost.stderr).toBe(0);
+
+    const bScratchCursor = runCli(['hook', 'pre', '--client', 'cursor', '--auto'], repo, env, {
+      session_id: 'sess-scratch-b',
+      cwd: repo,
+      tool_name: 'Write',
+      tool_input: { file_path: scratchFile },
+    });
+    expect(bScratchCursor.status, bScratchCursor.stderr).toBe(0);
+    expect(JSON.parse(bScratchCursor.stdout).permission).toBe('allow');
+  });
 });

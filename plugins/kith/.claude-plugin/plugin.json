@@ -1,6 +1,6 @@
 {
   "name": "kith",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Local coordination for Claude Code at scale: exclusive file claims, worktree adoption, port and command locks, and checked integration.",
   "author": {
     "name": "connorhriley",

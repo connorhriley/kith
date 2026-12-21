@@ -1,6 +1,6 @@
 {
   "name": "kith-coord",
-  "version": "0.3.0",
+  "version": "0.3.1",
   "description": "Local coordination for parallel coding agents at scale: exclusive file claims, worktree adoption, port and command locks, checked integration, repo audit, and native status views.",
   "type": "module",
   "bin": {
