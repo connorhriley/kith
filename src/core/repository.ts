@@ -41,7 +41,12 @@ export function externalCoordDirFor(repoKey: string): string {
     ? physicalPath(customRoot)
     : path.join(physicalPath(home), '.local/share/kith/repos');
   const hash = crypto.createHash('sha256').update(repoKey).digest('hex').slice(0, 16);
-  const slug = path.basename(repoKey).replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32) || 'repo';
+  const rawSlug = path.basename(repoKey).replace(/[^a-zA-Z0-9._-]+/g, '-');
+  let start = 0;
+  let end = rawSlug.length;
+  while (start < end && rawSlug.charCodeAt(start) === 45) start++;
+  while (end > start && rawSlug.charCodeAt(end - 1) === 45) end--;
+  const slug = rawSlug.slice(start, end).slice(0, 32) || 'repo';
   return path.join(base, `${slug}-${hash}`);
 }
 

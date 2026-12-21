@@ -120,8 +120,13 @@ export function extractHookScope(payload?: Record<string, any>): string | null {
   if (!raw) return null;
   // Readable slug plus a digest of the raw scope: sanitisation and truncation alone would let
   // distinct scopes ('Sub One!', 'sub-one', a 60-char prefix-sharing id) collapse to one key.
-  const slug = raw.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 32);
-  const digest = crypto.createHash('sha1').update(raw.trim()).digest('hex').slice(0, 8);
+  const rawSlug = raw.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  let start = 0;
+  let end = rawSlug.length;
+  while (start < end && rawSlug.charCodeAt(start) === 45) start++;
+  while (end > start && rawSlug.charCodeAt(end - 1) === 45) end--;
+  const slug = rawSlug.slice(start, end).slice(0, 32);
+  const digest = crypto.createHash('sha256').update(raw.trim()).digest('hex').slice(0, 8);
   return `${slug || 'scope'}-${digest}`;
 }
 
@@ -144,11 +149,11 @@ export function extractHookSessionKey(
   if (!scope) {
     const key = `${prefix}:${safeRawId}`;
     if (key.length <= 200) return key;
-    return `${prefix}:${crypto.createHash('sha1').update(safeRawId).digest('hex').slice(0, 24)}`;
+    return `${prefix}:${crypto.createHash('sha256').update(safeRawId).digest('hex').slice(0, 24)}`;
   }
   let scopedId = safeRawId;
   if (`${prefix}:${scopedId}::${scope}`.length > 200) {
-    scopedId = crypto.createHash('sha1').update(safeRawId).digest('hex').slice(0, 24);
+    scopedId = crypto.createHash('sha256').update(safeRawId).digest('hex').slice(0, 24);
   }
   return `${prefix}:${scopedId}::${scope}`;
 }
@@ -549,7 +554,7 @@ function scopedKeyBelongsToParent(childKey: string, parentKey: string): boolean 
   if (colon <= 0) return false;
   const prefix = parentKey.slice(0, colon);
   const rawParentId = parentKey.slice(colon + 1);
-  const hashed = `${prefix}:${crypto.createHash('sha1').update(rawParentId).digest('hex').slice(0, 24)}`;
+  const hashed = `${prefix}:${crypto.createHash('sha256').update(rawParentId).digest('hex').slice(0, 24)}`;
   return childKey.startsWith(`${hashed}::`);
 }
 
