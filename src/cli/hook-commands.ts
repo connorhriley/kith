@@ -8,17 +8,18 @@ import { FencingAndAgentManager, SessionOwnershipError } from '../core/fencing.j
 import { resyncStaleIndexEntries } from '../core/gc.js';
 import { isIgnoredPath } from '../core/git-ignore.js';
 import { LockEngine } from '../core/locks.js';
-import { readBrief } from '../core/observation.js';
+import { readBrief, readCoordinationState } from '../core/observation.js';
 import { discoverChildRepositories, discoverRepository } from '../core/repository.js';
 import {
   AutoSessionConflictError,
+  autoSessionLeaseMs,
   clearPresenceAndCapability,
   ensureMachineLocalExclude,
   extractHookSessionKey,
   getAutoCapability,
+  isScopedSessionKey,
   listRepoPresence,
   listSessionPresence,
-  autoSessionLeaseMs,
   promoteAutoSession,
   recordPresence,
   resolveHomeDir,
@@ -401,34 +402,46 @@ function handleAutoHook(subCmd: string, flags: Record<string, string | boolean>)
         targets.set(p.repoCommonDir, { repoCommonDir: p.repoCommonDir, checkoutRoot: p.checkoutRoot });
       }
     }
+    const scoped = isScopedSessionKey(sessionKey);
     for (const target of targets.values()) {
-      recordPresence(home, {
-        sessionKey,
-        repoCommonDir: target.repoCommonDir,
-        checkoutRoot: target.checkoutRoot,
-        client: clientName,
-        pid: ownerPid,
-        clearTouchedFiles: true,
-      });
       const targetLayout = discoverRepository(target.checkoutRoot);
       const cap = getAutoCapability(home, target.repoCommonDir, sessionKey);
-      if (!cap || !fs.existsSync(path.join(targetLayout.coordDir, 'state.db'))) continue;
-      const autoEngine = new KithEngine(targetLayout.checkoutRoot);
-      try {
+      let hasActiveTask = false;
+      if (cap && fs.existsSync(path.join(targetLayout.coordDir, 'state.db'))) {
+        const autoEngine = new KithEngine(targetLayout.checkoutRoot);
         try {
-          autoEngine.fencing.resumeSession(cap.agentId, cap.sessionToken);
-          autoEngine.fencing.heartbeat(cap.agentId, autoSessionLeaseMs());
-          const hasActiveTask = autoEngine.intents
-            .listTasks()
-            .some((t) => t.status === 'active' && t.owner_agent_id === cap.agentId);
-          if (!hasActiveTask) {
-            autoEngine.locks.releaseLocks({ agentId: cap.agentId });
+          try {
+            autoEngine.fencing.resumeSession(cap.agentId, cap.sessionToken);
+            hasActiveTask = autoEngine.intents
+              .listTasks()
+              .some((t) => t.status === 'active' && t.owner_agent_id === cap.agentId);
+            if (scoped && !hasActiveTask) {
+              // Ephemeral scoped subagents finish when their stop hook fires: release claims immediately.
+              autoEngine.fencing.abandonAgentSession(cap.agentId);
+            } else {
+              autoEngine.fencing.heartbeat(cap.agentId, autoSessionLeaseMs(sessionKey));
+              if (!hasActiveTask) {
+                autoEngine.locks.releaseLocks({ agentId: cap.agentId });
+              }
+            }
+          } catch {
+            // Ignore if session was not promoted or already cleared.
           }
-        } catch {
-          // Ignore if session was not promoted or already cleared.
+        } finally {
+          autoEngine.close();
         }
-      } finally {
-        autoEngine.close();
+      }
+      if (scoped && !hasActiveTask) {
+        clearPresenceAndCapability(home, sessionKey, target.repoCommonDir);
+      } else {
+        recordPresence(home, {
+          sessionKey,
+          repoCommonDir: target.repoCommonDir,
+          checkoutRoot: target.checkoutRoot,
+          client: clientName,
+          pid: ownerPid,
+          clearTouchedFiles: true,
+        });
       }
     }
     passThroughHook('stop', flags.client);
@@ -543,6 +556,48 @@ function handleAutoHook(subCmd: string, flags: Record<string, string | boolean>)
   }
 }
 
+/**
+ * Advisory only: an unidentified committer (headless agent shell, plain terminal) gets a stderr
+ * note when staged files overlap claims held by live Kith agents. It never blocks: without a
+ * session identity Kith cannot prove the committer is an agent, and blocking human commits
+ * would be wrong. Real enforcement needs a joined session or `kith run`.
+ */
+function advisoryPreCommit(repoRoot: string): void {
+  try {
+    const layout = discoverRepository(repoRoot);
+    if (!layout.commonGitDir || !fs.existsSync(path.join(layout.coordDir, 'state.db'))) return;
+    const staged = execFileSync('git', ['diff', '--cached', '--name-only', '-z'], {
+      cwd: layout.checkoutRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'],
+    }).split('\0').filter(Boolean);
+    if (!staged.length) return;
+    const state = readCoordinationState(layout.checkoutRoot, { coordinationOnly: true });
+    if (state.state !== 'ready') return;
+    const locks = state.locks as Array<{ owner_agent_id: string; pattern: string }>;
+    if (!locks.length) return;
+    const hits: string[] = [];
+    let truncated = false;
+    for (const file of staged) {
+      const scope = LockEngine.literalScope(file);
+      const hit = locks.find(lock => LockEngine.patternsOverlap(scope, lock.pattern));
+      if (hit) {
+        if (hits.length >= 5) {
+          truncated = true;
+          break;
+        }
+        hits.push(`${file} (${hit.owner_agent_id}: ${hit.pattern})`);
+      }
+    }
+    if (hits.length) {
+      console.error(
+        `[kith] advisory: staged file(s) overlap claims held by other agents:\n` +
+        hits.map(h => `  - ${h}`).join('\n') +
+        `\nCommit proceeds unblocked; coordinate through kith status / kith brief if this was an agent.` +
+        (truncated ? ' (list truncated)' : '')
+      );
+    }
+  } catch { /* Advisory must never break a commit. */ }
+}
+
 export function handleHookCommand(params: {
   subCmd: string | undefined;
   flags: Record<string, string | boolean>;
@@ -562,7 +617,16 @@ export function handleHookCommand(params: {
   }
   // Hooks govern sessions that joined; they remain silent to unrelated callers unless --require-session or --auto applies.
   if (!flags['require-session'] && !process.env.KITH_REQUIRE_SESSION && !hasKithIdentity(flags)) {
-    handleAutoHook(subCmd, flags);
+    if (subCmd === 'pre-commit' && enforcementMode(flags.enforcement) !== 'off') advisoryPreCommit(repoRoot);
+    try {
+      handleAutoHook(subCmd, flags);
+    } catch (err) {
+      if (isCoordinationStateError(err)) {
+        allowDespiteStateError(subCmd, flags, err);
+        return;
+      }
+      throw err;
+    }
     return;
   }
 

@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import { discoverRepository, physicalPath, isWithin } from './repository.js';
 import { waitForClaim } from './claim-wait.js';
 import { KITH_PROTOCOL_VERSION } from '../version.js';
@@ -23,7 +24,7 @@ import { commitScopedFiles, type CommitParams, type CommitResult } from './commi
 import { ADOPT_MAIN_MODE_NOTE, MAIN_MODE_NOTE, parseWorkflowMode, workflowModeFrom, type WorkflowMode } from './mode.js';
 import { LockEngine } from './locks.js';
 import { SpeculativeMergeTrain, runVerificationCommand } from './merge-train.js';
-import { ConflictRecord, ShadowGitEngine } from './shadow-git.js';
+import { canonicalGitPath, ConflictRecord, ShadowGitEngine } from './shadow-git.js';
 import {
   buildSwarmPrompts,
   inspectWorkspaceContracts,
@@ -36,6 +37,174 @@ import { CoWWorktreeManager } from './worktree-cow.js';
 import { isKithOwnedWorktree, type WorktreeBinding } from './worktree-adopt.js';
 import { recoverAbandonedRefGuards } from './shared-ref-update.js';
 import { sweepStaleKithTempDirsOnce } from './temp-dirs.js';
+
+const MAX_DELTA_TOUCHED_FILES = 64;
+const MAX_DELTA_OWNED_HASHES = 128;
+const MAX_HEAD_DRIFT_COMMITS = 50;
+const MAX_HEAD_DRIFT_DISPLAY_FILES = 5;
+const MAX_HEAD_DRIFT_FILES_CHARS = 160;
+const HEAD_DRIFT_GIT_TIMEOUT_MS = 500;
+const HEAD_DRIFT_LOG_TIMEOUT_MS = 1_000;
+const DELETED_FILE_SENTINEL = '__deleted__';
+
+interface AgentDeltaSeenState {
+  keys: string[];
+  others: number;
+  lastSeenHead?: string;
+  touchedFiles?: string[];
+  ownedFileHashes?: Record<string, string>;
+}
+
+interface CommitFileChange {
+  sha: string;
+  files: string[];
+}
+
+function computeGitBlobHash(content: string | Buffer, shaLength = 40): string {
+  const algorithm = shaLength === 64 ? 'sha256' : 'sha1';
+  const buf = typeof content === 'string' ? Buffer.from(content, 'utf8') : content;
+  return crypto.createHash(algorithm).update(`blob ${buf.byteLength}\0`).update(buf).digest('hex');
+}
+
+function readGitHeadSha(cwd: string): string | null {
+  try {
+    const sha = execFileSync('git', ['rev-parse', '--verify', 'HEAD'], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: HEAD_DRIFT_GIT_TIMEOUT_MS,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    }).trim();
+    return /^[0-9a-f]{40,64}$/i.test(sha) ? sha : null;
+  } catch {
+    return null;
+  }
+}
+
+function listCommitsBetween(
+  cwd: string,
+  lastSeenHead: string,
+  currentHead: string
+): CommitFileChange[] | null {
+  try {
+    const out = execFileSync(
+      'git',
+      [
+        '-c',
+        'core.quotePath=false',
+        'log',
+        '--first-parent',
+        '-m',
+        '--no-renames',
+        '--name-only',
+        '-z',
+        `--max-count=${MAX_HEAD_DRIFT_COMMITS}`,
+        '--format=%x1e%H',
+        `${lastSeenHead}..${currentHead}`,
+      ],
+      {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: HEAD_DRIFT_LOG_TIMEOUT_MS,
+        maxBuffer: 2 * 1024 * 1024,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      }
+    );
+    const commits: CommitFileChange[] = [];
+    for (const record of out.split('\u001e')) {
+      if (!record) continue;
+      const tokens = record.split('\0');
+      const sha = tokens[0]?.trim();
+      if (!sha || !/^[0-9a-f]{40,64}$/i.test(sha)) continue;
+      const files: string[] = [];
+      for (let i = 1; i < tokens.length; i++) {
+        let entry = tokens[i];
+        if (!entry) continue;
+        if (i === 1 && entry.startsWith('\r\n')) entry = entry.slice(2);
+        else if (i === 1 && entry.startsWith('\n')) entry = entry.slice(1);
+        if (!entry) continue;
+        files.push(canonicalGitPath(entry));
+      }
+      commits.push({ sha, files });
+    }
+    return commits;
+  } catch {
+    return null;
+  }
+}
+
+function readBlobsAtCommit(
+  cwd: string,
+  commitSha: string,
+  files: string[]
+): Map<string, string> | null {
+  if (!files.length) return new Map();
+  try {
+    const out = execFileSync(
+      'git',
+      ['-c', 'core.quotePath=false', '--literal-pathspecs', 'ls-tree', '-z', commitSha, '--', ...files],
+      {
+        cwd,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: HEAD_DRIFT_GIT_TIMEOUT_MS,
+        maxBuffer: 1024 * 1024,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      }
+    );
+    const blobs = new Map<string, string>();
+    for (const entry of out.split('\0')) {
+      if (!entry) continue;
+      const match = /^\d+ blob ([0-9a-f]+)\t([\s\S]+)$/.exec(entry);
+      if (match) blobs.set(canonicalGitPath(match[2]), match[1]);
+    }
+    return blobs;
+  } catch {
+    return null;
+  }
+}
+
+function readCommitFirstParent(cwd: string, commitSha: string): string | null {
+  try {
+    const parent = execFileSync('git', ['rev-parse', '--verify', `${commitSha}^`], {
+      cwd,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: HEAD_DRIFT_GIT_TIMEOUT_MS,
+      env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+    }).trim();
+    return /^[0-9a-f]{40,64}$/i.test(parent) ? parent : null;
+  } catch {
+    return null;
+  }
+}
+
+function formatHeadDriftNotice(currentHead: string, changedFiles: string[]): string {
+  const shortSha = currentHead.slice(0, 7);
+  const sorted = [...new Set(changedFiles)]
+    .map((file) => file.replace(/[\r\n]+/g, ' ').trim())
+    .filter(Boolean)
+    .sort();
+  const shown: string[] = [];
+  let usedChars = 0;
+  for (const file of sorted) {
+    if (shown.length >= MAX_HEAD_DRIFT_DISPLAY_FILES) break;
+    const separator = shown.length > 0 ? 2 : 0;
+    if (shown.length > 0 && usedChars + separator + file.length > MAX_HEAD_DRIFT_FILES_CHARS) {
+      break;
+    }
+    const clipped =
+      file.length > MAX_HEAD_DRIFT_FILES_CHARS
+        ? `${file.slice(0, MAX_HEAD_DRIFT_FILES_CHARS - 3)}...`
+        : file;
+    shown.push(clipped);
+    usedChars += separator + clipped.length;
+  }
+  const remaining = sorted.length - shown.length;
+  const fileSummary = remaining > 0 ? `${shown.join(', ')} (+${remaining} more)` : shown.join(', ');
+  return `[kith] HEAD moved (${shortSha}): ${fileSummary} changed since your last turn; re-read before editing.`;
+}
 
 export interface AgentUnreadDelta {
   events: CoordEvent[];
@@ -154,7 +323,12 @@ export class KithEngine {
         warnings: [],
       };
     }
-    const content = params.content ?? (fs.existsSync(path.join(targetRoot, file)) ? fs.readFileSync(path.join(targetRoot, file), 'utf8') : '');
+    const fileExists = fs.existsSync(path.join(targetRoot, file));
+    const content = params.content ?? (fileExists ? fs.readFileSync(path.join(targetRoot, file), 'utf8') : '');
+    this.recordAgentFileTouch(params.agentId, file, {
+      content,
+      deleted: params.content === undefined && !fileExists,
+    });
 
     const contractReport = this.depGraph.recordFileModification(
       params.agentId,
@@ -213,11 +387,330 @@ export class KithEngine {
     };
   }
 
+  private deltaSeenPath(agentId: string): string {
+    return path.join(this.coordDb.coordDir, 'delta-seen', `${agentId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`);
+  }
+
+  private readDeltaSeen(agentId: string): AgentDeltaSeenState {
+    const seenFile = this.deltaSeenPath(agentId);
+    try {
+      const parsed = JSON.parse(fs.readFileSync(seenFile, 'utf8')) as Partial<AgentDeltaSeenState>;
+      const touchedFiles = Array.isArray(parsed.touchedFiles)
+        ? parsed.touchedFiles.filter((file): file is string => typeof file === 'string' && file.length > 0)
+        : undefined;
+      const ownedFileHashes =
+        parsed.ownedFileHashes && typeof parsed.ownedFileHashes === 'object' && !Array.isArray(parsed.ownedFileHashes)
+          ? Object.fromEntries(
+              Object.entries(parsed.ownedFileHashes).filter(
+                (entry): entry is [string, string] => typeof entry[0] === 'string' && typeof entry[1] === 'string'
+              )
+            )
+          : undefined;
+      return {
+        keys: Array.isArray(parsed.keys) ? parsed.keys.filter((k): k is string => typeof k === 'string') : [],
+        others: typeof parsed.others === 'number' ? parsed.others : 0,
+        ...(typeof parsed.lastSeenHead === 'string' && parsed.lastSeenHead ? { lastSeenHead: parsed.lastSeenHead } : {}),
+        ...(touchedFiles && touchedFiles.length ? { touchedFiles } : {}),
+        ...(ownedFileHashes && Object.keys(ownedFileHashes).length ? { ownedFileHashes } : {}),
+      };
+    } catch {
+      return { keys: [], others: 0 };
+    }
+  }
+
+  private writeDeltaSeen(agentId: string, state: AgentDeltaSeenState): void {
+    try {
+      const seenFile = this.deltaSeenPath(agentId);
+      fs.mkdirSync(path.dirname(seenFile), { recursive: true });
+      fs.writeFileSync(seenFile, JSON.stringify(state));
+    } catch {
+      /* Dedup state is best effort. */
+    }
+  }
+
+  private checkoutDirForAgent(agentId: string): string {
+    const worktreePath = this.fencing.getAgent(agentId)?.worktree_path;
+    return worktreePath && fs.existsSync(worktreePath) ? worktreePath : this.coordDb.repoRoot;
+  }
+
+  private appendTouchedFile(state: AgentDeltaSeenState, rawFile: string): boolean {
+    const file = rawFile.replace(/\\/g, '/').replace(/^\.\//, '').trim();
+    if (!file || file.startsWith('.coord/') || file.startsWith('.git/')) return false;
+    const list = state.touchedFiles ? [...state.touchedFiles] : [];
+    const existingIdx = list.indexOf(file);
+    if (existingIdx === list.length - 1) return false;
+    if (existingIdx >= 0) list.splice(existingIdx, 1);
+    list.push(file);
+    if (list.length > MAX_DELTA_TOUCHED_FILES) {
+      list.splice(0, list.length - MAX_DELTA_TOUCHED_FILES);
+    }
+    state.touchedFiles = list;
+    return true;
+  }
+
+  private seedAgentHeadIfUnset(agentId: string): void {
+    try {
+      const seen = this.readDeltaSeen(agentId);
+      if (seen.lastSeenHead) return;
+      const head = readGitHeadSha(this.checkoutDirForAgent(agentId));
+      if (!head) return;
+      seen.lastSeenHead = head;
+      this.writeDeltaSeen(agentId, seen);
+    } catch {
+      /* Best effort; never fail tool or work setup. */
+    }
+  }
+
+  private recordAgentFileTouch(
+    agentId: string,
+    filePath: string,
+    snapshot?: { content: string; deleted: boolean }
+  ): void {
+    try {
+      const seen = this.readDeltaSeen(agentId);
+      let changed = false;
+      if (!seen.lastSeenHead) {
+        const head = readGitHeadSha(this.checkoutDirForAgent(agentId));
+        if (head) {
+          seen.lastSeenHead = head;
+          changed = true;
+        }
+      }
+      if (this.appendTouchedFile(seen, filePath)) changed = true;
+      if (snapshot) {
+        const shaLength = seen.lastSeenHead?.length ?? 40;
+        const hash = snapshot.deleted ? DELETED_FILE_SENTINEL : computeGitBlobHash(snapshot.content, shaLength);
+        const hashes = seen.ownedFileHashes ? { ...seen.ownedFileHashes } : {};
+        if (hashes[filePath] !== hash) {
+          delete hashes[filePath];
+          hashes[filePath] = hash;
+          const hashKeys = Object.keys(hashes);
+          if (hashKeys.length > MAX_DELTA_OWNED_HASHES) {
+            for (const stale of hashKeys.slice(0, hashKeys.length - MAX_DELTA_OWNED_HASHES)) {
+              delete hashes[stale];
+            }
+          }
+          seen.ownedFileHashes = hashes;
+          changed = true;
+        }
+      }
+      if (changed) this.writeDeltaSeen(agentId, seen);
+    } catch {
+      /* Best effort; never fail file indexing. */
+    }
+  }
+
+  private getAgentSelfCommitShas(agentId: string): Set<string> {
+    const shas = new Set<string>();
+    try {
+      const rows = this.coordDb.db
+        .prepare(
+          `SELECT payload_json FROM events
+           WHERE agent_id = ? AND event_type IN ('scoped_commit', 'merge_train_succeeded')
+           ORDER BY id DESC LIMIT 100`
+        )
+        .all(agentId) as Array<{ payload_json: string }>;
+      for (const row of rows) {
+        try {
+          const payload = JSON.parse(row.payload_json) as { commit?: unknown; verifiedSha?: unknown };
+          if (typeof payload.commit === 'string' && payload.commit) shas.add(payload.commit);
+          if (typeof payload.verifiedSha === 'string' && payload.verifiedSha) shas.add(payload.verifiedSha);
+        } catch {
+          /* Ignore malformed event payload. */
+        }
+      }
+    } catch {
+      /* Best effort. */
+    }
+    return shas;
+  }
+
+  private evaluateHeadDrift(
+    agentId: string,
+    seen: AgentDeltaSeenState,
+    extraTouchedFile?: string
+  ): { notice: string | null; stateChanged: boolean } {
+    const priorTouchedFiles = seen.touchedFiles ? [...seen.touchedFiles] : [];
+    let stateChanged = false;
+    if (extraTouchedFile && this.appendTouchedFile(seen, extraTouchedFile)) {
+      stateChanged = true;
+    }
+
+    const checkoutDir = this.checkoutDirForAgent(agentId);
+    const currentHead = readGitHeadSha(checkoutDir);
+    if (!currentHead) return { notice: null, stateChanged };
+
+    if (!seen.lastSeenHead) {
+      seen.lastSeenHead = currentHead;
+      return { notice: null, stateChanged: true };
+    }
+
+    if (seen.lastSeenHead === currentHead) {
+      return { notice: null, stateChanged };
+    }
+
+    const previousHead = seen.lastSeenHead;
+    seen.lastSeenHead = currentHead;
+    stateChanged = true;
+
+    const commits = listCommitsBetween(checkoutDir, previousHead, currentHead);
+    if (!commits || commits.length === 0) {
+      return { notice: null, stateChanged };
+    }
+
+    const selfCommits = this.getAgentSelfCommitShas(agentId);
+    const candidateFiles = new Set<string>();
+    for (const commit of commits) {
+      if (selfCommits.has(commit.sha)) continue;
+      for (const file of commit.files) candidateFiles.add(file);
+    }
+    if (candidateFiles.size === 0) {
+      return { notice: null, stateChanged };
+    }
+
+    const now = Date.now();
+    const ownedPatterns: string[] = [];
+    const lockRows = this.coordDb.db
+      .prepare(`SELECT pattern FROM locks WHERE owner_agent_id = ? AND expires_at > ?`)
+      .all(agentId, now) as Array<{ pattern: string }>;
+    for (const row of lockRows) {
+      if (row.pattern && row.pattern !== '**') ownedPatterns.push(row.pattern);
+    }
+
+    const taskRows = this.coordDb.db
+      .prepare(`SELECT scope_globs_json FROM tasks WHERE owner_agent_id = ? AND status = 'active'`)
+      .all(agentId) as Array<{ scope_globs_json: string }>;
+    for (const row of taskRows) {
+      try {
+        const globs = JSON.parse(row.scope_globs_json) as unknown;
+        if (Array.isArray(globs)) {
+          for (const glob of globs) {
+            if (typeof glob === 'string' && glob && glob !== '**') ownedPatterns.push(glob);
+          }
+        }
+      } catch {
+        /* Ignore malformed scope_globs_json. */
+      }
+    }
+
+    const touchedSet = new Set<string>(priorTouchedFiles);
+    const contractRows = this.coordDb.db
+      .prepare(`SELECT DISTINCT file_path FROM contracts WHERE owner_agent_id = ?`)
+      .all(agentId) as Array<{ file_path: string }>;
+    for (const row of contractRows) touchedSet.add(row.file_path);
+
+    const isOwnedByAgent = (file: string): boolean => {
+      if (!ownedPatterns.length) return false;
+      const literal = LockEngine.literalScope(file);
+      return ownedPatterns.some((pattern) => LockEngine.patternsOverlap(literal, pattern));
+    };
+    const isDirectlyRelevant = (file: string): boolean =>
+      touchedSet.has(file) || isOwnedByAgent(file);
+
+    const changedList = [...candidateFiles];
+    const importedChangedFiles = new Set<string>();
+    for (let i = 0; i < changedList.length; i += 200) {
+      const chunk = changedList.slice(i, i + 200);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const depRows = this.coordDb.db
+        .prepare(`SELECT source_file, target_file FROM file_deps WHERE target_file IN (${placeholders})`)
+        .all(...chunk) as Array<{ source_file: string; target_file: string }>;
+      for (const dep of depRows) {
+        if (isDirectlyRelevant(dep.source_file)) {
+          importedChangedFiles.add(dep.target_file);
+        }
+      }
+    }
+
+    const overlapping = changedList.filter(
+      (file) => isDirectlyRelevant(file) || importedChangedFiles.has(file)
+    );
+    if (overlapping.length === 0) {
+      return { notice: null, stateChanged };
+    }
+
+    const ownedOverlap = overlapping.filter((file) => isOwnedByAgent(file));
+    const agent = this.fencing.getAgent(agentId);
+    const recordedHashes = seen.ownedFileHashes ?? {};
+    const needsContentCheck = ownedOverlap.some(
+      (file) => Boolean(recordedHashes[file]) || Boolean(agent?.shadow_tree_sha)
+    );
+
+    let finalFiles = overlapping;
+    if (needsContentCheck && ownedOverlap.length > 0) {
+      const headBlobs = readBlobsAtCommit(checkoutDir, currentHead, ownedOverlap);
+      if (headBlobs) {
+        const fallbackFiles = ownedOverlap.filter((file) => !recordedHashes[file]);
+        let shadowBlobs: Map<string, string> | null = null;
+        let prevBlobs: Map<string, string> | null = null;
+        if (
+          fallbackFiles.length > 0 &&
+          agent?.shadow_tree_sha &&
+          readCommitFirstParent(checkoutDir, agent.shadow_tree_sha) === previousHead
+        ) {
+          shadowBlobs = readBlobsAtCommit(checkoutDir, agent.shadow_tree_sha, fallbackFiles);
+          prevBlobs = readBlobsAtCommit(checkoutDir, previousHead, fallbackFiles);
+        }
+
+        const identicalOwned = new Set<string>();
+        for (const file of ownedOverlap) {
+          const headBlob = headBlobs.get(file);
+          const recorded = recordedHashes[file];
+          if (recorded) {
+            if (recorded === DELETED_FILE_SENTINEL) {
+              if (!headBlob) identicalOwned.add(file);
+            } else if (recorded.length === currentHead.length && headBlob === recorded) {
+              identicalOwned.add(file);
+            }
+          } else if (shadowBlobs && prevBlobs) {
+            const shadowBlob = shadowBlobs.get(file);
+            const prevBlob = prevBlobs.get(file);
+            if (shadowBlob !== prevBlob && shadowBlob === headBlob) {
+              identicalOwned.add(file);
+            }
+          }
+        }
+        if (identicalOwned.size > 0) {
+          finalFiles = overlapping.filter((file) => !identicalOwned.has(file));
+        }
+      }
+    }
+
+    if (finalFiles.length === 0) {
+      return { notice: null, stateChanged };
+    }
+
+    return {
+      notice: formatHeadDriftNotice(currentHead, finalFiles),
+      stateChanged,
+    };
+  }
+
+  /**
+   * Checks whether HEAD moved since `agentId`'s last seen commit and modified any files overlapping
+   * the agent's active claims, locks, touched files, or imported files. Never repeats for the same
+   * HEAD SHA and fails open silently if Git is unavailable.
+   */
+  public consumeHeadDriftNotice(agentId: string, extraTouchedFile?: string): string | null {
+    this.fencing.assertSession(agentId);
+    try {
+      const seen = this.readDeltaSeen(agentId);
+      const { notice, stateChanged } = this.evaluateHeadDrift(agentId, seen, extraTouchedFile);
+      if (stateChanged) this.writeDeltaSeen(agentId, seen);
+      return notice;
+    } catch {
+      return null;
+    }
+  }
+
   /**
    * Consumes unread coordination events and active conflicts for `agentId` since its last tool call
    * and formats a concise context-delta footer to append to MCP/CLI responses.
    */
-  public consumeAgentDelta(agentId: string): AgentUnreadDelta {
+  public consumeAgentDelta(
+    agentId: string,
+    options?: { headDriftNotice?: string | null; touchedFile?: string }
+  ): AgentUnreadDelta {
     this.fencing.assertSession(agentId);
     const agent = this.fencing.getAgent(agentId);
     const sinceId = agent?.last_seen_event_id ?? 0;
@@ -259,25 +752,46 @@ export class KithEngine {
     const mine = activeConflicts.filter((c) =>
       c.agent_a === agentId || held.some((p) => c.file_path === p || LockEngine.patternsOverlap(p, c.file_path)));
     const keyOf = (c: ConflictRecord) => `${c.file_path}\0${c.agent_a === agentId ? c.agent_b : c.agent_a}`;
-    const seenFile = path.join(this.coordDb.coordDir, 'delta-seen', `${agentId.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`);
-    let seen: { keys: string[]; others: number } = { keys: [], others: 0 };
-    try { seen = JSON.parse(fs.readFileSync(seenFile, 'utf8')); } catch { /* First delta for this agent. */ }
+    const seen = this.readDeltaSeen(agentId);
+    const prevKeysCount = seen.keys.length;
+    const prevOthers = seen.others;
     const seenKeys = new Set(seen.keys);
     const fresh = mine.filter((c) => !seenKeys.has(keyOf(c)));
     const others = activeConflicts.length - mine.length;
+
+    let headDriftNotice: string | null = null;
+    let driftStateChanged = false;
+    try {
+      if (options?.headDriftNotice !== undefined) {
+        headDriftNotice = options.headDriftNotice;
+        if (options.touchedFile && this.appendTouchedFile(seen, options.touchedFile)) {
+          driftStateChanged = true;
+        }
+      } else {
+        const drift = this.evaluateHeadDrift(agentId, seen, options?.touchedFile);
+        headDriftNotice = drift.notice;
+        driftStateChanged = drift.stateChanged;
+      }
+    } catch {
+      headDriftNotice = null;
+    }
+
+    if (headDriftNotice) {
+      lines.unshift(headDriftNotice);
+    }
     for (const c of fresh) {
       lines.push(`• [ACTIVE CONFLICT] ${c.file_path} with agent '${keyOf(c).split('\0')[1]}' (${c.severity}: ${c.details.reason})`);
     }
-    if (others !== seen.others && (others > 0 || seen.others > 0)) {
+    if (others !== prevOthers && (others > 0 || prevOthers > 0)) {
       lines.push(`• [CONFLICTS ON OTHER FILES] ${others} (not files you edited or hold)`);
     }
-    try {
-      const keys = mine.map(keyOf).sort();
-      if (fresh.length || others !== seen.others || keys.length !== seen.keys.length) {
-        fs.mkdirSync(path.dirname(seenFile), { recursive: true });
-        fs.writeFileSync(seenFile, JSON.stringify({ keys, others }));
-      }
-    } catch { /* Dedup state is best effort. */ }
+    const keys = mine.map(keyOf).sort();
+    const conflictStateChanged = fresh.length > 0 || others !== prevOthers || keys.length !== prevKeysCount;
+    if (conflictStateChanged || driftStateChanged) {
+      seen.keys = keys;
+      seen.others = others;
+      this.writeDeltaSeen(agentId, seen);
+    }
 
     const CAP = 1500;
     const kept: string[] = [];
@@ -366,6 +880,9 @@ export class KithEngine {
     if (worktree && 'notes' in worktree && Array.isArray(worktree.notes)) {
       for (const note of worktree.notes) if (!notes.includes(note)) notes.push(note);
     }
+    if (intent.ok) {
+      this.seedAgentHeadIfUnset(params.agentId);
+    }
     return {
       ...intent,
       worktree,
@@ -414,6 +931,9 @@ export class KithEngine {
     );
     if (worktree && 'notes' in worktree && Array.isArray(worktree.notes)) {
       for (const note of worktree.notes) if (!notes.includes(note)) notes.push(note);
+    }
+    if (claimedRes.claimed) {
+      this.seedAgentHeadIfUnset(params.agentId);
     }
     return {
       ...claimedRes,

@@ -41,12 +41,135 @@ export function cloneDirectoryIsolated(srcDir: string, destDir: string): 'apfs-c
   return 'copy';
 }
 
+const MAX_ENV_FILE_BYTES = 256 * 1024;
+const WORKTREE_ENV_FILES = [
+  '.env',
+  '.env.local',
+  '.env.development',
+  '.env.development.local',
+] as const;
+
+export function shouldCopyWorktreeEnvFiles(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.KITH_COPY_ENV?.trim();
+  if (!raw) return true;
+  return !/^(0|false|no|off)$/i.test(raw);
+}
+
+function listTrackedRootFiles(repoRoot: string, candidates: readonly string[]): Set<string> | null {
+  try {
+    const out = execFileSync(
+      'git',
+      ['-c', 'core.quotePath=false', 'ls-files', '--cached', '-z', '--', ...candidates],
+      {
+        cwd: repoRoot,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        timeout: 5_000,
+        env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' },
+      }
+    );
+    return new Set(out.split('\0').filter(Boolean));
+  } catch {
+    return null;
+  }
+}
+
+function copySingleEnvFileSafe(srcPath: string, destPath: string): boolean {
+  let srcStat: fs.Stats;
+  try {
+    srcStat = fs.lstatSync(srcPath);
+  } catch {
+    return false;
+  }
+  if (srcStat.isSymbolicLink() || !srcStat.isFile() || srcStat.size > MAX_ENV_FILE_BYTES) {
+    return false;
+  }
+  try {
+    fs.lstatSync(destPath);
+    // Destination already exists (including a dangling symlink): never overwrite.
+    return false;
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') return false;
+  }
+
+  let srcFd: number | undefined;
+  let destFd: number | undefined;
+  let createdDest = false;
+  try {
+    const noFollow = typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
+    srcFd = fs.openSync(srcPath, fs.constants.O_RDONLY | noFollow);
+    const fdStat = fs.fstatSync(srcFd);
+    if (!fdStat.isFile() || fdStat.size > MAX_ENV_FILE_BYTES) {
+      return false;
+    }
+    const content = fs.readFileSync(srcFd);
+    if (content.byteLength > MAX_ENV_FILE_BYTES) {
+      return false;
+    }
+    const mode = (fdStat.mode & 0o777) || 0o600;
+    destFd = fs.openSync(
+      destPath,
+      fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_EXCL,
+      mode
+    );
+    createdDest = true;
+    fs.writeFileSync(destFd, content);
+    return true;
+  } catch {
+    if (destFd !== undefined) {
+      try { fs.closeSync(destFd); } catch { /* ignore */ }
+      destFd = undefined;
+    }
+    if (createdDest) {
+      try { fs.unlinkSync(destPath); } catch { /* ignore */ }
+    }
+    return false;
+  } finally {
+    if (destFd !== undefined) {
+      try { fs.closeSync(destFd); } catch { /* ignore */ }
+    }
+    if (srcFd !== undefined) {
+      try { fs.closeSync(srcFd); } catch { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Copies untracked or gitignored root env files into a freshly created Kith worktree.
+ * Skips tracked files, symlinks, non-regular files, files over 256 KB, and existing
+ * destination files. Opt out with KITH_COPY_ENV=0 or KITH_COPY_ENV=false.
+ * Failures are non-fatal.
+ */
+export function carryOverWorktreeEnvFiles(
+  repoRoot: string,
+  worktreePath: string,
+  env: NodeJS.ProcessEnv = process.env
+): string[] {
+  if (!shouldCopyWorktreeEnvFiles(env)) return [];
+  const tracked = listTrackedRootFiles(repoRoot, WORKTREE_ENV_FILES);
+  const copied: string[] = [];
+  for (const envName of WORKTREE_ENV_FILES) {
+    if (tracked?.has(envName)) continue;
+    const srcEnv = path.join(repoRoot, envName);
+    const destEnv = path.join(worktreePath, envName);
+    try {
+      if (copySingleEnvFileSafe(srcEnv, destEnv)) {
+        copied.push(envName);
+      }
+    } catch {
+      // Non-fatal: env carryover must never fail worktree creation.
+    }
+  }
+  return copied;
+}
+
 export interface SpawnedWorktree {
   agentId: string;
   worktreePath: string;
   branch: string | null;
   hydrationMethod: 'apfs-cow' | 'reflink-cow' | 'copy' | 'none';
   hydratedDirs: string[];
+  copiedEnvFiles?: string[];
   durationMs: number;
   provenance?: WorktreeBinding['provenance'];
   source?: WorktreeBinding['source'];
@@ -59,7 +182,6 @@ export interface SpawnedWorktree {
 
 export class CoWWorktreeManager {
   private static readonly HYDRATABLE_DIRS = ['node_modules', '.venv', 'venv', '.turbo'];
-  private static readonly ENV_FILES = ['.env', '.env.local', '.env.development', '.env.test'];
 
   constructor(
     private readonly coordDb: CoordDatabase,
@@ -108,13 +230,7 @@ export class CoWWorktreeManager {
       hydratedDirs.push(dirName);
     }
 
-    for (const envName of CoWWorktreeManager.ENV_FILES) {
-      const srcEnv = path.join(this.coordDb.repoRoot, envName);
-      const destEnv = path.join(worktreePath, envName);
-      if (fs.existsSync(srcEnv) && !fs.existsSync(destEnv)) {
-        fs.copyFileSync(srcEnv, destEnv);
-      }
-    }
+    const copiedEnvFiles = carryOverWorktreeEnvFiles(this.coordDb.repoRoot, worktreePath);
 
     let head: string | null = null;
     try {
@@ -131,6 +247,7 @@ export class CoWWorktreeManager {
         branch,
         hydrationMethod,
         hydratedDirs,
+        copiedEnvFiles,
       });
       recordCreatedWorktree(this.coordDb, this.fencing, { agentId: params.agentId, worktreePath, branch, head });
     });
@@ -141,6 +258,7 @@ export class CoWWorktreeManager {
       branch,
       hydrationMethod,
       hydratedDirs,
+      copiedEnvFiles,
       durationMs: Date.now() - start,
       provenance: 'created',
       source: 'kith',

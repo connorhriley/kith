@@ -7,6 +7,7 @@ import { afterEach, expect, it } from 'vitest';
 import { claudeInstallHookNote, claudeKithPluginStatus } from '../src/cli/claude-plugin.js';
 import { doctorReport } from '../src/cli/doctor.js';
 import { installKith } from '../src/cli/install.js';
+import { KITH_VERSION } from '../src/version.js';
 import { HOOK_PHASES, kithHookAlreadyInstalled, runHook, shouldDefer } from '../plugins/kith/hooks/run.mjs';
 
 const repoRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -46,9 +47,9 @@ it('parses the Claude Code marketplace and plugin manifests', () => {
   expect(marketplace.plugins).toEqual([
     expect.objectContaining({ name: 'kith', source: './plugins/kith' }),
   ]);
-  expect(marketplace.plugins[0].version).toBe('0.2.6');
+  expect(marketplace.plugins[0].version).toBe(KITH_VERSION);
   expect(plugin.name).toBe('kith');
-  expect(plugin.version).toBe('0.2.6');
+  expect(plugin.version).toBe(KITH_VERSION);
   expect(fs.existsSync(path.join(repoRoot, 'plugins/kith/.claude-plugin/plugin.json'))).toBe(true);
 
   const events = hooks.hooks;

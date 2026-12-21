@@ -361,19 +361,28 @@ export class LockEngine {
     for (const lock of activeLocks) {
       if (this.overlapsExisting(requested, lock.pattern)) {
         if (lock.owner_agent_id !== params.agentId) {
+          const owner = this.fencing.getAgent(lock.owner_agent_id);
           const activeTask = this.coordDb.db
             .prepare(
-              `SELECT intent_summary FROM tasks WHERE owner_agent_id = ? AND status = 'active' LIMIT 1`
+              `SELECT title, intent_summary FROM tasks WHERE owner_agent_id = ? AND status = 'active' LIMIT 1`
             )
-            .get(lock.owner_agent_id) as { intent_summary: string } | undefined;
+            .get(lock.owner_agent_id) as { title?: string; intent_summary: string } | undefined;
+          const ageSec = owner?.last_heartbeat_at ? Math.max(0, Math.floor((now - owner.last_heartbeat_at) / 1000)) : null;
+          const ageLabel = ageSec === null ? ''
+            : ageSec < 60 ? `${ageSec}s ago`
+            : ageSec < 3600 ? `${Math.floor(ageSec / 60)}m ago`
+            : `${Math.floor(ageSec / 3600)}h ago`;
+          const peerMeta = [
+            owner?.branch ? `branch: ${owner.branch}` : '',
+            ageLabel ? `active ${ageLabel}` : '',
+          ].filter(Boolean).join(', ');
+          const intentText = activeTask?.intent_summary || activeTask?.title || lock.reason || 'active work';
 
           return {
             allowed: false,
-            reason: `File '${normPath}' is locked by agent '${lock.owner_agent_id}' (pattern: '${lock.pattern}', token: ${lock.fencing_token}). Intent: ${
-              activeTask?.intent_summary ?? (lock.reason || 'active work')
-            }`,
+            reason: `File '${normPath}' is locked by agent '${lock.owner_agent_id}' (pattern: '${lock.pattern}', token: ${lock.fencing_token}${peerMeta ? `, ${peerMeta}` : ''}). Intent: ${intentText}`,
             conflictingLock: lock,
-            ownerIntent: activeTask?.intent_summary ?? lock.reason ?? null,
+            ownerIntent: intentText,
           };
         }
         ownedTokens.push(lock.fencing_token);

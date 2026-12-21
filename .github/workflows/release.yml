@@ -50,7 +50,9 @@ jobs:
     # Registry, and Windows registry jobs depend on the job, so they still run
     # when kith-coord@<version> was published manually before the tag.
     needs: [ci, windows-archive]
-    runs-on: ubuntu-latest
+    # macOS so `prepack` can build the universal bin/kith-menubar helper; the
+    # committed-binary era is over and Linux runners cannot compile Swift.
+    runs-on: macos-latest
     timeout-minutes: 20
     environment: release
     permissions:

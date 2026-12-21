@@ -11,3 +11,6 @@ artifacts/
 extensions/editor/server/
 extensions/editor/THIRD_PARTY_NOTICES.md
 extensions/editor/.vscode-test/
+
+# Built by scripts/build-menubar.mjs (prepack / build:menubar); never commit the binary.
+bin/kith-menubar

@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/brand/readme-header.png" alt="Kith — Parallel agents. Shared direction. File ownership for the coding agents you already run." width="100%">
+  <img src="assets/brand/readme-header.png" alt="Kith: Parallel agents. Shared direction. File ownership for the coding agents you already run." width="100%">
 </p>
 
 <p align="center">
@@ -38,6 +38,12 @@ kith doctor
 
 This setup requires a supported MCP client. If Kith detects none, `kith install` skips client setup and `kith doctor` exits with status 1. Set up a client and rerun both commands.
 
+Want to inspect recent branch overlap and hot files in any Git repo first without installing hooks or writing `.coord` state?
+
+```sh
+npx kith-coord audit
+```
+
 When Claude Code is the only client, install the plugin instead of a global npm package. In Claude Code:
 
 ```text
@@ -57,7 +63,7 @@ Each `kith begin` is one line from the CLI's claim fields ([`claim.jq`](assets/d
 pnpm build && vhs assets/demo/claims.tape
 ```
 
-Kith does not launch those agents. Claude Code, Codex, Cursor, and any other MCP client share file claims, a dev-server port, and one-at-a-time commands such as a package install. When you supply a check, a worktree integrates only after that check passes; a failure leaves the target unchanged. There is no account and no coordination server. The macOS menu bar from `kith install` is an optional read-only status view, not a launcher.
+Kith does not launch those agents. Claude Code, Codex, Cursor, and any other MCP client share file claims, a dev-server port, and one-at-a-time commands such as a package install. When you supply a check, a worktree integrates only after that check passes; a failure leaves the target unchanged. There is no account and no coordination server. The folded-K macOS menu bar from `kith install` and the optional native editor Webview sidebar are status and local maintenance views, not agent launchers.
 
 ## What install sets up
 
@@ -69,7 +75,7 @@ The Claude Code plugin runs `npx -y kith-coord` for the same hooks and for an MC
 
 ## How it works
 
-Each agent has an id and claims the paths it will change. Kith stores that claim in SQLite under the repository (`.coord/`). An exclusive claim that overlaps a live claim is refused, and no lock is taken. In the default worktrees mode, `--worktree` (MCP `isolateWorktree: true`) checks out a separate Git worktree for the task. `kith mode main` keeps every agent in the shared checkout and still enforces the claims.
+Each agent has an id and claims the paths it will change. Kith stores that claim in SQLite under the repository (`.coord/`), or automatically outside cloud-synced folders (Google Drive, iCloud Drive, Dropbox, OneDrive, Box) under `~/.local/share/kith/repos/` for brand-new repositories. An exclusive claim that overlaps a live claim is refused, and no lock is taken. In the default worktrees mode, `--worktree` (MCP `isolateWorktree: true`) checks out a separate Git worktree for the task and carries over untracked/gitignored root `.env` / `.env.local` (plus `.env.development` / `.env.development.local`) files without overwriting existing files (`KITH_COPY_ENV=0` opts out). `kith mode main` keeps every agent in the shared checkout and still enforces the claims. When `HEAD` advances and commits touch files overlapping a joined agent's active claims or recent edits, hooks append a one-time notice telling the agent to re-read before editing.
 
 Ports and other shared local resources are separate from file claims. `kith dev` reserves a port, scanning from 3000 unless you set a base. `kith port` reserves one too, scanning from 3100. `kith mutex` runs one command at a time under a named lock, for a package install or a database. `kith commit` commits only the calling session's files, through a temporary Git index, so a shared checkout does not pick up another agent's edits.
 
@@ -88,7 +94,7 @@ sequenceDiagram
   K-->>A: integrate, or leave the target unchanged
 ```
 
-Coordination stays on this machine. Kith does not call a model API and does not run a hosted service. CLI and MCP clients share `.coord/state.db`. There is no coordination server to leave running.
+Coordination stays on this machine. Kith does not call a model API and does not run a hosted service. CLI and MCP clients share `state.db` (in `.coord/`, or under `~/.local/share/kith/repos/` when isolated from cloud sync). There is no coordination server to leave running.
 
 ## Why not just git worktrees?
 
@@ -119,7 +125,7 @@ Most multi-agent tools solve the problem by keeping agents apart: a worktree, a 
 | [claude-bulkhead](https://github.com/dooly6276/claude-bulkhead) | Hooks that block cross-session kills, port clashes, `git add -A` sweeps and RAM overload | Exclusive file claims, a per-agent `kith commit` that records only that session's files, and checked integration. bulkhead covers process and machine safety that Kith does not; they work side by side |
 | [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail_rust) | Agent identities, inboxes and advisory file reservations through a local server | Enforced claims through hooks, worktree isolation and checked integration, with no coordination server to leave running. Agent Mail does messaging; Kith does not |
 
-What Kith isn't: it does not launch agents, choose models or provide a control dashboard, and it is not a sandbox. The menu bar and editor views are read-only status. Claims bind agents that call Kith or whose hooks have joined. Native edit-blocking hooks are for Claude Code and Cursor; other clients use the MCP tools. Kith adopts a worktree another tool already created when that session is inside it, or when you run `kith adopt`. It does not delete that directory. A claim stays on the repository path, so two worktrees cannot both own the same file. Kith can still create its own worktree when you ask it to.
+What Kith isn't: it does not launch agents, choose models or provide a fleet control plane, and it is not a sandbox. The folded-K macOS menu bar and native editor Webview sidebar show local coordination status and diagnostic or cleanup actions, not agent spawning or chat. Claims bind agents that call Kith or whose hooks have joined. Native edit-blocking hooks are for Claude Code and Cursor; other clients use the MCP tools. Kith adopts a worktree another tool already created when that session is inside it, or when you run `kith adopt`. It does not delete that directory. A claim stays on the repository path, so two worktrees cannot both own the same file. Kith can still create its own worktree when you ask it to.
 
 A port or command lock applies when the agent uses `kith dev`, `kith port`, or `kith mutex` (or the optional package-manager shims). The hook does not take that lock for an ordinary shell command. With no check supplied, worktree integration still requires a clean Git merge and leaves the target unchanged when that merge conflicts. The commands are in [Adopt a worktree](docs/usage.md#adopt-a-worktree-that-already-exists).
 
@@ -132,13 +138,14 @@ A port or command lock applies when the agent uses `kith dev`, `kith port`, or `
 | Check work before integration | Your project's check, when you supply one |
 | Share local tools | Port reservations and supervised command mutexes |
 | Know what is going on before you start | `kith brief`: who is active on what, overlapping claims, open handoffs and conflicts. Read-only, no session needed |
+| Audit past collisions and events | `kith audit` replays Git history and recorded events read-only; `kith events` tails the append-only coordination log |
 | Work the way you do | Worktree isolation, or one shared checkout with scope claims (`kith mode main`) |
 | Keep what an agent learned | Handoff notes that survive a session boundary and reach whoever works the same scope next |
-| See what is happening | Session and task state through CLI and MCP; optional read-only editor and menu-bar views |
+| See what is happening | Session and task state through CLI and MCP; optional native editor Webview sidebar and folded-K macOS menu bar |
 
 The [reliability contract](docs/reliability.md) is the boundary: ownership, checks, recovery, and what is not enforced. Scope matching follows a [documented grammar](docs/path-and-scope-rules.md). Contract-change reports and exact-name reuse hints are advisory.
 
-Day to day: `kith`, `kith status`, `kith brief`, `kith run`, `kith gc`, `kith doctor`, `kith repair` when doctor reports a stale WAL, or `kith help --all`. `KITH_HOOKS=off` skips hooks for the current process. A task moves through begin, claim, edit, handoff, and complete; the commands are in [Workflows](docs/usage.md#how-a-task-moves-through-kith). Dev servers, waiting claims, and Radar are in [Install](docs/install.md) and [Usage](docs/usage.md).
+Day to day: `kith`, `kith status`, `kith brief`, `kith audit`, `kith events`, `kith run`, `kith gc`, `kith doctor`, `kith repair` (with `--dry-run` or `--force` for skewed WAL or cloud-sync conflict sidecars), or `kith help --all`. `KITH_HOOKS=off` skips hooks for the current process. A task moves through begin, claim, edit, handoff, and complete; the commands are in [Workflows](docs/usage.md#how-a-task-moves-through-kith). Dev servers, waiting claims, and Radar are in [Install](docs/install.md) and [Usage](docs/usage.md).
 
 ## Project status
 

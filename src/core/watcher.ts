@@ -159,8 +159,18 @@ export class PassiveConflictWatcher {
         if (inspected.has(layout.commonGitDir)) continue;
         inspected.add(layout.commonGitDir);
         const listing = execFileSync('git', ['worktree', 'list', '--porcelain', '-z'], { cwd: layout.checkoutRoot, encoding: 'utf8', timeout: 4000, maxBuffer: 4 * 1024 * 1024, stdio: ['ignore', 'pipe', 'pipe'] });
-        for (const record of listing.split('\0')) if (record.startsWith('worktree ')) {
-          const linked = discoverRepository(record.slice(9));
+        const entries = listing.split('\0');
+        for (let i = 0; i < entries.length; i++) {
+          const record = entries[i];
+          if (!record.startsWith('worktree ')) continue;
+          const wtPath = record.slice(9);
+          // Skip prunable/missing linked worktrees (e.g. deleted temp worktrees) rather than failing the whole repo scan.
+          let prunable = false;
+          for (let j = i + 1; j < entries.length && entries[j] !== ''; j++) {
+            if (entries[j] === 'prunable' || entries[j].startsWith('prunable ')) prunable = true;
+          }
+          if (prunable || !fs.existsSync(wtPath)) continue;
+          const linked = discoverRepository(wtPath);
           if (linked.commonGitDir !== layout.commonGitDir) throw new Error('Worktree repository identity changed during discovery');
           this.repositories.set(linked.checkoutRoot, layout.commonGitDir);
           if (!linked.isLinkedWorktree) this.primaryRoots.set(layout.commonGitDir, linked.checkoutRoot);

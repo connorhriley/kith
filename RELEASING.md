@@ -10,7 +10,7 @@ The tag must point at a commit that already contains `.github/workflows/release.
    - `package.json` `version`
    - `src/version.ts` `KITH_VERSION`
    - `server.json` `version` and `packages[0].version`
-   - a new `## X.Y.Z — YYYY-MM-DD` section at the top of `CHANGELOG.md`
+   - a new `## X.Y.Z (YYYY-MM-DD)` section at the top of `CHANGELOG.md`
 2. Bump `extensions/editor/package.json` when that tag should ship a new editor extension. Marketplace publish uses the extension's own version and fails if that version is already published. Omit the marketplace secrets to skip it.
 3. Run `pnpm release:check`, then the usual `pnpm typecheck`, `pnpm test`, `pnpm protocol:check`, and `git diff --check`.
 4. Merge to `main`. The pull-request checks are the six CI jobs (Linux and macOS, Node 22.13.0, 22, and 24) and the two Windows jobs (Node 22.13.0 and 24).
