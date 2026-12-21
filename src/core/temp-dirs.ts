@@ -171,7 +171,11 @@ function sqlString(value: string): string {
  * to the logical database, so the directory is not a second copy of that WAL.
  * The original files are not opened and their bytes are left unchanged.
  */
-export function snapshotCoordinationDatabase(sourceDb: string, scratch: string): void {
+export function snapshotCoordinationDatabase(
+  sourceDb: string,
+  scratch: string,
+  options: { compactWal?: boolean } = {}
+): void {
   for (const suffix of ['', '-wal', '-shm', '-journal']) {
     const src = sourceDb + suffix;
     if (!fs.existsSync(src)) continue;
@@ -181,12 +185,20 @@ export function snapshotCoordinationDatabase(sourceDb: string, scratch: string):
     copySnapshotFile(src, dest);
     fs.chmodSync(dest, 0o600);
   }
-  compactWalSnapshot(path.join(scratch, 'state.db'));
+  if (options.compactWal !== false) {
+    compactWalSnapshot(path.join(scratch, 'state.db'));
+  }
 }
 
 function compactWalSnapshot(dbFile: string): void {
   const wal = `${dbFile}-wal`;
-  if (!fs.existsSync(wal) || fs.statSync(wal).size <= WAL_COMPACT_MIN_BYTES) return;
+  if (!fs.existsSync(wal)) return;
+  const walSize = fs.statSync(wal).size;
+  const dbSize = fs.existsSync(dbFile) ? fs.statSync(dbFile).size : 0;
+  // Only compact when a checkpoint-blocked WAL actually outweighs the base DB.
+  // Running VACUUM INTO on a large base DB with a small WAL rewrites hundreds of MB
+  // for a throwaway temp directory and adds seconds of latency.
+  if (walSize <= WAL_COMPACT_MIN_BYTES || walSize <= dbSize) return;
   const compact = `${dbFile}.compact`;
   let opened: { close(): void; exec(sql: string): void } | undefined;
   try {

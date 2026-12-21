@@ -1,7 +1,7 @@
 {
   "name": "kith",
   "displayName": "Kith",
-  "description": "Connect coding agents to Kith and inspect local worktree coordination in VS Code and Cursor.",
+  "description": "Live coordination sidebar, explorer ownership badges, diagnostics, and native MCP setup for parallel coding agents in VS Code and Cursor.",
   "version": "0.3.0",
   "publisher": "kith-coord",
   "license": "MIT",

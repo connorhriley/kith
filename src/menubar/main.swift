@@ -78,7 +78,7 @@ func makeSymbolIcon(_ name: String, color: NSColor? = nil, size: CGFloat = 13.5)
     return base
 }
 
-class KithMenuBarApp: NSObject, NSApplicationDelegate {
+class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem!
     var timer: Timer?
     var selection = RadarSelection()
@@ -86,6 +86,19 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
     var kithCliPath = ""
     var kithScriptPath = ""
     var pollInFlight = false
+    var menuIsOpen = false
+    var pendingPollResult: (
+        coordination: [String: Any],
+        worktrees: [[String: Any]],
+        linkedContracts: [[String: Any]],
+        contractWarnings: [String],
+        scanErrors: [[String: Any]],
+        ownershipAvailable: Bool,
+        collisions: [[String: Any]],
+        recentEdits: [[String: Any]],
+        repos: [String]
+    )? = nil
+    var pendingPollError: String? = nil
     var hasPolled = false
     var scanAvailable = false
     var consecutivePollFailures = 0
@@ -185,20 +198,54 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
                 DispatchQueue.main.async {
                     self.pollInFlight = false
                     guard self.selection.accepts(revision) else { self.pollRadar(); return }
-                    self.consecutivePollFailures = 0
-                    self.lastPollError = nil
-                    self.hasPolled = true
-                    self.scanAvailable = true
-                    self.coordination = json["coordination"] as? [String: Any] ?? [:]
-                    self.worktrees = json["worktrees"] as? [[String: Any]] ?? []
-                    self.linkedContracts = json["linkedContracts"] as? [[String: Any]] ?? []
-                    self.contractWarnings = json["contractWarnings"] as? [String] ?? []
-                    self.scanErrors = json["errors"] as? [[String: Any]] ?? []
-                    self.ownershipAvailable = json["ownershipComplete"] as? Bool == true
-                    self.updateUI(
-                        collisions: json["collisions"] as? [[String: Any]] ?? [],
-                        recentEdits: json["recentEdits"] as? [[String: Any]] ?? [],
-                        repos: json["repos"] as? [String] ?? []
+                    let nextCoordination = json["coordination"] as? [String: Any] ?? [:]
+                    let nextWorktrees = json["worktrees"] as? [[String: Any]] ?? []
+                    let nextLinkedContracts = json["linkedContracts"] as? [[String: Any]] ?? []
+                    let nextContractWarnings = json["contractWarnings"] as? [String] ?? []
+                    let nextScanErrors = json["errors"] as? [[String: Any]] ?? []
+                    let nextOwnership = json["ownershipComplete"] as? Bool == true
+                    let nextCollisions = json["collisions"] as? [[String: Any]] ?? []
+                    let nextRecentEdits = json["recentEdits"] as? [[String: Any]] ?? []
+                    let nextRepos = json["repos"] as? [String] ?? []
+
+                    let nextAvailable = nextOwnership && (nextCoordination["available"] as? Bool == true)
+                    let wasHealthy = self.hasPolled && self.scanAvailable && self.ownershipAvailable && (self.coordination["available"] as? Bool == true)
+                    if !nextAvailable {
+                        self.consecutivePollFailures += 1
+                        if wasHealthy && self.consecutivePollFailures < 2 {
+                            return
+                        }
+                    } else {
+                        self.consecutivePollFailures = 0
+                        self.lastPollError = nil
+                    }
+
+                    if self.menuIsOpen {
+                        self.pendingPollError = nil
+                        self.pendingPollResult = (
+                            coordination: nextCoordination,
+                            worktrees: nextWorktrees,
+                            linkedContracts: nextLinkedContracts,
+                            contractWarnings: nextContractWarnings,
+                            scanErrors: nextScanErrors,
+                            ownershipAvailable: nextOwnership,
+                            collisions: nextCollisions,
+                            recentEdits: nextRecentEdits,
+                            repos: nextRepos
+                        )
+                        return
+                    }
+
+                    self.applyPollSuccess(
+                        coordination: nextCoordination,
+                        worktrees: nextWorktrees,
+                        linkedContracts: nextLinkedContracts,
+                        contractWarnings: nextContractWarnings,
+                        scanErrors: nextScanErrors,
+                        ownershipAvailable: nextOwnership,
+                        collisions: nextCollisions,
+                        recentEdits: nextRecentEdits,
+                        repos: nextRepos
                     )
                 }
             } catch {
@@ -212,18 +259,78 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
                     if wasHealthy && self.consecutivePollFailures < 2 {
                         return
                     }
-                    self.hasPolled = true
-                    self.scanAvailable = false
-                    self.worktrees = []
-                    self.linkedContracts = []
-                    self.contractWarnings = []
-                    self.scanErrors = []
-                    self.ownershipAvailable = false
-                    self.coordination = [:]
-                    self.updateStatusButton(warning: true, tooltip: "Kith: \(reason)")
-                    self.buildMenu(collisions: [], recentEdits: [], repos: [])
+                    if self.menuIsOpen {
+                        self.pendingPollResult = nil
+                        self.pendingPollError = reason
+                        return
+                    }
+                    self.applyPollFailure(reason: reason)
                 }
             }
+        }
+    }
+
+    private func applyPollSuccess(
+        coordination: [String: Any],
+        worktrees: [[String: Any]],
+        linkedContracts: [[String: Any]],
+        contractWarnings: [String],
+        scanErrors: [[String: Any]],
+        ownershipAvailable: Bool,
+        collisions: [[String: Any]],
+        recentEdits: [[String: Any]],
+        repos: [String]
+    ) {
+        self.hasPolled = true
+        self.scanAvailable = true
+        self.coordination = coordination
+        self.worktrees = worktrees
+        self.linkedContracts = linkedContracts
+        self.contractWarnings = contractWarnings
+        self.scanErrors = scanErrors
+        self.ownershipAvailable = ownershipAvailable
+        self.updateUI(
+            collisions: collisions,
+            recentEdits: recentEdits,
+            repos: repos
+        )
+    }
+
+    private func applyPollFailure(reason: String) {
+        self.hasPolled = true
+        self.scanAvailable = false
+        self.worktrees = []
+        self.linkedContracts = []
+        self.contractWarnings = []
+        self.scanErrors = []
+        self.ownershipAvailable = false
+        self.coordination = [:]
+        self.updateStatusButton(warning: true, tooltip: "Kith: \(reason)")
+        self.buildMenu(collisions: [], recentEdits: [], repos: [])
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        menuIsOpen = true
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuIsOpen = false
+        if let pending = pendingPollResult {
+            pendingPollResult = nil
+            applyPollSuccess(
+                coordination: pending.coordination,
+                worktrees: pending.worktrees,
+                linkedContracts: pending.linkedContracts,
+                contractWarnings: pending.contractWarnings,
+                scanErrors: pending.scanErrors,
+                ownershipAvailable: pending.ownershipAvailable,
+                collisions: pending.collisions,
+                recentEdits: pending.recentEdits,
+                repos: pending.repos
+            )
+        } else if let reason = pendingPollError {
+            pendingPollError = nil
+            applyPollFailure(reason: reason)
         }
     }
 
@@ -265,6 +372,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
     func buildMenu(collisions: [[String: Any]], recentEdits: [[String: Any]], repos: [String]) {
         let menu = NSMenu()
         menu.autoenablesItems = false
+        menu.delegate = self
 
         func headerItem(_ title: String, subtitle: String, subtitleColor: NSColor, icon: NSImage) {
             let item = NSMenuItem()
@@ -429,9 +537,9 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
             infoRow("Scanning workspace...")
         } else if !available {
             let errText = (scanErrors.first?["message"] as? String)
-                ?? (attention.first?["message"] as? String)
                 ?? (worktrees.first(where: { ($0["activity"] as? String) == "unknown" })?["detail"] as? String)
                 ?? lastPollError
+                ?? (attention.first?["message"] as? String)
                 ?? "Status unavailable for this workspace."
             infoRow(errText, color: .labelColor)
             menu.addItem(NSMenuItem.separator())
@@ -679,6 +787,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
         scanAvailable = false
         consecutivePollFailures = 0
         lastPollError = nil
+        pendingPollResult = nil
+        pendingPollError = nil
         ownershipAvailable = false
         coordination = [:]
         worktrees = []

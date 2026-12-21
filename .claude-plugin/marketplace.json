@@ -1,6 +1,6 @@
 {
   "name": "kith",
-  "description": "File ownership for the coding agents you already run.",
+  "description": "Local coordination for running parallel coding agents at scale.",
   "owner": {
     "name": "connorhriley",
     "url": "https://github.com/connorhriley/kith"
@@ -10,7 +10,7 @@
       "name": "kith",
       "version": "0.3.0",
       "source": "./plugins/kith",
-      "description": "File claims, port and command locks, and checked integration for Claude Code. Runs the published kith-coord package.",
+      "description": "Local coordination for Claude Code at scale: exclusive file claims, worktree adoption, port and command locks, and checked integration.",
       "author": {
         "name": "connorhriley",
         "url": "https://github.com/connorhriley/kith"
