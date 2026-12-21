@@ -36,6 +36,8 @@ kith install
 kith doctor
 ```
 
+This setup requires a supported MCP client. If Kith detects none, `kith install` skips client setup and `kith doctor` exits with status 1. Set up a client and rerun both commands.
+
 Want to inspect recent branch overlap and hot files in any Git repo first without installing hooks or writing `.coord` state?
 
 ```sh
