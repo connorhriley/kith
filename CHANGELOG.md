@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.3.1 (2026-12-21)
+
+- Auto hooks (`kith hook pre --auto` and `kith hook post --auto`) now pass through absolute file paths outside the repository (such as scratch scripts in `/tmp`) instead of throwing `File is outside repository` and blocking the edit with exit code 2. Relative path escapes and symlink-escape checks inside the repository remain enforced.
+- Read-only snapshots (`src/core/temp-dirs.ts`, `src/core/observation.ts`) skip `VACUUM INTO` when the base database outweighs the WAL or when `compactWal: false` is requested, check consistency immediately after the fast APFS reflink copy, and retry up to 4 times with short backoff on concurrent WAL writes. This eliminates false `Coordination state changed during snapshot` errors on large active repositories.
+- Native macOS menu bar (`src/menubar/main.swift`) debounces `ownershipComplete: false` alongside thrown poll errors, defers menu updates while the dropdown is open via `NSMenuDelegate` so the status bar count and dropdown never desync, and surfaces concrete error details ahead of generic fallback text.
+- Updated repository positioning copy, `README.md`, manifests, brand images, and `brew install connorhriley/tap/kith` instructions.
+- Protocol stays 1.6.0. The storage schema stays 3. There is no database migration.
+
 ## 0.3.0 (2026-12-21)
 
 - Lazy-split, minified CLI and editor runtime (`dist/cli/index.js` entry reduced from 1.59 MB to ~13 KB). Hooks, `kith status`, `kith brief`, and `kith events` no longer parse or load the MCP SDK, Zod, Ajv, or TOML parser on every invocation, cutting pass-through hook and CLI cold-start latency roughly in half. Retained runtimes (`setupRuntime`) content-address and verify all split chunks atomically.

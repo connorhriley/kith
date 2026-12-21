@@ -463,8 +463,22 @@ function handleAutoHook(subCmd: string, flags: Record<string, string | boolean>)
         stdinPayload?.tool_input?.path;
   const isEditTool = Boolean(rawFile && /(edit|write|replace|delete)/i.test(toolName));
   let relFile: string | undefined;
+  let outsideRepo = false;
   if (isEditTool && rawFile) {
-    try { relFile = LockEngine.normalizeFile(layout.checkoutRoot, rawFile); } catch { /* validated in HookHandler once promoted */ }
+    try {
+      relFile = LockEngine.normalizeFile(layout.checkoutRoot, rawFile);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      // An absolute path outside this repository (e.g. a scratch script in /tmp) cannot
+      // collide with a claim in this repo. Leave symlink/escape checks inside the repo intact.
+      if (path.isAbsolute(rawFile) && /outside repository/i.test(msg)) {
+        outsideRepo = true;
+      }
+    }
+  }
+  if (outsideRepo) {
+    passThroughHook(subCmd, flags.client);
+    return;
   }
   const presenceFile = subCmd === 'pre' && relFile && !isIgnoredPath(layout.checkoutRoot, relFile) ? relFile : undefined;
   const peers = recordPresence(home, {
