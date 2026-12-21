@@ -149,7 +149,7 @@ kith begin --agent worker-1 --title "Update shared config" --scope 'package.json
 kith lock acquire --agent worker-1 --scope 'package.json' --wait --wait-ms 30000
 ```
 
-`--wait` alone waits up to 60 seconds. `--wait-ms` also enables waiting without `--wait`, accepts 0–600000 milliseconds, and returns a conflict with nonzero exit status on timeout. Ctrl-C cancels the wait. Waiting renews the owning session, but cannot revive an expired or replaced session.
+`--wait` alone waits up to 60 seconds. `--wait-ms` also enables waiting without `--wait`, accepts 0 to 600000 milliseconds, and returns a conflict with nonzero exit status on timeout. Ctrl-C cancels the wait. Waiting renews the owning session, but cannot revive an expired or replaced session.
 
 The whole scope is checked atomically on each retry. No partial requested claim, task, or new worktree is created while blocked. On success, the usual exclusive ownership rules apply. Explicit requests report `waitedMs` and `waitTimedOut` alongside the normal result. Unsupported paths and invalid scopes fail immediately rather than being retried.
 
@@ -246,6 +246,36 @@ try {
 }
 ```
 
+## Automatic worktree and hook ergonomics
+
+- **Automatic `.env` carryover on Kith-created worktrees:** When Kith spawns a fresh worktree (not when adopting an existing external worktree), it automatically copies untracked/gitignored regular, non-symlink root env files up to 256 KB matching `.env`, `.env.local`, `.env.development`, or `.env.development.local` if the destination file does not already exist. Set `KITH_COPY_ENV=0` (or `false`) to opt out. Copy failures are non-fatal.
+- **Automatic `HEAD` drift notices in hooks:** Joined hook sessions record each agent's last-seen `HEAD` commit alongside conflict seen-state in `.coord/delta-seen/<agent>.json`. When `HEAD` advances and commits since the agent's last turn changed files overlapping its active claims/locks, tasks, or recently touched/imported files (excluding the agent's own recorded commits or unchanged content), the hook appends a one-line notice once for that commit so the agent re-reads before editing. Unrelated commits stay silent, the notice never repeats for the same `HEAD`, and hook messages stay within the 2,000-character budget.
+- **Automatic cloud-sync state isolation:** Brand-new repositories inside cloud-synced folders (Google Drive, iCloud Drive, Dropbox, OneDrive, Box) automatically store SQLite state outside sync under `~/.local/share/kith/repos/<slug>-<hash>`. Override with `KITH_EXTERNAL_STATE=1` or `KITH_STATE_DIR=/path` (`KITH_EXTERNAL_STATE=0` disables auto-isolation). Existing repositories with `.coord/state.db` stay readable in place and receive health advisories in `kith`, `kith doctor`, and the editor sidebar.
+
+## Diagnostics and audit
+
+`kith audit` is a read-only scan that needs no session and creates no state. It replays recent Git history for cross-branch file overlap and hot files, then folds in the coordination event stream (denied claims, recorded conflicts, merge-train failures, quarantined commands) when `.coord/state.db` exists. Use it to answer "are my parallel agents actually colliding?" before adopting Kith.
+
+```sh
+kith audit [--days 14] [--json]
+```
+
+`kith events` tails the append-only coordination event log: every claim, denial, contract publication, mutex wait, and integration outcome, each stamped with a stable machine and repo identity for future sync:
+
+```sh
+kith events [--since <id>] [--limit 50] [--type <prefix>] [--json]
+```
+
+`kith status --offline --json` returns a private snapshot for scripts and editor integrations. It omits the contract registry and quarantine detail (`detailOmitted` names them) and caps event payloads; `kith recover`, `kith doctor`, and `kith audit` keep the full-fidelity read.
+
+When a merge-train integration runs, its diagnostics now include an advisory contract delta: exported symbols that were added (`+name`), changed signature (`~name`), or removed (`-name`) relative to the merge base, plus files that import the changed module. This is a detection aid, not a correctness proof; the configured verification command still decides whether the merge lands.
+
+## Subagent scopes
+
+Claude Code subagents and similar fan-out share the parent `session_id`. Kith distinguishes them when the hook payload carries `subagent_id`, `agent_scope`, or a distinct `agent_id`, or when `KITH_AGENT_SCOPE` is set: the scope folds into the session key (`client:session_id::scope`), giving each child its own agent identity, capability, presence row, and file leases. Two subagents (or a subagent and its parent) editing the same file then conflict like any other pair of writers, instead of sharing one invisible identity. The child inherits the parent's worktree binding so paths normalize identically. MCP and CLI callers can do the same by passing a scoped agent id such as `session-1:sub-2`.
+
+For agents without hooks (Codex, headless shells), `kith hook pre-commit` prints an advisory warning (never a block) when staged files overlap live claims by an unidentified committer. `kith run -- <cmd>` wraps a command in a managed session for stronger enforcement.
+
 ## End a session
 
 When abandoning a task, use `kith session end` from the shell that owns the session. After completion or ending, remove the exported credentials:
@@ -263,7 +293,7 @@ Never include session tokens in issues, terminal recordings, or shared logs. See
 
 The read-only watcher excludes byte-identical dirty copies (including matching executable modes) across linked worktrees. Remaining shared dirty paths are advisories, not proven merge conflicts. Files over 8 MiB and non-file objects remain unverified rather than being treated as identical. The menu shows at most eight overlap rows; `kith watch --once` provides the full observations.
 
-Omit `--once` for continuous observation. `--notify=false` suppresses optional macOS notifications. From 0.1.8, macOS `kith install` and `kith setup` open Radar and register a login LaunchAgent unless `--no-radar` or `--no-autostart` is passed. Dry runs never launch it. An existing view keeps its selected workspace; choose **Switch Workspace** in its menu to change it. Radar polls local state without model calls or MCP conversation traffic. On macOS 12 or newer, `kith menubar /absolute/checkout` opens the same limited read-only view. The package includes an Intel/Apple Silicon executable, launched with this installation's Node and CLI paths; unavailable/failed scans remain visibly unavailable. Other platforms use `kith watch`. Source contributors can rebuild with `pnpm build:menubar` using Apple's command-line tools, and run the pipe/timeout regressions with `pnpm test:menubar`.
+Omit `--once` for continuous observation. `--notify=false` suppresses optional macOS notifications. From 0.1.8, macOS `kith install` and `kith setup` open Radar and register a login LaunchAgent unless `--no-radar` or `--no-autostart` is passed. Dry runs never launch it. An existing view keeps its selected workspace; choose **Switch Workspace** in its menu to change it. Radar polls local state without model calls or MCP conversation traffic. On macOS 12 or newer, `kith menubar /absolute/checkout` opens the native folded-K menu-bar view (monochrome template mark in the bar, emerald badge in the dropdown header, session states `Blocked` / `Ready for review` / `Working` / `Idle` with blocked items surfaced first, and direct actions such as **Open in Cursor**, **Reveal in Finder**, **Open Status in Terminal**, **Run Doctor**, and **Run Repair in Terminal**). Published macOS packages build and ship the universal Intel/Apple Silicon executable via `prepack` (it is not committed to Git); unavailable/failed scans remain visibly unavailable with a one-line reason. Other platforms use `kith watch`. Source contributors can build the helper with `pnpm build:menubar` using Apple's command-line tools, and run the pipe/timeout regressions with `pnpm test:menubar`.
 
 ## How a task moves through Kith
 
@@ -288,6 +318,8 @@ Optional Claude and Cursor hooks support `--enforcement block` (default), `warn`
 
 ```sh
 KITH_HOOKS=off kith repair
+kith repair --dry-run
+kith repair --force
 ```
 
-`kith repair` copies the coordination database and its sidecars, then moves a stale WAL aside without deleting it. It refuses to move a WAL that holds a newer fencing epoch. The [versioned protocol](protocol.md) records the tool schemas and ownership semantics.
+`kith repair` (default) verifies no process has the database open, copies the coordination database and its sidecars into `.coord/repair-backups/`, and moves a provably stale WAL, SHM, or stray sidecar into `.coord/repair-aside/` without deleting it; it refuses to move a WAL that holds a newer fencing epoch. `kith repair --dry-run` previews recovery without modifying files, and `kith repair --force` moves damaged or skewed WAL/SHM/journal sidecars and cloud-sync conflict sidecars (such as `state (1).db-wal`) into an external backup under the system temp directory (`os.tmpdir()`) after verifying the isolated `state.db` passes SQLite `quick_check`. The [versioned protocol](protocol.md) records the tool schemas and ownership semantics.

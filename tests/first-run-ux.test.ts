@@ -135,6 +135,13 @@ describe('install and doctor summaries', () => {
     expect(summary.split('\n').length).toBeLessThan(12);
     expect(summary).not.toContain('{');
 
+    const emptyInstall = formatInstallHuman({
+      ...installReport,
+      dryRun: true,
+      clients: installReport.clients.map(client => ({ ...client, found: false, configured: false })),
+    });
+    expect(emptyInstall).toContain('Kith install: Would install nothing: no MCP client was detected.');
+
     const doctor = formatDoctorHuman({
       ok: false,
       repository: { root: '/repo' },
@@ -189,8 +196,8 @@ describe('install and doctor summaries', () => {
 
     const install = runOnTty(['install', root, '--dry-run', '--no-radar', '--no-autostart']);
     expect(install.status, install.output).toBe(0);
-    expect(install.output).toContain('Kith install:');
-    expect(install.output).toContain('no MCP client was detected');
+    expect(install.output).toContain('Kith install: Would install ');
+    expect(install.output).toMatch(/Would install (?:compact MCP for |nothing: no MCP client was detected\.)/);
     expect(install.output).toContain('Next:');
     expect(install.output).not.toContain('"clients"');
 

@@ -30,14 +30,18 @@ export async function resolveNode(configured: string, cwd: string): Promise<stri
   }
   throw new Error('Kith needs Node.js 22.13+ on 22.x or Node.js 24+. Install Node or set Kith: Node Path in user settings.');
 }
+export async function runText(node: string, launcher: string, args: string[], signal: AbortSignal): Promise<string> {
+  const {stdout} = await execute(node, [launcher, ...args], {env: {...cleanEnvironment(), GIT_OPTIONAL_LOCKS:'0'}, cwd: path.dirname(launcher), timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, signal});
+  return stdout;
+}
 export async function runJson(node: string, launcher: string, args: string[], signal: AbortSignal): Promise<Record<string, any>> {
   try {
-    const {stdout} = await execute(node, [launcher, ...args], {env: {...cleanEnvironment(), GIT_OPTIONAL_LOCKS:'0'}, cwd: path.dirname(launcher), timeout: 30000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, signal});
+    const stdout = await runText(node, launcher, args, signal);
     return JSON.parse(stdout);
   } catch (error) {
-    // An incomplete read-only scan deliberately returns nonzero with usable health details.
+    // Incomplete scans and doctor findings deliberately return nonzero with usable JSON details.
     const stdout = (error as {stdout?: string}).stdout;
-    if (stdout) { try { const value = JSON.parse(stdout); if (value.complete === false || value.state === 'unavailable') return value; } catch {} }
+    if (stdout) { try { const value = JSON.parse(stdout); if (value.complete === false || value.state === 'unavailable' || value.ok === false) return value; } catch {} }
     throw new Error(signal.aborted ? 'Observation stopped.' : 'Kith observation failed or timed out. Run Kith: Refresh to retry.');
   }
 }

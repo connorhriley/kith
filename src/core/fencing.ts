@@ -159,11 +159,24 @@ export class FencingAndAgentManager {
         if (pid === process.pid && !identity.startsWith('windows:unresolved:')) this.ownWindowsStart = identity;
         return this.rememberStart(pid, identity);
       }
-      const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
-        encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500,
-        env: { ...process.env, LC_ALL: 'C' },
-      }).trim();
-      return out ? this.rememberStart(pid, out) : null;
+      // `ps` is a fork+exec: under a burst of concurrent agents (stress tests, hook storms)
+      // the 1.5s budget can be hit purely from spawn contention, not because the pid is gone.
+      // Retry a few times: a live pid must not fail registration because the inspector was starved.
+      let lastError: unknown = null;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        try {
+          const out = execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+            encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1500,
+            env: { ...process.env, LC_ALL: 'C' },
+          }).trim();
+          return out ? this.rememberStart(pid, out) : null;
+        } catch (error) {
+          lastError = error;
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code === 'ESRCH' || (error as { status?: number }).status === 1) return null;
+        }
+      }
+      throw lastError;
     } catch (error) {
       const failure = error as NodeJS.ErrnoException & { status?: number; signal?: string };
       this.inspectionFailure = [failure.code, failure.status === undefined ? null : `exit ${failure.status}`, failure.signal].filter(Boolean).join(', ') || 'inspection unavailable';
@@ -310,10 +323,20 @@ export class FencingAndAgentManager {
     id: string; name?: string; client?: string; pid?: number; pgid?: number;
     worktreePath?: string | null; branch?: string | null; leaseDurationMs?: number;
     sessionToken?: string;
+    /** Ephemeral agents (e.g. scoped subagents) get no live-pid lease extension: when their
+     *  short lease lapses they are reaped like any other agent instead of being kept alive
+     *  for as long as a shared parent process lives. */
+    ephemeral?: boolean;
   }): SessionRegistration {
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(params.id)) throw new Error('Invalid agent ID');
     const leaseMs = FencingAndAgentManager.validateLease(params.leaseDurationMs ?? FencingAndAgentManager.DEFAULT_LEASE_MS);
     this.reapDeadAgents();
+    // Inspect the owner PID before taking SQLite's write lock so `ps` spawn retries under
+    // burst load never stall other writers behind `BEGIN IMMEDIATE`.
+    const pid = params.pid ?? process.pid;
+    const precheckedStart = params.sessionToken === undefined
+      ? FencingAndAgentManager.getProcessStartTime(pid)
+      : null;
     return this.coordDb.withTransaction(() => {
       const existing = this.getAgent(params.id);
       const supplied = params.sessionToken ?? this.capabilities.get(params.id);
@@ -325,8 +348,7 @@ export class FencingAndAgentManager {
         return { agent: this.getAgent(params.id)!, fencingToken: epoch, sessionToken: supplied!, sessionEpoch: epoch };
       }
       if (params.sessionToken !== undefined) throw new SessionOwnershipError(params.id);
-      const pid = params.pid ?? process.pid;
-      const start = FencingAndAgentManager.getProcessStartTime(pid);
+      const start = precheckedStart ?? FencingAndAgentManager.getProcessStartTime(pid);
       if (!start) throw new Error(`Cannot determine start time of live session owner PID ${pid} (${FencingAndAgentManager.inspectionFailure ?? 'inspection unavailable'})`);
       const now = Date.now();
       const epoch = this.coordDb.nextFencingToken();
@@ -348,6 +370,13 @@ export class FencingAndAgentManager {
         latest, now, now, now + leaseMs);
       this.coordDb.db.prepare('INSERT OR REPLACE INTO agent_sessions(agent_id, token_hash, epoch) VALUES (?, ?, ?)')
         .run(params.id, this.hash(token), epoch);
+      if (params.ephemeral) {
+        this.coordDb.db.prepare('INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)')
+          .run(`ephemeral_agent:${params.id}`, '1');
+      } else {
+        this.coordDb.db.prepare('DELETE FROM meta WHERE key = ?')
+          .run(`ephemeral_agent:${params.id}`);
+      }
       this.capabilities.set(params.id, token);
       this.coordDb.logEvent(params.id, 'agent_registered', { client: params.client ?? 'unknown', pid, sessionEpoch: epoch });
       return { agent: this.getAgent(params.id)!, fencingToken: epoch, sessionToken: token, sessionEpoch: epoch };
@@ -371,7 +400,7 @@ export class FencingAndAgentManager {
       throw new SessionOwnershipError(agentId);
     }
     if (agent.lease_expires_at <= now) {
-      if (!agentId.startsWith('auto-')) {
+      if (!agentId.startsWith('auto-') || this.isEphemeralAgent(agentId)) {
         throw new SessionOwnershipError(agentId);
       }
       this.coordDb.withTransaction(() => {
@@ -589,11 +618,24 @@ export class FencingAndAgentManager {
     return this.presenceLoad.byAgent.get(agentId) ?? null;
   }
 
+  private ephemeralAgentIds(): Set<string> {
+    const rows = this.coordDb.db.prepare("SELECT key FROM meta WHERE key LIKE 'ephemeral_agent:%' AND value = '1'")
+      .all() as Array<{ key: string }>;
+    return new Set(rows.map(r => r.key.slice('ephemeral_agent:'.length)));
+  }
+
+  private isEphemeralAgent(agentId: string): boolean {
+    const row = this.coordDb.db.prepare("SELECT value FROM meta WHERE key = ?")
+      .get(`ephemeral_agent:${agentId}`) as { value: string } | undefined;
+    return row?.value === '1';
+  }
+
   public reapDeadAgents(): string[] {
     this.presenceGeneration++;
     try { this.purgeIgnoredClaims(); } catch { /* Housekeeping must never block a session. */ }
     const now = Date.now();
     const agents = this.coordDb.db.prepare("SELECT * FROM agents WHERE status='active'").all() as unknown as AgentRecord[];
+    const ephemeralIds = this.ephemeralAgentIds();
     const liveness = new Map<string, boolean>();
     const toExtend: string[] = [];
     const candidates = agents.filter((a) => {
@@ -604,7 +646,7 @@ export class FencingAndAgentManager {
       // An idle auto-session whose desktop process is still open is not a peer.
       if (this.isIdleSession(a, now)) return true;
       if (a.lease_expires_at <= now) {
-        if (a.id.startsWith('auto-')) {
+        if (a.id.startsWith('auto-') && !ephemeralIds.has(a.id)) {
           toExtend.push(a.id);
           return false;
         }
@@ -686,6 +728,7 @@ export class FencingAndAgentManager {
     // Record what was in flight before the claims that describe it are released. Never let this block reclaim.
     if (status === 'dead') { try { captureAbandoned(this.coordDb, agentId, reason); } catch { /* Best effort. */ } }
     this.coordDb.db.prepare('UPDATE agents SET status=?, last_heartbeat_at=? WHERE id=?').run(status, now, agentId);
+    this.coordDb.db.prepare('DELETE FROM meta WHERE key=?').run(`ephemeral_agent:${agentId}`);
     this.coordDb.db.prepare('DELETE FROM locks WHERE owner_agent_id=?').run(agentId);
     this.coordDb.db.prepare('DELETE FROM resources WHERE owner_agent_id=?').run(agentId);
     this.coordDb.db.prepare('DELETE FROM mutex_waiters WHERE owner_agent_id=?').run(agentId);

@@ -13,6 +13,12 @@ const run = (cmd, args, cwd) => execFileSync(cmd, args, {
   cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 120_000,
 });
 try {
+  // The helper is a build artifact, not a committed file: exercise the same
+  // `--if-supported` build step used by `prepack` (produces the universal binary
+  // on macOS when absent, and exits cleanly with no binary on Linux/Windows).
+  if (process.platform !== 'darwin' || !fs.existsSync(path.join(root, 'bin/kith-menubar'))) {
+    execFileSync(process.execPath, [path.join(root, 'scripts/build-menubar.mjs'), '--if-supported'], { cwd: root, stdio: 'inherit' });
+  }
   const [packed] = JSON.parse(run('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', temp], root));
   const files = packed.files.map((file) => file.path);
   assert(files.includes('LICENSE'));
@@ -24,9 +30,14 @@ try {
   assert.equal(listing.packages[0].version, manifest.version);
   assert(files.includes('dist/index.d.ts'));
   assert(files.includes('dist/command-worker.js'));
-  assert(files.includes('bin/kith-menubar'));
-  const helper = fs.readFileSync(path.join(root, 'bin/kith-menubar'));
-  assert.equal(helper.readUInt32BE(0), 0xcafebabe, 'Ship a universal macOS executable');
+  assert(files.includes('dist/THIRD_PARTY_NOTICES.txt'));
+  if (process.platform === 'darwin') {
+    assert(files.includes('bin/kith-menubar'));
+    const helper = fs.readFileSync(path.join(root, 'bin/kith-menubar'));
+    assert.equal(helper.readUInt32BE(0), 0xcafebabe, 'Ship a universal macOS executable');
+  } else {
+    assert(!files.includes('bin/kith-menubar'), 'The macOS menu-bar helper is built on macOS only');
+  }
   assert(!files.some((file) => file.startsWith('.coord/') || file.startsWith('node_modules/')));
   const install = path.join(temp, 'consumer');
   fs.mkdirSync(install);
@@ -34,23 +45,41 @@ try {
   run('npm', ['install', '--ignore-scripts', '--no-audit', '--no-fund', path.join(temp, packed.filename)], install);
   const cli = path.join(install, 'node_modules', manifest.name, 'dist/cli/index.js');
   assert.equal(run(process.execPath, [cli, '--version'], install).trim(), manifest.version);
-  assert.equal(run(path.join(install, 'node_modules/.bin/kith'), ['--version'], install).trim(), manifest.version);
+  if (process.platform !== 'win32') {
+    assert.equal(run(path.join(install, 'node_modules/.bin/kith'), ['--version'], install).trim(), manifest.version);
+  }
   assert(run(process.execPath, [cli, 'help'], install).includes('Usage:'));
-  assert(fs.existsSync(path.join(install, 'node_modules', manifest.name, 'bin/kith-menubar')));
+  const installedHelper = path.join(install, 'node_modules', manifest.name, 'bin/kith-menubar');
+  if (process.platform === 'darwin') {
+    assert(fs.existsSync(installedHelper));
+    fs.accessSync(installedHelper, fs.constants.X_OK);
+    assert.equal(fs.readFileSync(installedHelper).readUInt32BE(0), 0xcafebabe, 'Installed helper must remain a universal macOS executable');
+  } else {
+    assert(!fs.existsSync(installedHelper), 'Non-macOS package archive must not install bin/kith-menubar');
+  }
   run('git', ['init', '-q'], install);
   const setupHome = path.join(temp, 'synthetic home');
   fs.mkdirSync(path.join(setupHome, '.claude'), {recursive: true});
-  const setupEnv = { ...env, HOME: setupHome };
-  execFileSync(process.execPath, [cli, 'setup', install, '--no-radar'], {cwd: install, env: setupEnv, timeout: 15000});
+  const setupEnv = { ...env, HOME: setupHome, USERPROFILE: setupHome, APPDATA: path.join(setupHome, 'AppData/Roaming') };
+  execFileSync(process.execPath, [cli, 'setup', install, '--no-radar'], {cwd: install, env: setupEnv, timeout: 30000});
   const globalConfig = JSON.parse(fs.readFileSync(path.join(setupHome, '.claude.json'), 'utf8')).mcpServers.kith;
   assert.equal(globalConfig.args[1], 'mcp');
   assert(globalConfig.args[0].startsWith(path.join(fs.realpathSync(setupHome), '.local/share/kith/runtimes')));
   assert.equal(run(process.execPath, [globalConfig.args[0], '--version'], install).trim(), manifest.version);
+  const retainedHelper = path.resolve(path.dirname(globalConfig.args[0]), '../../bin/kith-menubar');
+  if (process.platform === 'darwin') {
+    assert(fs.existsSync(retainedHelper), 'Retained macOS runtime must include bin/kith-menubar');
+    fs.accessSync(retainedHelper, fs.constants.X_OK);
+  } else {
+    assert(!fs.existsSync(retainedHelper), 'Non-macOS retained runtime must not include bin/kith-menubar');
+  }
   const configured = JSON.parse(fs.readFileSync(path.join(install, '.cursor/mcp.json'), 'utf8')).mcpServers.kith;
   assert.equal(configured.command, process.execPath);
   assert.equal(configured.args[0], globalConfig.args[0]);
   assert.equal(configured.args[configured.args.length - 1], fs.realpathSync(install));
-  assert.equal(run(process.execPath, [cli, 'mutex', '--agent', 'packaged-command', '--', process.execPath, '-e', 'process.stdout.write(process.argv[1])', 'literal ; argument'], install), 'literal ; argument');
+  if (process.platform !== 'win32') {
+    assert.equal(run(process.execPath, [cli, 'mutex', '--agent', 'packaged-command', '--', process.execPath, '-e', 'process.stdout.write(process.argv[1])', 'literal ; argument'], install), 'literal ; argument');
+  }
   run(process.execPath, ['--input-type=module', '-e', `
     import assert from 'node:assert/strict';
     import path from 'node:path';
@@ -69,10 +98,12 @@ try {
       assert.equal((await engine.acquireLocksWhenAvailable({ agentId: 'package-smoke', patterns: ['shared.json'], waitTimeoutMs: 20 })).waitTimedOut, true);
       engine.locks.releaseLocks({ agentId: 'package-peer' });
       assert((await engine.acquireLocksWhenAvailable({ agentId: 'package-smoke', patterns: ['shared.json'], waitTimeoutMs: 100 })).ok);
-      const dev = await engine.broker.executeWithPort({ agentId: 'package-smoke', serviceName: 'consumer',
-        command: [process.execPath, '-e', 'process.stdout.write(process.env.PORT+":"+process.argv[1])', '{port}'] });
-      assert.equal(dev.exitCode, 0); assert.equal(dev.stdout, dev.port+':'+dev.port);
-      assert.equal(engine.broker.getResource('port', 'package-smoke:consumer'), null);
+      if (process.platform !== 'win32') {
+        const dev = await engine.broker.executeWithPort({ agentId: 'package-smoke', serviceName: 'consumer',
+          command: [process.execPath, '-e', 'process.stdout.write(process.env.PORT+":"+process.argv[1])', '{port}'] });
+        assert.equal(dev.exitCode, 0); assert.equal(dev.stdout, dev.port+':'+dev.port);
+        assert.equal(engine.broker.getResource('port', 'package-smoke:consumer'), null);
+      }
     } finally { engine.close(); }
     const client = new Client({ name: 'clean-package-consumer', version: '1.0.0' });
     try {

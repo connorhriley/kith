@@ -188,6 +188,11 @@ export function compactDeltaFooter(footer: string): string {
           breakingChanges?: BlastRadiusAlert[];
         };
         if (!Array.isArray(parsed.breakingChanges)) return line;
+        // Already persisted in grouped form (with `affected` arrays) by dep-graph.ts.
+        const alreadyGrouped = parsed.breakingChanges.every(
+          (entry) => entry && typeof entry === 'object' && Array.isArray((entry as { affected?: unknown }).affected)
+        );
+        if (alreadyGrouped) return line;
         const compactPayload = {
           ...parsed,
           breakingChanges: compactBreakingChanges(parsed.breakingChanges),

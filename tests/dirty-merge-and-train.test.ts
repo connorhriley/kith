@@ -153,4 +153,26 @@ describe('Dirty-Tree Shadow Git (`git merge-tree`), CoW Worktrees & Speculative 
     expect(failedMerge.diagnostics).toContain('Type error in broken.ts');
     expect(fs.existsSync(path.join(tmpDir, 'src/broken.ts'))).toBe(false);
   });
+
+  it('reports advisory contract changes in merge diagnostics without blocking a clean merge', () => {
+    engine.fencing.registerAgent({ id: 'wt-contract' });
+    const wt = engine.worktrees.spawnWorktree({ agentId: 'wt-contract' });
+    fs.writeFileSync(
+      path.join(wt.worktreePath, 'src/shared.ts'),
+      `export function calculateTotal(price: number, tax: number): number {\n  return price + tax;\n}\nexport function brandNew(): string {\n  return 'new';\n}\n`,
+      'utf8'
+    );
+
+    const merge = engine.mergeTrain.enqueueAndMerge({
+      agentId: 'wt-contract',
+      branch: wt.branch,
+      worktreePath: wt.worktreePath,
+      verificationCmd: 'node -e "process.exit(0)"',
+    });
+    expect(merge.merged).toBe(true);
+    expect(merge.diagnostics).toContain('Contract changes detected');
+    expect(merge.diagnostics).toContain('~calculateTotal');
+    expect(merge.diagnostics).toContain('+brandNew');
+    expect(merge.diagnostics).toContain('Verification passed');
+  });
 });

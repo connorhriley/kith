@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, beforeEach, expect, it } from 'vitest';
 import { doctorReport } from '../src/cli/doctor.js';
 import { interpretLsofOutput, repairCoordinationDatabase } from '../src/core/coord-wal.js';
 import { columnCheckError, isCoordinationStateError, isDatabaseLockError } from '../src/core/state-error.js';
@@ -12,8 +12,26 @@ import { KithEngine, readCoordinationState } from '../src/index.js';
 
 const cli = path.resolve('dist/cli/index.js');
 const temps: string[] = [];
-afterEach(() => {
+const originalTmpEnv = {
+  TMPDIR: process.env.TMPDIR,
+  TEMP: process.env.TEMP,
+  TMP: process.env.TMP,
+};
+beforeEach(() => {
+  const isolatedTmp = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-stale-wal-tmp-'));
+  temps.push(isolatedTmp);
+  process.env.TMPDIR = isolatedTmp;
+  process.env.TEMP = isolatedTmp;
+  process.env.TMP = isolatedTmp;
+});
+afterEach(async () => {
+  for (const [key, value] of Object.entries(originalTmpEnv)) {
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
   for (const dir of temps.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+  // Yield one event-loop turn so Vitest worker RPC acknowledgements drain between synchronous spawnSync tests.
+  await new Promise<void>((resolve) => setTimeout(resolve, 1));
 });
 
 function sha256(file: string): string {
@@ -31,7 +49,9 @@ function plainEnv(extra: Record<string, string> = {}): NodeJS.ProcessEnv {
   for (const [key, value] of Object.entries(process.env)) {
     if (value !== undefined && !key.startsWith('KITH_')) env[key] = value;
   }
-  return { ...env, ...extra };
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-stale-wal-home-'));
+  temps.push(home);
+  return { ...env, HOME: home, KITH_HOME: home, ...extra };
 }
 
 function observeNames(): string[] {

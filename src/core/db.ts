@@ -1,9 +1,74 @@
 import type { DatabaseSync as DatabaseSyncType } from 'node:sqlite';
+import { execFileSync } from 'node:child_process';
 import { createRequire } from 'node:module';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { discoverRepository, isWithin, physicalPath } from './repository.js';
 import { columnCheckError, CoordinationStateError, isDatabaseLockError } from './state-error.js';
+
+function normalizeRemoteUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, '').replace(/\.git$/i, '');
+  // SCP-style git@host:org/repo -> host/org/repo
+  const scp = /^(?:[^@/\s]+@)?([^:/\s]+):(.+)$/.exec(trimmed);
+  if (scp && !trimmed.includes('://')) {
+    return `${scp[1].toLowerCase()}/${scp[2].replace(/^\/+/, '')}`;
+  }
+  try {
+    const parsed = new URL(trimmed);
+    const host = parsed.host.toLowerCase();
+    const pathname = parsed.pathname.replace(/^\/+/, '');
+    return `${host}/${pathname}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+function readOriginUrlFromConfig(commonGitDir: string | null): string | null {
+  if (!commonGitDir) return null;
+  try {
+    const text = fs.readFileSync(path.join(commonGitDir, 'config'), 'utf8');
+    let inOrigin = false;
+    for (const rawLine of text.split(/\r?\n/)) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+      if (line.startsWith('[')) {
+        inOrigin = /^\[\s*remote\s+"origin"\s*\]$/i.test(line);
+        continue;
+      }
+      if (inOrigin) {
+        const match = /^url\s*=\s*(.+)$/.exec(line);
+        if (match?.[1]?.trim()) return match[1].trim();
+      }
+    }
+  } catch { /* unreadable or missing git config */ }
+  return null;
+}
+
+function readPersistedMachineId(): string | null {
+  try {
+    const home = process.env.KITH_HOME || process.env.HOME || os.homedir();
+    const kithDir = path.join(physicalPath(home), '.local/share/kith');
+    const idPath = path.join(kithDir, 'machine-id');
+    if (fs.existsSync(idPath) && physicalPath(idPath) === idPath) {
+      const existing = fs.readFileSync(idPath, 'utf8').trim();
+      if (/^m-[0-9a-f]{16}$/.test(existing)) return existing;
+    }
+    // Only persist to the global data dir when it already exists, keeping isolated temp homes untouched.
+    if (fs.existsSync(kithDir) && physicalPath(kithDir) === kithDir) {
+      const generated = `m-${crypto.randomBytes(8).toString('hex')}`;
+      try {
+        fs.writeFileSync(idPath, `${generated}\n`, { mode: 0o600, flag: 'wx' });
+        return generated;
+      } catch {
+        const raced = fs.readFileSync(idPath, 'utf8').trim();
+        if (/^m-[0-9a-f]{16}$/.test(raced)) return raced;
+      }
+    }
+  } catch { /* fall back to per-database meta */ }
+  return null;
+}
 
 const require = createRequire(import.meta.url);
 let sqlite: { DatabaseSync: typeof DatabaseSyncType } | undefined;
@@ -64,20 +129,32 @@ export class CoordDatabase {
   public readonly coordDir: string;
   public readonly dbPath: string;
   private inTransaction = false;
+  /**
+   * Stable origin identity stamped on every event payload. The events table is the append-only
+   * seam a future sync layer (Kith Cloud/Enterprise) replays across machines: monotonic `id`
+   * gives causal order within this database, `machine_id`/`repo_id` disambiguate origins, and
+   * `event_v` versions the payload envelope without a schema migration.
+   */
+  private readonly machineId: string;
+  private readonly repoId: string;
 
   constructor(repoRoot: string, customDbPath?: string) {
     const layout = discoverRepository(repoRoot);
     this.repoRoot = layout.checkoutRoot;
     this.commonGitDir = layout.commonGitDir;
     this.isLinkedWorktree = layout.isLinkedWorktree;
-    for (let current = fs.realpathSync.native(repoRoot); isWithin(this.repoRoot, current); current = path.dirname(current)) {
-      const local = path.join(current, '.coord');
-      if (local !== layout.coordDir && fs.existsSync(path.join(local, 'state.db'))) {
-        throw new Error(`Legacy checkout-local coordination state found at ${local}. Stop clients and preserve that directory before consolidating shared state.`);
+    if (!layout.externalState) {
+      for (let current = fs.realpathSync.native(repoRoot); isWithin(this.repoRoot, current); current = path.dirname(current)) {
+        const local = path.join(current, '.coord');
+        if (local !== layout.coordDir && fs.existsSync(path.join(local, 'state.db'))) {
+          throw new Error(`Legacy checkout-local coordination state found at ${local}. Stop clients and preserve that directory before consolidating shared state.`);
+        }
+        if (current === this.repoRoot) break;
       }
-      if (current === this.repoRoot) break;
     }
     this.coordDir = layout.coordDir;
+    this.machineId = '';
+    this.repoId = '';
     if (physicalPath(this.coordDir) !== this.coordDir) throw new Error('Coordination directory must not be a symlink');
     this.dbPath = customDbPath ?? path.join(this.coordDir, 'state.db');
     if (!customDbPath && physicalPath(this.dbPath) !== this.dbPath) throw new Error('Coordination database must not be a symlink');
@@ -113,8 +190,52 @@ export class CoordDatabase {
 
     try {
       this.configurePragmas(); this.migrate(!recoveryFiles);
+      this.machineId = this.resolveMachineId();
+      this.repoId = this.resolveRepoId();
     }
     catch (err) { this.db.close(); throw err; }
+  }
+
+  private resolveMachineId(): string {
+    const persisted = readPersistedMachineId();
+    if (persisted) return persisted;
+    try {
+      const existing = (this.db.prepare("SELECT value FROM meta WHERE key = 'machine_id'").get() as { value: string } | undefined)?.value;
+      if (existing && /^m-[0-9a-f]{16}$/.test(existing)) return existing;
+    } catch { /* ignore */ }
+    const originSeed = `${os.hostname()}:${(() => { try { return os.userInfo().username; } catch { return ''; } })()}`;
+    const derived = `m-${crypto.createHash('sha256').update(originSeed).digest('hex').slice(0, 16)}`;
+    try {
+      this.db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('machine_id', ?)").run(derived);
+      const stored = (this.db.prepare("SELECT value FROM meta WHERE key = 'machine_id'").get() as { value: string } | undefined)?.value;
+      if (stored && /^m-[0-9a-f]{16}$/.test(stored)) return stored;
+    } catch { /* ignore */ }
+    return derived;
+  }
+
+  private resolveRepoId(): string {
+    const originUrl = readOriginUrlFromConfig(this.commonGitDir);
+    if (originUrl) {
+      return `r-${crypto.createHash('sha256').update(`origin:${normalizeRemoteUrl(originUrl)}`).digest('hex').slice(0, 16)}`;
+    }
+    try {
+      const existing = (this.db.prepare("SELECT value FROM meta WHERE key = 'repo_id'").get() as { value: string } | undefined)?.value;
+      if (existing && /^r-[0-9a-f]{16}$/.test(existing)) return existing;
+    } catch { /* ignore */ }
+    let seed = this.commonGitDir ?? this.repoRoot;
+    if (this.commonGitDir) {
+      try {
+        const roots = execFileSync('git', ['rev-list', '--max-parents=0', 'HEAD'], {
+          cwd: this.repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 500,
+        }).split('\n').map(s => s.trim()).filter(Boolean).sort();
+        if (roots[0]) seed = `root-commit:${roots[0]}`;
+      } catch { /* unborn HEAD or git unavailable */ }
+    }
+    const derived = `r-${crypto.createHash('sha256').update(seed).digest('hex').slice(0, 16)}`;
+    try {
+      this.db.prepare("INSERT OR IGNORE INTO meta (key, value) VALUES ('repo_id', ?)").run(derived);
+    } catch { /* ignore */ }
+    return derived;
   }
 
   /** Validate an existing snapshot without migration or ownership changes. */
@@ -483,18 +604,45 @@ export class CoordDatabase {
     return CoordDatabase.fencingEpoch(this.db);
   }
 
+  private static readonly MAX_RETAINED_EVENTS = 10_000;
+  private static readonly EVENT_PRUNE_INTERVAL = 250;
+  private static readonly MAX_EVENT_PAYLOAD_BYTES = 16_384;
+  private eventWritesSincePrune = 0;
+
   public logEvent(
     agentId: string | null,
     eventType: string,
     payload: Record<string, unknown> = {}
   ): number {
+    // Envelope fields win over caller payload so events cannot spoof their origin identity.
+    const envelope = { event_v: 1, machine_id: this.machineId, repo_id: this.repoId };
+    let serialized = JSON.stringify({ ...payload, ...envelope });
+    if (serialized.length > CoordDatabase.MAX_EVENT_PAYLOAD_BYTES) {
+      serialized = JSON.stringify({
+        ...(typeof payload.filePath === 'string' ? { filePath: payload.filePath } : {}),
+        truncated: true,
+        originalBytes: serialized.length,
+        preview: serialized.slice(0, 1024),
+        ...envelope,
+      });
+    }
     const res = this.db
       .prepare(`
         INSERT INTO events (timestamp, agent_id, event_type, payload_json)
         VALUES (?, ?, ?, ?)
       `)
-      .run(Date.now(), agentId, eventType, JSON.stringify(payload));
-    return Number(res.lastInsertRowid);
+      .run(Date.now(), agentId, eventType, serialized);
+    const id = Number(res.lastInsertRowid);
+    if (++this.eventWritesSincePrune >= CoordDatabase.EVENT_PRUNE_INTERVAL) {
+      this.eventWritesSincePrune = 0;
+      const keepAbove = id - CoordDatabase.MAX_RETAINED_EVENTS;
+      if (keepAbove > 0) {
+        try {
+          this.db.prepare('DELETE FROM events WHERE id <= ?').run(keepAbove);
+        } catch { /* best-effort retention */ }
+      }
+    }
+    return id;
   }
 
   public getEventsSince(sinceId: number, limit = 100): CoordEvent[] {
@@ -514,17 +662,40 @@ export class CoordDatabase {
       payload_json: string;
     }>;
 
-    return rows.map((r) => ({
-      id: r.id,
-      timestamp: r.timestamp,
-      agent_id: r.agent_id,
-      event_type: r.event_type,
-      payload: JSON.parse(r.payload_json) as Record<string, unknown>,
-    }));
+    return rows.map((r) => {
+      let payload: Record<string, unknown> = {};
+      try {
+        const parsed = JSON.parse(r.payload_json);
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          payload = parsed as Record<string, unknown>;
+        }
+      } catch { /* corrupt row: preserve event shell */ }
+      return {
+        id: r.id,
+        timestamp: r.timestamp,
+        agent_id: r.agent_id,
+        event_type: r.event_type,
+        payload,
+      };
+    });
   }
 
   public close(): void {
     try {
+      // Checkpoint and truncate the WAL when no active sessions remain so stale WAL sidecars
+      // do not linger on disk between coding sessions.
+      if (!this.inTransaction) {
+        try {
+          const active = this.db
+            .prepare("SELECT COUNT(*) AS n FROM agents WHERE status = 'active' AND lease_expires_at > ?")
+            .get(Date.now()) as { n?: number } | undefined;
+          if ((active?.n ?? 0) === 0) {
+            this.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+          }
+        } catch {
+          // Best-effort checkpoint; another connection may hold a read lock.
+        }
+      }
       this.db.close();
     } catch {
       // Ignore already closed

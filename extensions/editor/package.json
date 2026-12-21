@@ -2,7 +2,7 @@
   "name": "kith",
   "displayName": "Kith",
   "description": "Connect coding agents to Kith and inspect local worktree coordination in VS Code and Cursor.",
-  "version": "0.2.1",
+  "version": "0.3.0",
   "publisher": "kith-coord",
   "license": "MIT",
   "icon": "icon.png",
@@ -56,17 +56,92 @@
       },
       {
         "command": "kith.refresh",
-        "title": "Kith: Refresh Workspace Status"
+        "title": "Kith: Refresh Workspace Status",
+        "icon": "$(refresh)"
       },
       {
         "command": "kith.showDetails",
         "title": "Kith: Show Coordination Details"
       },
       {
+        "command": "kith.showFleet",
+        "title": "Kith: Show Fleet View"
+      },
+      {
+        "command": "kith.runAudit",
+        "title": "Kith: Run Collision & Churn Audit",
+        "icon": "$(pulse)"
+      },
+      {
+        "command": "kith.runDoctor",
+        "title": "Kith: Run Health Check (Doctor)",
+        "icon": "$(heart)"
+      },
+      {
+        "command": "kith.runGc",
+        "title": "Kith: Clean Up Stale State (GC)",
+        "icon": "$(trash)"
+      },
+      {
+        "command": "kith.clearAgentSession",
+        "title": "Kith: Release Agent Session & Claims",
+        "icon": "$(close)"
+      },
+      {
+        "command": "kith.clearConflicts",
+        "title": "Kith: Clear Stale Conflicts"
+      },
+      {
+        "command": "kith.runRepair",
+        "title": "Kith: Repair Coordination State"
+      },
+      {
         "command": "kith.installGlobal",
         "title": "Kith: Install Global Hooks & Autostart"
       }
     ],
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "kith",
+          "title": "Kith",
+          "icon": "activity-icon.svg"
+        }
+      ]
+    },
+    "views": {
+      "kith": [
+        {
+          "type": "webview",
+          "id": "kith.fleet",
+          "name": "Kith"
+        }
+      ]
+    },
+    "menus": {
+      "view/title": [
+        {
+          "command": "kith.refresh",
+          "when": "view == kith.fleet",
+          "group": "navigation@1"
+        },
+        {
+          "command": "kith.runAudit",
+          "when": "view == kith.fleet",
+          "group": "navigation@2"
+        },
+        {
+          "command": "kith.runDoctor",
+          "when": "view == kith.fleet",
+          "group": "navigation@3"
+        },
+        {
+          "command": "kith.runGc",
+          "when": "view == kith.fleet",
+          "group": "navigation@4"
+        }
+      ]
+    },
     "mcpServerDefinitionProviders": [
       {
         "id": "kith.editor",
@@ -96,7 +171,7 @@
           ],
           "default": "compact",
           "scope": "window",
-          "description": "MCP tool surface offered by Kith: compact (6 composite tools, lower token overhead) or full (17 granular tools)."
+          "description": "MCP tool surface offered by Kith: compact (6 composite tools, lower token overhead) or full (18 granular tools)."
         },
         "kith.statusIntervalSeconds": {
           "type": "integer",
@@ -104,6 +179,12 @@
           "minimum": 5,
           "maximum": 300,
           "description": "Seconds between read-only workspace observations."
+        },
+        "kith.fleetDecorations": {
+          "type": "boolean",
+          "default": true,
+          "scope": "window",
+          "description": "Badge explorer files and folders claimed by Kith agents, and mark recorded conflicts."
         }
       }
     }
