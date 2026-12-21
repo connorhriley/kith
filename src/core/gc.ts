@@ -37,6 +37,7 @@ export interface GcReport {
   /** Set when Git could not list worktrees, so no worktree directory was removed. */
   warning?: string;
   recoveredRefUpdates: number;
+  compactedBytes: number;
 }
 
 function gitStatusDirty(dir: string): boolean {
@@ -168,6 +169,7 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
     prunedDeadAgents: 0,
     prunedArtifacts: 0,
     recoveredRefUpdates: 0,
+    compactedBytes: 0,
   };
 
   if (!fs.existsSync(dbPath)) {
@@ -363,10 +365,38 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
         for (const r of deadRows) {
           if (pinnedAgentIds.has(r.id)) continue;
           engine.coordDb.db.prepare('DELETE FROM agent_sessions WHERE agent_id = ?').run(r.id);
+          engine.coordDb.db.prepare('DELETE FROM meta WHERE key = ?').run(`ephemeral_agent:${r.id}`);
           engine.coordDb.db.prepare('DELETE FROM agents WHERE id = ?').run(r.id);
           report.prunedDeadAgents++;
         }
+        // Prune any orphaned ephemeral_agent:* meta flags left by older binaries or dead sessions.
+        engine.coordDb.db.prepare(`
+          DELETE FROM meta
+          WHERE key LIKE 'ephemeral_agent:%'
+            AND substr(key, 17) NOT IN (SELECT id FROM agents WHERE status = 'active')
+        `).run();
       });
+      // Reclaim disk space when pruning removed significant rows or freelist pages exist.
+      try {
+        const sizeBefore = fs.statSync(dbPath).size;
+        const freelistPages = Number(
+          (engine.coordDb.db.prepare('PRAGMA freelist_count').get() as { freelist_count?: number } | undefined)?.freelist_count ?? 0
+        );
+        const shouldVacuum =
+          freelistPages >= 256 ||
+          report.prunedOldEvents >= 500 ||
+          report.prunedOperations >= 100 ||
+          (sizeBefore > 8 * 1024 * 1024 && freelistPages > 0);
+        if (shouldVacuum) {
+          engine.coordDb.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+          engine.coordDb.db.exec('VACUUM');
+          engine.coordDb.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+          const sizeAfter = fs.statSync(dbPath).size;
+          report.compactedBytes = Math.max(0, sizeBefore - sizeAfter);
+        }
+      } catch {
+        // Best-effort compaction; active readers may prevent VACUUM.
+      }
     }
 
     report.nothingToClean =
@@ -378,7 +408,8 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
       report.prunedDoneTasks === 0 &&
       report.prunedOldEvents === 0 &&
       report.prunedDeadAgents === 0 &&
-      report.prunedArtifacts === 0;
+      report.prunedArtifacts === 0 &&
+      report.compactedBytes === 0;
 
     return report;
   } finally {

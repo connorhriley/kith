@@ -165,6 +165,14 @@ it('suppresses identical dirty copies and deletions, but retains unverified larg
 
 it('sets up global clients from home or filesystem root without creating a project database', () => {
   const h = home();
+  const realExistsSync = fs.existsSync.bind(fs);
+  const pathDirs = new Set((process.env.PATH ?? '').split(path.delimiter).filter(Boolean).map(d => path.resolve(d)));
+  vi.spyOn(fs, 'existsSync').mockImplementation((target) => {
+    const p = String(target);
+    if (path.dirname(p) === '/Applications' && p.endsWith('.app')) return false;
+    if (/^cursor(?:\.(?:exe|cmd))?$/i.test(path.basename(p)) && pathDirs.has(path.resolve(path.dirname(p)))) return false;
+    return realExistsSync(target);
+  });
   for (const cwd of [h, path.parse(h).root]) {
     const results = autoConfigureAllClients(cwd, h);
     expect(results.find(r => r.clientName === 'Cursor')?.configured).toBe(false);
@@ -213,4 +221,15 @@ it('radar leaves a first-use repository unregistered and creates no coordination
  const output=spawnSync(process.execPath,[cli,'watch',repo,'--once','--no-notify'],{encoding:'utf8'});
  expect(output.status,output.stderr).toBe(0);expect(output.stdout).toMatch(/No Kith session/);expect(output.stdout).toMatch(/outside Kith are unknown/);
  expect(fs.existsSync(path.join(repo,'.coord'))).toBe(false);
+});
+
+it('skips deleted prunable linked worktrees instead of failing the repository scan', async () => {
+  const repo = repository();
+  const stale = linked(repo);
+  fs.rmSync(stale, { recursive: true, force: true });
+  const watcher = new PassiveConflictWatcher(repo);
+  expect(watcher.discoverGitRepos()).toEqual([repo]);
+  await watcher.scanOnce();
+  expect(watcher.getScanState().complete).toBe(true);
+  expect(watcher.getScanState().errors).toEqual([]);
 });

@@ -80,7 +80,9 @@ export class HookHandler {
       });
 
       if (!check.allowed) {
-        return this.conflict(`[KITH LOCK GUARD] Write to '${params.filePath}' conflicts with a claim. ${check.reason}`);
+        return this.conflict(
+          `[KITH LOCK GUARD] Write to '${params.filePath}' conflicts with a claim. ${check.reason} Edit an uncontested file, or run 'kith brief' to see active scopes.`
+        );
       }
 
       // Auto-acquire an advisory/exclusive file lock if the file was unlocked so sibling agents see it immediately
@@ -94,7 +96,8 @@ export class HookHandler {
       if (!acquired.ok) {
         return this.conflict('[KITH LOCK GUARD] Another agent acquired the file lock. Retry after resolving the conflict.');
       }
-      return { allowed: true, exitCode: 0, message: '' };
+      const driftNotice = this.engine.consumeHeadDriftNotice(params.agentId, params.filePath);
+      return { allowed: true, exitCode: 0, message: driftNotice ?? '' };
     }
 
     // 2. Pre-Bash Destructive Command Firewall + Merkle Snapshot Capture
@@ -114,10 +117,18 @@ export class HookHandler {
         params.agentId,
         agent?.worktree_path ?? this.engine.coordDb.repoRoot
       );
-      return conflict ?? { allowed: true, exitCode: 0, message: '' };
+      const driftNotice = this.engine.consumeHeadDriftNotice(params.agentId);
+      if (conflict) {
+        return {
+          ...conflict,
+          message: [conflict.message, driftNotice].filter(Boolean).join('\n'),
+        };
+      }
+      return { allowed: true, exitCode: 0, message: driftNotice ?? '' };
     }
 
-    return { allowed: true, exitCode: 0, message: '' };
+    const driftNotice = this.engine.consumeHeadDriftNotice(params.agentId, params.filePath);
+    return { allowed: true, exitCode: 0, message: driftNotice ?? '' };
   }
 
   /**
@@ -147,14 +158,27 @@ export class HookHandler {
       const access = this.engine.locks.checkFileWriteAccess({ agentId: params.agentId, filePath: params.filePath });
       if (!access.allowed && this.mode !== 'block') {
         if (this.mode === 'warn') warnings.push(`[KITH WARNING] ${access.reason}. Edit was not indexed as authorized work.`);
-        return { allowed: true, exitCode: 0, warnings, deltaFooter: this.engine.consumeAgentDelta(params.agentId).formattedFooter };
+        return {
+          allowed: true,
+          exitCode: 0,
+          warnings,
+          deltaFooter: this.engine.consumeAgentDelta(params.agentId, { touchedFile: params.filePath }).formattedFooter,
+        };
       }
+      const headDriftNotice = this.engine.consumeHeadDriftNotice(params.agentId, params.filePath);
       const postRes = this.engine.processPostFileEdit({
         agentId: params.agentId,
         filePath: params.filePath,
         worktreeDir: agent?.worktree_path ?? undefined,
       });
       warnings.push(...postRes.warnings);
+      const deltaFooter = this.engine.consumeAgentDelta(params.agentId, { headDriftNotice }).formattedFooter;
+      return {
+        allowed: true,
+        exitCode: 0,
+        warnings,
+        deltaFooter,
+      };
     } else if (tool === 'bash' || tool === 'run_command' || params.command) {
       if (this.mode === 'off') return { allowed: true, exitCode: 0, warnings, deltaFooter: this.engine.consumeAgentDelta(params.agentId).formattedFooter };
       const agent = this.engine.fencing.getAgent(params.agentId);
@@ -180,7 +204,7 @@ export class HookHandler {
       }
     }
 
-    const deltaFooter = this.engine.consumeAgentDelta(params.agentId).formattedFooter;
+    const deltaFooter = this.engine.consumeAgentDelta(params.agentId, { touchedFile: params.filePath }).formattedFooter;
     return {
       allowed: true,
       exitCode: 0,

@@ -40,6 +40,94 @@ export interface FileModificationReport {
   transitiveDependents: Array<{ filePath: string; hopDistance: number }>;
 }
 
+const MAX_EVENT_BREAKING_GROUPS = 25;
+const MAX_EVENT_AFFECTED_PER_GROUP = 20;
+const MAX_EVENT_SIG_CHARS = 240;
+
+function trimSig(sig: string | null): string | null {
+  if (sig === null) return null;
+  return sig.length > MAX_EVENT_SIG_CHARS ? `${sig.slice(0, MAX_EVENT_SIG_CHARS - 3)}...` : sig;
+}
+
+/**
+ * Group and bound `contract_breaking_change` event payloads before writing to SQLite so
+ * editing a widely-imported module never writes megabyte Cartesian payloads into `events`.
+ * Active agent-affected consumers are always prioritized before unowned downstream files.
+ */
+function buildCompactBreakingChangeEvent(
+  relPath: string,
+  alerts: BlastRadiusAlert[]
+): {
+  filePath: string;
+  breakingChanges: Array<{
+    modifiedFile: string;
+    symbolName: string;
+    previousSignature: string | null;
+    newSignature: string | null;
+    affected: Array<{ affectedDownstreamFile: string; hopDistance: number; affectedAgentId: string | null }>;
+    omittedAffectedCount?: number;
+  }>;
+  omittedGroupCount?: number;
+} {
+  const grouped = new Map<
+    string,
+    {
+      modifiedFile: string;
+      symbolName: string;
+      previousSignature: string | null;
+      newSignature: string | null;
+      affected: Array<{ affectedDownstreamFile: string; hopDistance: number; affectedAgentId: string | null }>;
+    }
+  >();
+
+  for (const alert of alerts) {
+    const key = `${alert.modifiedFile}\0${alert.symbolName}\0${alert.previousSignature}\0${alert.newSignature ?? ''}`;
+    let group = grouped.get(key);
+    if (!group) {
+      group = {
+        modifiedFile: alert.modifiedFile,
+        symbolName: alert.symbolName,
+        previousSignature: trimSig(alert.previousSignature),
+        newSignature: trimSig(alert.newSignature),
+        affected: [],
+      };
+      grouped.set(key, group);
+    }
+    group.affected.push({
+      affectedDownstreamFile: alert.affectedDownstreamFile,
+      hopDistance: alert.hopDistance,
+      affectedAgentId: alert.affectedAgentId,
+    });
+  }
+
+  const allGroups = [...grouped.values()];
+  // Sort groups with agent-affected consumers first, then bound both group count and per-group consumers.
+  allGroups.sort((a, b) => {
+    const aHas = a.affected.some((x) => x.affectedAgentId !== null) ? 0 : 1;
+    const bHas = b.affected.some((x) => x.affectedAgentId !== null) ? 0 : 1;
+    return aHas - bHas;
+  });
+
+  const keptGroups = allGroups.slice(0, MAX_EVENT_BREAKING_GROUPS).map((g) => {
+    const sorted = [...g.affected].sort((a, b) => {
+      const aOwned = a.affectedAgentId ? 0 : 1;
+      const bOwned = b.affectedAgentId ? 0 : 1;
+      if (aOwned !== bOwned) return aOwned - bOwned;
+      return a.hopDistance - b.hopDistance;
+    });
+    const kept = sorted.slice(0, MAX_EVENT_AFFECTED_PER_GROUP);
+    const omitted = sorted.length - kept.length;
+    return omitted > 0 ? { ...g, affected: kept, omittedAffectedCount: omitted } : { ...g, affected: kept };
+  });
+
+  const omittedGroupCount = allGroups.length - keptGroups.length;
+  return {
+    filePath: relPath,
+    breakingChanges: keptGroups,
+    ...(omittedGroupCount > 0 ? { omittedGroupCount } : {}),
+  };
+}
+
 export class DependencyAndContractEngine {
   constructor(
     private readonly coordDb: CoordDatabase,
@@ -240,18 +328,22 @@ export class DependencyAndContractEngine {
           }
         }
 
-        this.coordDb.logEvent(agentId, 'contract_breaking_change', {
-          filePath: relPath,
-          breakingChanges,
-        });
+        this.coordDb.logEvent(
+          agentId,
+          'contract_breaking_change',
+          buildCompactBreakingChangeEvent(relPath, breakingChanges)
+        );
       } else if (upsertedContracts.length > 0 && agentId) {
+        const capped = upsertedContracts.slice(0, 40);
+        const omitted = upsertedContracts.length - capped.length;
         this.coordDb.logEvent(agentId, 'contracts_updated', {
           filePath: relPath,
-          symbols: upsertedContracts.map((c) => ({
+          symbols: capped.map((c) => ({
             name: c.symbol_name,
-            signature: c.signature,
+            signature: trimSig(c.signature),
             version: c.version,
           })),
+          ...(omitted > 0 ? { omittedSymbols: omitted } : {}),
         });
       }
 

@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-enum RadarError: Error { case launch, timeout, outputLimit, failed, invalid }
+enum RadarError: Error { case launch, timeout, outputLimit, failed, invalid, commandFailed(String) }
 
 // One view per login, shared across retained runtime versions. Kernel locks release on
 // exit/crash; never delete the inode or use a stale PID to terminate another process.
@@ -71,17 +71,73 @@ func runOutput(executable: String, arguments: [String], timeout: TimeInterval = 
         throw RadarError.timeout
     }
     guard group.wait(timeout: .now() + 2) == .success else { throw RadarError.timeout }
-    _ = try errors.result()
-    guard process.terminationStatus == 0 else { throw RadarError.failed }
-    return try output.result()
+    let stderrData = try errors.result()
+    let stdoutData = try output.result()
+    guard process.terminationStatus == 0 else {
+        if let detail = extractRadarFailureMessage(stdout: stdoutData, stderr: stderrData) {
+            throw RadarError.commandFailed(detail)
+        }
+        throw RadarError.failed
+    }
+    return stdoutData
+}
+
+func extractRadarFailureMessage(stdout: Data, stderr: Data) -> String? {
+    if !stdout.isEmpty,
+       let json = try? JSONSerialization.jsonObject(with: stdout) as? [String: Any],
+       let scanErrors = json["errors"] as? [[String: Any]],
+       let firstMsg = scanErrors.first?["message"] as? String {
+        let trimmed = firstMsg.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmed.isEmpty { return trimmed }
+    }
+    if let errText = String(data: stderr, encoding: .utf8) {
+        for rawLine in errText.components(separatedBy: .newlines) {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !line.isEmpty { return line }
+        }
+    }
+    return nil
+}
+
+func radarErrorSummary(_ error: Error, timeoutSeconds: Int = 20) -> String {
+    if let radarError = error as? RadarError {
+        switch radarError {
+        case .timeout:
+            return "Poll timed out after \(timeoutSeconds)s."
+        case .outputLimit:
+            return "Poll output exceeded size limit."
+        case .launch:
+            return "Could not launch Kith CLI."
+        case .invalid:
+            return "Incomplete or invalid status payload."
+        case .failed:
+            return "Kith watch exited with an error."
+        case .commandFailed(let detail):
+            let trimmed = detail.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? "Kith watch exited with an error." : radarLabel(trimmed)
+        }
+    }
+    let desc = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+    return desc.isEmpty ? "Status unavailable for this workspace." : radarLabel(desc)
 }
 
 func runRadar(executable: String, arguments: [String], timeout: TimeInterval = 12) throws -> [String: Any] {
     let data = try runOutput(executable: executable, arguments: arguments, timeout: timeout)
-    guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any],
-          json["complete"] as? Bool == true,
-          json["ownershipComplete"] is Bool, json["coordination"] is [String: Any], json["worktrees"] is [[String: Any]],
-          json["repos"] is [String], json["collisions"] is [[String: Any]], json["recentEdits"] is [[String: Any]] else { throw RadarError.invalid }
+    guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        throw RadarError.invalid
+    }
+    if json["complete"] as? Bool != true {
+        if let scanErrors = json["errors"] as? [[String: Any]],
+           let firstMsg = scanErrors.first?["message"] as? String,
+           !firstMsg.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            throw RadarError.commandFailed(firstMsg)
+        }
+        throw RadarError.invalid
+    }
+    guard json["ownershipComplete"] is Bool, json["coordination"] is [String: Any], json["worktrees"] is [[String: Any]],
+          json["repos"] is [String], json["collisions"] is [[String: Any]], json["recentEdits"] is [[String: Any]] else {
+        throw RadarError.invalid
+    }
     return json
 }
 
@@ -92,7 +148,7 @@ func radarTitle(paths: Int, ownershipAvailable: Bool) -> String {
 func worktreeActivity(_ activity: String) -> String {
     switch activity {
     case "active": return "Active Kith lease"
-    case "retained": return "Retained — inspect before cleanup"
+    case "retained": return "Retained (inspect before cleanup)"
     case "unregistered": return "No Kith session"
     default: return "Ownership unavailable"
     }
@@ -107,7 +163,7 @@ func recentEditsLabel(_ count: Int) -> String { return "File mtimes within 5m: s
 
 func coordinationHeadline(tasks: Int, sessions: Int) -> String {
     if tasks > 0 { return "Coordinating \(tasks) task\(tasks == 1 ? "" : "s")" }
-    return sessions > 0 ? "\(sessions) session\(sessions == 1 ? "" : "s") recorded; no task started" : "Watching only — no active Kith tasks"
+    return sessions > 0 ? "\(sessions) session\(sessions == 1 ? "" : "s") recorded; no task started" : "Watching only: no active Kith tasks"
 }
 func coordinationTitle(_ view: [String: Any], available: Bool) -> String {
     guard available && view["available"] as? Bool == true else { return "Kith · unavailable" }
@@ -125,4 +181,344 @@ struct RadarSelection {
         revision &+= 1
     }
     func accepts(_ capturedRevision: UInt64) -> Bool { capturedRevision == revision }
+}
+
+enum RadarSessionState: Int, Comparable {
+    case blocked = 0
+    case ready = 1
+    case working = 2
+    case idle = 3
+
+    static func < (lhs: RadarSessionState, rhs: RadarSessionState) -> Bool {
+        lhs.rawValue < rhs.rawValue
+    }
+
+    var label: String {
+        switch self {
+        case .blocked: return "Blocked"
+        case .ready: return "Ready for review"
+        case .working: return "Working"
+        case .idle: return "Idle"
+        }
+    }
+}
+
+struct RadarSessionItem {
+    let id: String
+    let title: String
+    let state: RadarSessionState
+    let detail: String
+    let checkoutPath: String
+    let scopes: [String]
+}
+
+struct RadarBlockedTarget {
+    let name: String
+    let path: String
+}
+
+func radarCanonicalPath(_ raw: String) -> String {
+    guard !raw.isEmpty else { return "" }
+    return URL(fileURLWithPath: raw).standardized.path
+}
+
+func radarAgentDisplayName(_ agentId: String, client: String? = nil) -> String {
+    func normalizeClient(_ raw: String) -> String {
+        let lower = raw.lowercased()
+        if lower.contains("claude") { return "Claude" }
+        if lower.contains("codex") { return "Codex" }
+        if lower.contains("cursor") { return "Cursor" }
+        if lower.contains("opencode") { return "OpenCode" }
+        if lower.contains("gemini") { return "Gemini" }
+        if lower == "cli" { return "CLI" }
+        return raw.prefix(1).uppercased() + raw.dropFirst()
+    }
+    if agentId.lowercased().hasPrefix("auto-") {
+        if let client = client, !client.isEmpty, client != "unknown", client != "auto" {
+            return normalizeClient(client)
+        }
+        let parts = agentId.split(separator: "-")
+        if parts.count >= 3 {
+            let middle = parts[1..<(parts.count - 1)].joined(separator: "-")
+            if !middle.isEmpty { return normalizeClient(middle) }
+        }
+        return "Agent"
+    }
+    return agentId.isEmpty ? "Agent" : agentId
+}
+
+func extractFailedIntegrationAgent(_ message: String) -> String? {
+    let prefix = "Integration did not pass: "
+    guard message.hasPrefix(prefix) else { return nil }
+    let agent = message.dropFirst(prefix.count).trimmingCharacters(in: .whitespacesAndNewlines)
+    return agent.isEmpty ? nil : agent
+}
+
+func deriveRadarSessions(
+    coordination: [String: Any],
+    worktrees: [[String: Any]],
+    collisions: [[String: Any]],
+    recentEdits: [[String: Any]],
+    watchDir: String
+) -> [RadarSessionItem] {
+    let canonicalWatchDir = radarCanonicalPath(watchDir)
+    let working = coordination["working"] as? [[String: Any]] ?? []
+    let attention = coordination["attention"] as? [[String: Any]] ?? []
+
+    var recentEditRepos = Set<String>()
+    for edit in recentEdits {
+        if let repo = edit["repo"] as? String, !repo.isEmpty {
+            recentEditRepos.insert(radarCanonicalPath(repo))
+        }
+    }
+
+    var collisionRepos = Set<String>()
+    for collision in collisions {
+        for repo in collision["repos"] as? [String] ?? [] {
+            if !repo.isEmpty { collisionRepos.insert(radarCanonicalPath(repo)) }
+        }
+    }
+
+    var failedAgents = Set<String>()
+    for row in attention {
+        if let msg = row["message"] as? String, let agent = extractFailedIntegrationAgent(msg) {
+            failedAgents.insert(agent)
+        }
+    }
+
+    var worktreesByPath: [String: [String: Any]] = [:]
+    var worktreesByAgent: [String: [String: Any]] = [:]
+    for wt in worktrees {
+        guard let rawPath = wt["path"] as? String, !rawPath.isEmpty else { continue }
+        let stdPath = radarCanonicalPath(rawPath)
+        worktreesByPath[stdPath] = wt
+        for agentId in wt["agentIds"] as? [String] ?? [] {
+            if worktreesByAgent[agentId] == nil {
+                worktreesByAgent[agentId] = wt
+            }
+        }
+    }
+
+    var items: [RadarSessionItem] = []
+    var seenAgents = Set<String>()
+    var seenCheckouts = Set<String>()
+
+    for row in working {
+        let agentId = row["agentId"] as? String ?? "Agent"
+        let client = row["client"] as? String
+        let taskTitle = row["title"] as? String ?? "Task"
+        let rawCheckout = row["checkout"] as? String ?? watchDir
+        let checkout = radarCanonicalPath(rawCheckout)
+        let scopes = row["scopes"] as? [String] ?? []
+        let wt = worktreesByPath[checkout] ?? worktreesByAgent[agentId]
+        let dirty = wt?["dirtyFiles"] as? Int
+        let shared = wt?["sharedDirtyPaths"] as? Int ?? 0
+        let hasFailed = failedAgents.contains(agentId)
+        let hasOverlap = collisionRepos.contains(checkout) || shared > 0
+        let hasRecentEdit = recentEditRepos.contains(checkout)
+
+        let state: RadarSessionState
+        if hasFailed || hasOverlap {
+            state = .blocked
+        } else if hasRecentEdit {
+            state = .working
+        } else if let d = dirty, d > 0 {
+            state = .ready
+        } else {
+            state = .working
+        }
+
+        let detail: String
+        if hasFailed {
+            detail = "Integration check failed"
+        } else if hasOverlap {
+            detail = "Overlapping dirty files across checkouts"
+        } else if !scopes.isEmpty {
+            detail = "Claimed: \(scopes.joined(separator: ", "))"
+        } else if let d = dirty, d > 0 {
+            detail = "\(d) changed file\(d == 1 ? "" : "s")"
+        } else {
+            detail = "No file claims yet"
+        }
+
+        let displayName = radarAgentDisplayName(agentId, client: client)
+        items.append(RadarSessionItem(
+            id: "task:\(agentId):\(taskTitle)",
+            title: "\(displayName): \(taskTitle)",
+            state: state,
+            detail: detail,
+            checkoutPath: checkout,
+            scopes: scopes
+        ))
+        seenAgents.insert(agentId)
+        seenCheckouts.insert(checkout)
+    }
+
+    for wt in worktrees {
+        guard let rawPath = wt["path"] as? String, !rawPath.isEmpty else { continue }
+        let path = radarCanonicalPath(rawPath)
+        let activity = wt["activity"] as? String ?? "unknown"
+        let label = wt["label"] as? String ?? URL(fileURLWithPath: path).lastPathComponent
+        let dirty = wt["dirtyFiles"] as? Int
+        let shared = wt["sharedDirtyPaths"] as? Int ?? 0
+        let agentIds = wt["agentIds"] as? [String] ?? []
+        let hasRecentEdit = recentEditRepos.contains(path)
+        let checkoutName = URL(fileURLWithPath: path).lastPathComponent
+
+        if activity == "active" {
+            let remaining = agentIds.filter { !seenAgents.contains($0) }
+            if !remaining.isEmpty {
+                for agentId in remaining {
+                    let hasFailed = failedAgents.contains(agentId)
+                    let hasOverlap = collisionRepos.contains(path) || shared > 0
+                    let state: RadarSessionState
+                    if hasFailed || hasOverlap {
+                        state = .blocked
+                    } else if hasRecentEdit {
+                        state = .working
+                    } else if let d = dirty, d > 0 {
+                        state = .ready
+                    } else {
+                        state = .idle
+                    }
+
+                    let baseName = radarAgentDisplayName(agentId)
+                    let title = (path != canonicalWatchDir && !baseName.contains(checkoutName))
+                        ? "\(baseName) (\(checkoutName))"
+                        : baseName
+                    let detail: String
+                    if hasFailed {
+                        detail = "Integration check failed"
+                    } else if hasOverlap {
+                        detail = "Overlapping dirty files across checkouts"
+                    } else if let d = dirty, d > 0 {
+                        detail = "\(d) changed file\(d == 1 ? "" : "s")"
+                    } else {
+                        detail = worktreeActivity(activity)
+                    }
+
+                    items.append(RadarSessionItem(
+                        id: "agent:\(agentId):\(path)",
+                        title: title,
+                        state: state,
+                        detail: detail,
+                        checkoutPath: path,
+                        scopes: []
+                    ))
+                    seenAgents.insert(agentId)
+                    seenCheckouts.insert(path)
+                }
+            } else if agentIds.isEmpty && !seenCheckouts.contains(path) {
+                let hasOverlap = collisionRepos.contains(path) || shared > 0
+                let state: RadarSessionState
+                if hasOverlap {
+                    state = .blocked
+                } else if hasRecentEdit {
+                    state = .working
+                } else if let d = dirty, d > 0 {
+                    state = .ready
+                } else {
+                    state = .idle
+                }
+                let detail = (dirty ?? 0) > 0
+                    ? "\(dirty!) changed file\(dirty == 1 ? "" : "s")"
+                    : worktreeActivity(activity)
+                items.append(RadarSessionItem(
+                    id: "active-wt:\(path)",
+                    title: label,
+                    state: state,
+                    detail: detail,
+                    checkoutPath: path,
+                    scopes: []
+                ))
+                seenCheckouts.insert(path)
+            }
+        } else if activity == "retained" && !seenCheckouts.contains(path) {
+            let hasFailed = agentIds.contains { failedAgents.contains($0) }
+            let hasOverlap = collisionRepos.contains(path) || shared > 0
+            let hasDirty = (dirty ?? 0) > 0
+            if hasFailed || hasOverlap || hasDirty {
+                let state: RadarSessionState
+                if hasFailed || hasOverlap {
+                    state = .blocked
+                } else if hasRecentEdit {
+                    state = .working
+                } else {
+                    state = .ready
+                }
+                let detail: String
+                if hasFailed {
+                    detail = "Integration check failed; inspect saved worktree"
+                } else if hasOverlap {
+                    detail = "Overlapping dirty files in retained checkout"
+                } else if let d = dirty, d > 0 {
+                    detail = "\(d) uncommitted file\(d == 1 ? "" : "s") in retained checkout"
+                } else {
+                    detail = worktreeActivity(activity)
+                }
+                items.append(RadarSessionItem(
+                    id: "retained-wt:\(path)",
+                    title: label,
+                    state: state,
+                    detail: detail,
+                    checkoutPath: path,
+                    scopes: []
+                ))
+                seenCheckouts.insert(path)
+            }
+        }
+    }
+
+    return items.enumerated()
+        .sorted { lhs, rhs in
+            if lhs.element.state != rhs.element.state {
+                return lhs.element.state < rhs.element.state
+            }
+            return lhs.offset < rhs.offset
+        }
+        .map { $0.element }
+}
+
+func deriveBlockedTargets(
+    collisions: [[String: Any]],
+    attention: [[String: Any]],
+    worktrees: [[String: Any]],
+    watchDir: String
+) -> [RadarBlockedTarget] {
+    let canonicalWatchDir = radarCanonicalPath(watchDir)
+    var worktreesByAgent: [String: String] = [:]
+    for wt in worktrees {
+        guard let rawPath = wt["path"] as? String, !rawPath.isEmpty else { continue }
+        let stdPath = radarCanonicalPath(rawPath)
+        for agentId in wt["agentIds"] as? [String] ?? [] {
+            if worktreesByAgent[agentId] == nil { worktreesByAgent[agentId] = stdPath }
+        }
+    }
+
+    var candidates: [String] = []
+    for collision in collisions {
+        let peers = (collision["repos"] as? [String] ?? []).map(radarCanonicalPath).filter { !$0.isEmpty }
+        // Prefer linked worktrees over the primary watch directory so 1-click opens the agent checkout first.
+        let ordered = peers.filter { $0 != canonicalWatchDir } + peers.filter { $0 == canonicalWatchDir }
+        if let first = ordered.first { candidates.append(first) }
+    }
+    for row in attention {
+        if let msg = row["message"] as? String, let agent = extractFailedIntegrationAgent(msg),
+           let wtPath = worktreesByAgent[agent] {
+            candidates.append(wtPath)
+        } else if !canonicalWatchDir.isEmpty {
+            candidates.append(canonicalWatchDir)
+        }
+    }
+
+    var seen = Set<String>()
+    var targets: [RadarBlockedTarget] = []
+    for path in candidates {
+        if seen.contains(path) { continue }
+        seen.insert(path)
+        let name = URL(fileURLWithPath: path).lastPathComponent
+        targets.append(RadarBlockedTarget(name: name.isEmpty ? path : name, path: path))
+        if targets.count >= 2 { break }
+    }
+    return targets
 }

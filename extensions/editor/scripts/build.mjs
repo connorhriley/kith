@@ -6,8 +6,8 @@ const extension=fileURLToPath(new URL('..',import.meta.url)),root=path.resolve(e
 fs.mkdirSync(path.join(root,'artifacts'),{recursive:true});
 fs.rmSync(path.join(extension,'dist'),{recursive:true,force:true});
 fs.rmSync(path.join(extension,'server'),{recursive:true,force:true});
-const ui=await build({metafile:true,entryPoints:[path.join(extension,'src/extension.ts')],outfile:path.join(extension,'dist/extension.cjs'),bundle:true,platform:'node',format:'cjs',mainFields:['module','main'],target:'node20',external:['vscode'],sourcemap:true});
-const result=await build({entryPoints:{'cli/index':path.join(root,'src/cli/index.ts'),'command-worker':path.join(root,'src/core/command-worker.ts')},outdir:path.join(extension,'server'),bundle:true,platform:'node',format:'esm',target:'node22',metafile:true,banner:{js:"import {createRequire as __kithCreateRequire} from 'node:module'; const require = __kithCreateRequire(import.meta.url);"}});
+const ui=await build({metafile:true,entryPoints:[path.join(extension,'src/extension.ts')],outfile:path.join(extension,'dist/extension.cjs'),bundle:true,minify:true,platform:'node',format:'cjs',mainFields:['module','main'],target:'node20',external:['vscode'],sourcemap:true});
+const result=await build({entryPoints:{'cli/index':path.join(root,'src/cli/index.ts'),'command-worker':path.join(root,'src/core/command-worker.ts')},outdir:path.join(extension,'server'),bundle:true,splitting:true,minify:true,platform:'node',format:'esm',target:'node22',metafile:true,banner:{js:"import {createRequire as __kithCreateRequire} from 'node:module'; const require = __kithCreateRequire(import.meta.url);"}});
 fs.writeFileSync(path.join(extension,'server/package.json'),'{"type":"module"}\n');
 fs.writeFileSync(path.join(extension,'server/launch.cjs'),`// Do not inherit another agent's capability or Git routing environment.\nfor(const key of Object.keys(process.env)) if(key.startsWith('KITH_') || ['CLAUDE_PROJECT_DIR','GIT_DIR','GIT_WORK_TREE','GIT_COMMON_DIR','GIT_INDEX_FILE'].includes(key)) delete process.env[key];\nimport('./cli/index.js');\n`);
 const packages=new Map();

@@ -1,5 +1,7 @@
 import { execFileSync } from 'node:child_process';
+import crypto from 'node:crypto';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
 export interface RepositoryLayout {
@@ -7,6 +9,59 @@ export interface RepositoryLayout {
   commonGitDir: string | null;
   isLinkedWorktree: boolean;
   coordDir: string;
+  externalState: boolean;
+}
+
+const CLOUD_SYNC_PATTERNS: Array<{ provider: string; re: RegExp }> = [
+  { provider: 'Google Drive', re: /(?:^|\/)(?:Google Drive|My Drive|Shared drives|CloudStorage\/GoogleDrive-[^/]+)(?:\/|$)/i },
+  { provider: 'iCloud Drive', re: /(?:^|\/)Library\/Mobile Documents(?:\/|$)/i },
+  { provider: 'Dropbox', re: /(?:^|\/)(?:Dropbox|CloudStorage\/Dropbox)(?:\/|$)/i },
+  { provider: 'OneDrive', re: /(?:^|\/)(?:OneDrive(?:\s*-[^/]*)?|CloudStorage\/OneDrive-[^/]+)(?:\/|$)/i },
+  { provider: 'Box', re: /(?:^|\/)(?:Box|CloudStorage\/Box-Box)(?:\/|$)/i },
+];
+
+export function detectCloudSyncProvider(targetPath: string): string | null {
+  const normalized = targetPath.split(path.sep).join('/');
+  for (const entry of CLOUD_SYNC_PATTERNS) {
+    if (entry.re.test(normalized)) return entry.provider;
+  }
+  return null;
+}
+
+/**
+ * Resolve an external state directory under `~/.local/share/kith/repos/<slug>-<hash>` (or `KITH_STATE_DIR`).
+ * Used automatically when a repository lives inside a cloud-synced folder (Google Drive, iCloud,
+ * Dropbox, OneDrive, Box) and has no legacy `.coord/state.db`, or whenever `KITH_EXTERNAL_STATE=1` /
+ * `KITH_STATE_DIR` is set.
+ */
+export function externalCoordDirFor(repoKey: string): string {
+  const customRoot = process.env.KITH_STATE_DIR?.trim();
+  const home = process.env.KITH_HOME || process.env.HOME || os.homedir();
+  const base = customRoot
+    ? physicalPath(customRoot)
+    : path.join(physicalPath(home), '.local/share/kith/repos');
+  const hash = crypto.createHash('sha256').update(repoKey).digest('hex').slice(0, 16);
+  const rawSlug = path.basename(repoKey).replace(/[^a-zA-Z0-9._-]+/g, '-');
+  let start = 0;
+  let end = rawSlug.length;
+  while (start < end && rawSlug.charCodeAt(start) === 45) start++;
+  while (end > start && rawSlug.charCodeAt(end - 1) === 45) end--;
+  const slug = rawSlug.slice(start, end).slice(0, 32) || 'repo';
+  return path.join(base, `${slug}-${hash}`);
+}
+
+export function resolveExternalCoordDir(repoKey: string, defaultCoordDir?: string): string | null {
+  const customRoot = process.env.KITH_STATE_DIR?.trim();
+  const explicitExternal = Boolean(customRoot) || /^(1|true|yes|on)$/i.test(process.env.KITH_EXTERNAL_STATE?.trim() ?? '');
+  if (explicitExternal) return externalCoordDirFor(repoKey);
+  if (/^(0|false|no|off)$/i.test(process.env.KITH_EXTERNAL_STATE?.trim() ?? '')) return null;
+  if (defaultCoordDir && detectCloudSyncProvider(defaultCoordDir)) {
+    // Keep reading an existing legacy `.coord/state.db` until migrated; place brand-new cloud-synced repos outside sync automatically.
+    if (!fs.existsSync(path.join(defaultCoordDir, 'state.db'))) {
+      return externalCoordDirFor(repoKey);
+    }
+  }
+  return null;
 }
 
 /** Resolve missing leaves through their nearest existing parent; never hide a broken link. */
@@ -53,7 +108,7 @@ const discoveryCache = new Map<string, RepositoryLayout>();
 /** Git's common directory identifies shared coordination; Git operations stay in this checkout. */
 export function discoverRepository(input: string): RepositoryLayout {
   const directory = fs.realpathSync.native(input);
-  const cacheKey = `${process.env.GIT_DIR ?? ''}\0${process.env.GIT_WORK_TREE ?? ''}\0${directory}`;
+  const cacheKey = `${process.env.GIT_DIR ?? ''}\0${process.env.GIT_WORK_TREE ?? ''}\0${process.env.KITH_STATE_DIR ?? ''}\0${process.env.KITH_EXTERNAL_STATE ?? ''}\0${process.env.KITH_HOME ?? ''}\0${directory}`;
   const cached = discoveryCache.get(cacheKey);
   if (cached) return cached;
   if (directory === path.parse(directory).root) {
@@ -71,13 +126,19 @@ export function discoverRepository(input: string): RepositoryLayout {
     if (!isWithin(checkoutRoot, directory)) throw new Error('Git routing environment selects a different checkout');
     const commonGitDir = fs.realpathSync(lines[1]!);
     const isLinkedWorktree = fs.realpathSync(lines[2]!) !== commonGitDir;
+    const repoBaseDir = path.basename(commonGitDir) === '.git' ? path.dirname(commonGitDir) : commonGitDir;
     // Preserve the existing main-checkout .coord location for ordinary repositories.
     // Separate Git directories use their own shared state, independent of checkout location.
-    const coordDir = path.basename(commonGitDir) === '.git'
+    const defaultCoordDir = path.basename(commonGitDir) === '.git'
       ? path.join(path.dirname(commonGitDir), '.coord')
       : path.join(commonGitDir, 'kith');
-    const layout = { checkoutRoot, commonGitDir, coordDir, isLinkedWorktree };
-    discoveryCache.set(cacheKey, layout);
+    const externalCoordDir = resolveExternalCoordDir(repoBaseDir, defaultCoordDir);
+    const coordDir = externalCoordDir ?? defaultCoordDir;
+    const layout = { checkoutRoot, commonGitDir, coordDir, isLinkedWorktree, externalState: Boolean(externalCoordDir) };
+    // Avoid caching when cloud-sync auto-isolation depends on whether legacy state.db exists yet.
+    if (!detectCloudSyncProvider(defaultCoordDir)) {
+      discoveryCache.set(cacheKey, layout);
+    }
     return layout;
   } catch (error) {
     // Never silently create an independent coordinator inside a broken/unavailable Git repo.
@@ -92,7 +153,7 @@ export function discoverRepository(input: string): RepositoryLayout {
       if (path.dirname(current) === current) break;
     }
     if (process.env.GIT_DIR || process.env.GIT_WORK_TREE || process.env.GIT_COMMON_DIR) throw error;
-    return { checkoutRoot: directory, commonGitDir: null, coordDir: path.join(directory, '.coord'), isLinkedWorktree: false };
+    return { checkoutRoot: directory, commonGitDir: null, coordDir: path.join(directory, '.coord'), isLinkedWorktree: false, externalState: false };
   }
 }
 

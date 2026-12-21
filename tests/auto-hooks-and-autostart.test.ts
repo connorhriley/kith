@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { createRequire } from 'node:module';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { doctorReport } from '../src/cli/doctor.js';
 import { formatDoctorHuman } from '../src/cli/format.js';
@@ -158,6 +159,112 @@ describe('autonomous hook promotion, reboot persistence, and intuitive CLI', () 
       tool_input: { file_path: path.join(repo, 'src/shared.ts') },
     });
     expect(bAfterStop.status, bAfterStop.stderr).toBe(0);
+  });
+
+  it('gives subagent scopes under one session distinct identities so same-file edits conflict', () => {
+    const repo = createRepo();
+    const home = path.join(temp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const env = isolatedEnv(home);
+
+    const edit = (scope: string | undefined, file: string) => runCli(['hook', 'pre', '--client', 'claude', '--auto'], repo, env, {
+      session_id: 'sess-parent',
+      ...(scope ? { subagent_id: scope } : {}),
+      cwd: repo,
+      tool_name: 'Edit',
+      tool_input: { file_path: path.join(repo, file) },
+    });
+
+    // Parent session starts solo: still invisible, no .coord yet.
+    const parentStart = runCli(['hook', 'session-start', '--client', 'claude'], repo, env, {
+      session_id: 'sess-parent',
+      cwd: repo,
+    });
+    expect(parentStart.status).toBe(0);
+    expect(fs.existsSync(path.join(repo, '.coord'))).toBe(false);
+
+    // First subagent claims src/shared.ts; parent + child presence promotes coordination.
+    const sub1 = edit('sub-one', 'src/shared.ts');
+    expect(sub1.status, sub1.stderr).toBe(0);
+    expect(fs.existsSync(path.join(repo, '.coord/state.db'))).toBe(true);
+
+    // A second subagent under the SAME session_id editing the same file must conflict.
+    const sub2 = edit('sub-two', 'src/shared.ts');
+    expect(sub2.status).toBe(2);
+    expect(sub2.stderr).toContain('KITH LOCK GUARD');
+
+    // The parent itself is a different writer than its subagent: also conflicts.
+    const parentEdit = edit(undefined, 'src/shared.ts');
+    expect(parentEdit.status).toBe(2);
+
+    // A different file under another scope stays clean.
+    const sub2Other = edit('sub-two', 'src/other.ts');
+    expect(sub2Other.status, sub2Other.stderr).toBe(0);
+  });
+
+  it('expires scoped subagent leases on the short default TTL so finished children cannot block siblings for 12h', () => {
+    const { DatabaseSync } = createRequire(import.meta.url)('node:sqlite') as typeof import('node:sqlite');
+    const repo = createRepo();
+    const home = path.join(temp, 'home');
+    fs.mkdirSync(home, { recursive: true });
+    const env = isolatedEnv(home);
+
+    const edit = (scope: string | undefined, file: string) => runCli(['hook', 'pre', '--client', 'claude', '--auto'], repo, env, {
+      session_id: 'sess-lease',
+      ...(scope ? { subagent_id: scope } : {}),
+      cwd: repo,
+      tool_name: 'Edit',
+      tool_input: { file_path: path.join(repo, file) },
+    });
+
+    // Parent (unscoped) claims src/shared.ts; scoped child claims src/other.ts.
+    expect(edit(undefined, 'src/shared.ts').status).toBe(0);
+    expect(edit('sub-one', 'src/other.ts').status).toBe(0);
+
+    const db = new DatabaseSync(path.join(repo, '.coord/state.db'));
+    const rows = db.prepare(
+      "SELECT lease_expires_at - last_heartbeat_at AS ttl FROM agents WHERE status = 'active'"
+    ).all() as Array<{ ttl: number }>;
+    const ttls = rows.map(r => r.ttl).sort((a, b) => a - b);
+    expect(ttls).toHaveLength(2);
+    // Scoped child gets DEFAULT_LEASE_MS (5min); the parent keeps the idle-window session TTL (20min default).
+    expect(ttls[0]).toBeLessThanOrEqual(5 * 60 * 1000 + 10_000);
+    expect(ttls[1]).toBeGreaterThan(ttls[0]);
+    expect(ttls[1]).toBeGreaterThanOrEqual(19 * 60 * 1000);
+    expect(ttls[1]).toBeLessThanOrEqual(20 * 60 * 1000 + 10_000);
+
+    // Simulate the child going quiet past its lease: its locks must free for siblings.
+    const pdb = new DatabaseSync(path.join(home, '.local/share/kith/presence.db'));
+    const parentCap = pdb.prepare("SELECT agent_id FROM capabilities WHERE session_key = 'claude:sess-lease'").get() as { agent_id: string } | undefined;
+    expect(parentCap).toBeTruthy();
+    const cap = pdb.prepare("SELECT agent_id, session_key FROM capabilities WHERE session_key LIKE 'claude:sess-lease::sub-one-%'").get() as { agent_id: string; session_key: string } | undefined;
+    expect(cap).toBeTruthy();
+    // Age the child's presence past its 5min scoped TTL and expire its agent lease + locks,
+    // simulating a finished subagent going quiet.
+    pdb.prepare('UPDATE presence SET last_seen_at = 0 WHERE session_key = ?').run(cap!.session_key);
+    pdb.close();
+    db.prepare('UPDATE agents SET lease_expires_at = 0, last_heartbeat_at = 0 WHERE id = ?').run(cap!.agent_id);
+    db.prepare('UPDATE locks SET expires_at = 0 WHERE owner_agent_id = ?').run(cap!.agent_id);
+    db.close();
+
+    const sibling = edit('sub-two', 'src/other.ts');
+    expect(sibling.status, sibling.stderr).toBe(0);
+
+    // Expired ephemeral child must not appear in `kith brief` or leave `ephemeral_agent:*` meta behind after reap.
+    const briefRes = runCli(['brief', '--json'], repo, env);
+    const brief = JSON.parse(briefRes.stdout);
+    expect(brief.active.some((a: { agentId: string }) => a.agentId === cap!.agent_id)).toBe(false);
+    expect(brief.active).toHaveLength(2);
+    const dbAfter = new DatabaseSync(path.join(repo, '.coord/state.db'));
+    const staleMeta = dbAfter.prepare('SELECT value FROM meta WHERE key = ?').get(`ephemeral_agent:${cap!.agent_id}`);
+    dbAfter.close();
+    expect(staleMeta).toBeUndefined();
+
+    // `kith session clear <parent-agent-id>` clears both the parent AND its live scoped children.
+    const clearRes = runCli(['session', 'clear', parentCap!.agent_id], repo, env);
+    expect(clearRes.status, clearRes.stderr).toBe(0);
+    const afterClear = JSON.parse(runCli(['brief', '--json'], repo, env).stdout);
+    expect(afterClear.active).toHaveLength(0);
   });
 
   it('auto-promotes Cursor hooks with Cursor JSON responses and installs/uninstalls LaunchAgent + global hooks', async () => {

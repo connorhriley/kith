@@ -1,6 +1,83 @@
 import AppKit
 import Foundation
 
+// Draws the official Kith folded-K mark from assets/brand/mark.svg (viewBox 0 0 100 100).
+// Menu bar uses monochrome template mode (automatically adapts to macOS light/dark/selected menu bar);
+// inside the dropdown, colored mode renders the brand emerald greens (#09624F and #22C55E).
+func makeKithMarkImage(size: CGFloat, template: Bool) -> NSImage {
+    let image = NSImage(size: NSSize(width: size, height: size), flipped: true) { rect in
+        let s = min(rect.width, rect.height) / 100.0
+        func pt(_ x: CGFloat, _ y: CGFloat) -> NSPoint {
+            NSPoint(x: rect.minX + x * s, y: rect.minY + y * s)
+        }
+        func addQuad(_ path: NSBezierPath, from p0: NSPoint, control c: NSPoint, to p2: NSPoint) {
+            let c1 = NSPoint(x: p0.x + (2.0 / 3.0) * (c.x - p0.x), y: p0.y + (2.0 / 3.0) * (c.y - p0.y))
+            let c2 = NSPoint(x: p2.x + (2.0 / 3.0) * (c.x - p2.x), y: p2.y + (2.0 / 3.0) * (c.y - p2.y))
+            path.curve(to: p2, controlPoint1: c1, controlPoint2: c2)
+        }
+
+        // Lower leg: M25 57 L49 33 L89 73 Q92 76 92 80 V96 Q92 100 88 100 H69 Q65 100 62 97 Z
+        let lower = NSBezierPath()
+        lower.move(to: pt(25, 57))
+        lower.line(to: pt(49, 33))
+        lower.line(to: pt(89, 73))
+        addQuad(lower, from: pt(89, 73), control: pt(92, 76), to: pt(92, 80))
+        lower.line(to: pt(92, 96))
+        addQuad(lower, from: pt(92, 96), control: pt(92, 100), to: pt(88, 100))
+        lower.line(to: pt(69, 100))
+        addQuad(lower, from: pt(69, 100), control: pt(65, 100), to: pt(62, 97))
+        lower.close()
+
+        // Upper fold: M8 44 L58 1 Q59 0 63 0 H81 Q85 0 85 4 V18 Q85 21 82 24 L8 87 Q6 89 6 85 V49 Q6 46 8 44 Z
+        let upper = NSBezierPath()
+        upper.move(to: pt(8, 44))
+        upper.line(to: pt(58, 1))
+        addQuad(upper, from: pt(58, 1), control: pt(59, 0), to: pt(63, 0))
+        upper.line(to: pt(81, 0))
+        addQuad(upper, from: pt(81, 0), control: pt(85, 0), to: pt(85, 4))
+        upper.line(to: pt(85, 18))
+        addQuad(upper, from: pt(85, 18), control: pt(85, 21), to: pt(82, 24))
+        upper.line(to: pt(8, 87))
+        addQuad(upper, from: pt(8, 87), control: pt(6, 89), to: pt(6, 85))
+        upper.line(to: pt(6, 49))
+        addQuad(upper, from: pt(6, 49), control: pt(6, 46), to: pt(8, 44))
+        upper.close()
+
+        if template {
+            NSColor.black.withAlphaComponent(0.55).setFill()
+            lower.fill()
+            NSColor.black.setFill()
+            upper.fill()
+        } else {
+            NSColor(srgbRed: 9.0 / 255.0, green: 98.0 / 255.0, blue: 79.0 / 255.0, alpha: 1.0).setFill()
+            lower.fill()
+            NSColor(srgbRed: 34.0 / 255.0, green: 197.0 / 255.0, blue: 94.0 / 255.0, alpha: 1.0).setFill()
+            upper.fill()
+        }
+        return true
+    }
+    image.isTemplate = template
+    return image
+}
+
+func makeSymbolIcon(_ name: String, color: NSColor? = nil, size: CGFloat = 13.5) -> NSImage? {
+    let config = NSImage.SymbolConfiguration(pointSize: size, weight: .medium)
+    guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
+        .withSymbolConfiguration(config) else { return nil }
+    if let tint = color {
+        let tinted = NSImage(size: base.size, flipped: false) { rect in
+            base.draw(in: rect)
+            tint.set()
+            rect.fill(using: .sourceAtop)
+            return true
+        }
+        tinted.isTemplate = false
+        return tinted
+    }
+    base.isTemplate = true
+    return base
+}
+
 class KithMenuBarApp: NSObject, NSApplicationDelegate {
     var statusItem: NSStatusItem!
     var timer: Timer?
@@ -9,14 +86,21 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
     var kithCliPath = ""
     var kithScriptPath = ""
     var pollInFlight = false
+    var hasPolled = false
     var scanAvailable = false
+    var consecutivePollFailures = 0
+    var lastPollError: String? = nil
     var worktrees: [[String: Any]] = []
     var ownershipAvailable = false
     var coordination: [String: Any] = [:]
     var linkedContracts: [[String: Any]] = []
     var contractWarnings: [String] = []
+    var scanErrors: [[String: Any]] = []
     var recentWorkspaces: [String] = []
     var instance: RadarInstance?
+
+    private lazy var statusBarIcon: NSImage = makeKithMarkImage(size: 16, template: true)
+    private lazy var brandBadgeIcon: NSImage = makeKithMarkImage(size: 16, template: false)
 
     func registerWorkspace(_ path: String) {
         let canonical = URL(fileURLWithPath: path).standardized.path
@@ -24,6 +108,22 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
         recentWorkspaces.insert(canonical, at: 0)
         recentWorkspaces = Array(recentWorkspaces.prefix(10))
         UserDefaults.standard.set(recentWorkspaces, forKey: "KithRecentWorkspaces")
+    }
+
+    func updateStatusButton(count: Int = 0, warning: Bool = false, tooltip: String? = nil) {
+        guard let button = statusItem.button else { return }
+        button.image = statusBarIcon
+        button.imagePosition = .imageLeading
+        if warning {
+            button.title = " !"
+            button.toolTip = tooltip ?? "Kith: needs attention"
+        } else if count > 0 {
+            button.title = " \(count)"
+            button.toolTip = tooltip ?? "Kith: \(count) active"
+        } else {
+            button.title = ""
+            button.toolTip = tooltip ?? "Kith: watching \(URL(fileURLWithPath: watchDir).lastPathComponent)"
+        }
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -51,6 +151,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
                   let launched = $0.launchDate else { return false }
             return Date().timeIntervalSince(launched) > 5.0
         }) { acknowledge("KITH_RADAR_RUNNING"); exit(0) }
+
         selection.select(args[1])
         kithCliPath = args[2]
         kithScriptPath = args[3]
@@ -58,14 +159,11 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
         registerWorkspace(watchDir)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = statusItem.button {
-            button.title = "⚪ Kith"
-        }
+        updateStatusButton()
 
         buildMenu(collisions: [], recentEdits: [], repos: [])
         acknowledge("KITH_RADAR_STARTED")
 
-        // Poll every 3 seconds
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
             self?.pollRadar()
         }
@@ -79,29 +177,50 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
         DispatchQueue.global(qos: .background).async { [weak self] in
             guard let self = self else { return }
             do {
-                let json = try runRadar(executable: self.kithCliPath, arguments: [self.kithScriptPath, "watch", directory, "--once", "--raw", "--include-presence"])
+                let json = try runRadar(
+                    executable: self.kithCliPath,
+                    arguments: [self.kithScriptPath, "watch", directory, "--once", "--raw", "--include-presence"],
+                    timeout: 20
+                )
                 DispatchQueue.main.async {
                     self.pollInFlight = false
                     guard self.selection.accepts(revision) else { self.pollRadar(); return }
+                    self.consecutivePollFailures = 0
+                    self.lastPollError = nil
+                    self.hasPolled = true
                     self.scanAvailable = true
                     self.coordination = json["coordination"] as? [String: Any] ?? [:]
                     self.worktrees = json["worktrees"] as? [[String: Any]] ?? []
                     self.linkedContracts = json["linkedContracts"] as? [[String: Any]] ?? []
                     self.contractWarnings = json["contractWarnings"] as? [String] ?? []
+                    self.scanErrors = json["errors"] as? [[String: Any]] ?? []
                     self.ownershipAvailable = json["ownershipComplete"] as? Bool == true
-                    self.updateUI(collisions: json["collisions"] as? [[String: Any]] ?? [], recentEdits: json["recentEdits"] as? [[String: Any]] ?? [], repos: json["repos"] as? [String] ?? [])
+                    self.updateUI(
+                        collisions: json["collisions"] as? [[String: Any]] ?? [],
+                        recentEdits: json["recentEdits"] as? [[String: Any]] ?? [],
+                        repos: json["repos"] as? [String] ?? []
+                    )
                 }
             } catch {
+                let reason = radarErrorSummary(error, timeoutSeconds: 20)
                 DispatchQueue.main.async {
                     self.pollInFlight = false
                     guard self.selection.accepts(revision) else { self.pollRadar(); return }
+                    self.consecutivePollFailures += 1
+                    self.lastPollError = reason
+                    let wasHealthy = self.hasPolled && self.scanAvailable && self.ownershipAvailable && (self.coordination["available"] as? Bool == true)
+                    if wasHealthy && self.consecutivePollFailures < 2 {
+                        return
+                    }
+                    self.hasPolled = true
                     self.scanAvailable = false
                     self.worktrees = []
                     self.linkedContracts = []
                     self.contractWarnings = []
+                    self.scanErrors = []
                     self.ownershipAvailable = false
                     self.coordination = [:]
-                    self.statusItem.button?.title = "⚪ Kith"
+                    self.updateStatusButton(warning: true, tooltip: "Kith: \(reason)")
                     self.buildMenu(collisions: [], recentEdits: [], repos: [])
                 }
             }
@@ -109,137 +228,431 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
     }
 
     func updateUI(collisions: [[String: Any]], recentEdits: [[String: Any]], repos: [String]) {
-        statusItem.button?.title = coordinationTitle(coordination, available: scanAvailable && ownershipAvailable)
+        let available = scanAvailable && ownershipAvailable && coordination["available"] as? Bool == true
+        let attention = coordination["attention"] as? [[String: Any]] ?? []
+        let sessions = coordination["sessions"] as? Int ?? 0
+        let sessionItems = available
+            ? deriveRadarSessions(
+                coordination: coordination,
+                worktrees: worktrees,
+                collisions: collisions,
+                recentEdits: recentEdits,
+                watchDir: watchDir
+            )
+            : []
+        let blockedSessions = sessionItems.filter { $0.state == .blocked }.count
+        let readySessions = sessionItems.filter { $0.state == .ready }.count
+        let workingSessions = sessionItems.filter { $0.state == .working }.count
+        let hasWarning = !available || !attention.isEmpty || !collisions.isEmpty || blockedSessions > 0
+        let activeCount = max(workingSessions + readySessions, sessions)
+        let tooltip: String? = {
+            if !available { return "Kith: status unavailable" }
+            if blockedSessions > 0 { return "Kith: \(blockedSessions) blocked" }
+            if !collisions.isEmpty { return "Kith: \(collisions.count) overlap\(collisions.count == 1 ? "" : "s")" }
+            if !attention.isEmpty { return "Kith: needs attention" }
+            if workingSessions > 0 && readySessions > 0 {
+                return "Kith: \(workingSessions) working, \(readySessions) ready"
+            }
+            if workingSessions > 0 { return "Kith: \(workingSessions) working" }
+            if readySessions > 0 { return "Kith: \(readySessions) ready for review" }
+            if sessions > 0 { return "Kith: \(sessions) idle" }
+            return nil
+        }()
+        updateStatusButton(count: activeCount, warning: hasWarning, tooltip: tooltip)
         buildMenu(collisions: collisions, recentEdits: recentEdits, repos: repos)
     }
 
     func buildMenu(collisions: [[String: Any]], recentEdits: [[String: Any]], repos: [String]) {
         let menu = NSMenu()
-        func note(_ text: String, in target: NSMenu = menu) {
+        menu.autoenablesItems = false
+
+        func headerItem(_ title: String, subtitle: String, subtitleColor: NSColor, icon: NSImage) {
+            let item = NSMenuItem()
+            let container = NSView(frame: NSRect(x: 0, y: 0, width: 268, height: 32))
+
+            let iconView = NSImageView(image: icon)
+            iconView.translatesAutoresizingMaskIntoConstraints = false
+            iconView.imageScaling = .scaleProportionallyUpOrDown
+
+            let titleField = NSTextField(labelWithString: radarLabel(title))
+            titleField.translatesAutoresizingMaskIntoConstraints = false
+            titleField.font = NSFont.systemFont(ofSize: 13, weight: .semibold)
+            titleField.textColor = NSColor.labelColor
+            titleField.lineBreakMode = NSLineBreakMode.byTruncatingTail
+
+            let statusField = NSTextField(labelWithString: subtitle)
+            statusField.translatesAutoresizingMaskIntoConstraints = false
+            statusField.font = NSFont.systemFont(ofSize: 12, weight: .medium)
+            statusField.textColor = subtitleColor
+            statusField.alignment = .right
+            statusField.setContentHuggingPriority(.required, for: .horizontal)
+            statusField.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+            container.addSubview(iconView)
+            container.addSubview(titleField)
+            container.addSubview(statusField)
+
+            NSLayoutConstraint.activate([
+                iconView.leadingAnchor.constraint(equalTo: container.leadingAnchor, constant: 14),
+                iconView.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                iconView.widthAnchor.constraint(equalToConstant: 16),
+                iconView.heightAnchor.constraint(equalToConstant: 16),
+
+                titleField.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 8),
+                titleField.centerYAnchor.constraint(equalTo: container.centerYAnchor),
+                titleField.trailingAnchor.constraint(lessThanOrEqualTo: statusField.leadingAnchor, constant: -10),
+
+                statusField.trailingAnchor.constraint(equalTo: container.trailingAnchor, constant: -14),
+                statusField.centerYAnchor.constraint(equalTo: container.centerYAnchor)
+            ])
+
+            item.view = container
+            menu.addItem(item)
+        }
+
+        func sectionHeading(_ title: String, in target: NSMenu = menu) {
+            let item = NSMenuItem()
+            item.attributedTitle = NSAttributedString(
+                string: title.uppercased(),
+                attributes: [.font: NSFont.systemFont(ofSize: 10.5, weight: .semibold), .foregroundColor: NSColor.tertiaryLabelColor]
+            )
+            item.isEnabled = false
+            target.addItem(item)
+        }
+
+        func infoRow(_ text: String, icon: NSImage? = nil, color: NSColor = .secondaryLabelColor, in target: NSMenu = menu) {
             let item = NSMenuItem(title: radarLabel(text), action: nil, keyEquivalent: "")
             item.toolTip = text
-            item.attributedTitle = NSAttributedString(string: radarLabel(text), attributes: [.foregroundColor: NSColor.secondaryLabelColor])
-            item.isEnabled = false; target.addItem(item)
+            item.attributedTitle = NSAttributedString(
+                string: radarLabel(text),
+                attributes: [.font: NSFont.menuFont(ofSize: 12.5), .foregroundColor: color]
+            )
+            item.image = icon
+            item.isEnabled = false
+            target.addItem(item)
         }
-        func section(_ title: String) -> NSMenu {
-            let item = NSMenuItem(title: title, action: nil, keyEquivalent: ""), detail = NSMenu()
-            item.submenu = detail; menu.addItem(item); return detail
+
+        func submenuItem(_ title: String, icon: NSImage? = nil, in target: NSMenu = menu) -> NSMenu {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.image = icon
+            let sub = NSMenu()
+            sub.autoenablesItems = false
+            item.submenu = sub
+            target.addItem(item)
+            return sub
         }
-        func checkout(_ row: [String: Any], in target: NSMenu) {
+
+        func actionItem(_ title: String, action: Selector, key: String = "", icon: NSImage? = nil, object: Any? = nil, in target: NSMenu = menu) -> NSMenuItem {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = self
+            item.image = icon
+            item.representedObject = object
+            target.addItem(item)
+            return item
+        }
+
+        func checkoutRow(_ row: [String: Any], in target: NSMenu) {
             let name = row["label"] as? String ?? "Checkout"
             let checkoutPath = row["path"] as? String ?? "Path unavailable"
-            let item = NSMenuItem(title: radarLabel(name), action: nil, keyEquivalent: ""), detail = NSMenu()
-            note(checkoutPath, in: detail)
-            note(worktreeActivity(row["activity"] as? String ?? "unknown"), in: detail)
-            note("\(row["dirtyFiles"] ?? "Unknown") Git changes; \(sharedPathsLabel(row["sharedDirtyPaths"] as? Int ?? 0))", in: detail)
-            note(row["detail"] as? String ?? "Status unavailable", in: detail)
-            note("Inspect here: kith status --offline. Keep unfinished work.", in: detail)
+            let activity = row["activity"] as? String ?? "unknown"
+            let dirty = row["dirtyFiles"] as? Int
+            let shared = row["sharedDirtyPaths"] as? Int ?? 0
+
+            let icon: NSImage? = {
+                switch activity {
+                case "active": return makeSymbolIcon("bolt.circle.fill", color: .systemGreen)
+                case "retained": return makeSymbolIcon("clock.arrow.circlepath", color: .systemOrange)
+                case "unknown": return makeSymbolIcon("exclamationmark.triangle.fill", color: .systemYellow)
+                default: return makeSymbolIcon("folder", color: .secondaryLabelColor)
+                }
+            }()
+
+            var subtitleParts: [String] = []
+            if let d = dirty, d > 0 { subtitleParts.append("\(d) changed") }
+            if shared > 0 { subtitleParts.append("\(shared) shared") }
+            let rowTitle = subtitleParts.isEmpty ? name : "\(name)  (\(subtitleParts.joined(separator: ", ")))"
+
+            let detail = submenuItem(radarLabel(rowTitle), icon: icon, in: target)
+            infoRow(worktreeActivity(activity), in: detail)
+            infoRow(checkoutPath, in: detail)
+            if let desc = row["detail"] as? String, !desc.isEmpty {
+                infoRow(desc, in: detail)
+            }
             if checkoutPath != "Path unavailable" {
                 detail.addItem(NSMenuItem.separator())
-                let openItem = NSMenuItem(title: "Reveal Checkout in Finder", action: #selector(openCheckoutClicked(_:)), keyEquivalent: "")
-                openItem.target = self; openItem.representedObject = checkoutPath; detail.addItem(openItem)
-                let copyItem = NSMenuItem(title: "Copy Checkout Path", action: #selector(copyTextClicked(_:)), keyEquivalent: "")
-                copyItem.target = self; copyItem.representedObject = checkoutPath; detail.addItem(copyItem)
-                for (title, role) in [("Copy Claim Next Task Prompt", "worker"), ("Copy Plan Tasks Prompt", "architect")] {
-                    let prompt = NSMenuItem(title: title, action: #selector(copyPromptClicked(_:)), keyEquivalent: "")
-                    prompt.target = self; prompt.representedObject = [checkoutPath, role]; detail.addItem(prompt)
-                }
+                _ = actionItem("Open in Cursor", action: #selector(openInCursorClicked(_:)), icon: makeSymbolIcon("macwindow"), object: checkoutPath, in: detail)
+                _ = actionItem("Open in Terminal", action: #selector(openInTerminalClicked(_:)), icon: makeSymbolIcon("terminal"), object: checkoutPath, in: detail)
+                _ = actionItem("Reveal in Finder", action: #selector(openCheckoutClicked(_:)), icon: makeSymbolIcon("folder"), object: checkoutPath, in: detail)
+                _ = actionItem("Copy Path", action: #selector(copyTextClicked(_:)), icon: makeSymbolIcon("doc.on.doc"), object: checkoutPath, in: detail)
             }
-            item.submenu = detail; target.addItem(item)
         }
-        note("Kith · \(URL(fileURLWithPath: watchDir).lastPathComponent)")
-        menu.addItem(NSMenuItem.separator())
+
+        let workspaceName = URL(fileURLWithPath: watchDir).lastPathComponent
         let available = scanAvailable && ownershipAvailable && coordination["available"] as? Bool == true
-        if !available {
-            note("Status unavailable — inspect before acting")
-            note("Run kith status --offline in the affected checkout.")
+        let sessions = coordination["sessions"] as? Int ?? 0
+        let attention = coordination["attention"] as? [[String: Any]] ?? []
+        let sessionItems = available
+            ? deriveRadarSessions(
+                coordination: coordination,
+                worktrees: worktrees,
+                collisions: collisions,
+                recentEdits: recentEdits,
+                watchDir: watchDir
+            )
+            : []
+        let blockedSessions = sessionItems.filter { $0.state == .blocked }.count
+        let readySessions = sessionItems.filter { $0.state == .ready }.count
+        let workingSessions = sessionItems.filter { $0.state == .working }.count
+        let idleSessions = sessionItems.filter { $0.state == .idle }.count
+        let blockedCount = max(blockedSessions, collisions.count)
+
+        let (statusSubtitle, statusColor): (String, NSColor) = {
+            if !hasPolled { return ("Checking...", .secondaryLabelColor) }
+            if !available { return ("Needs attention", .systemOrange) }
+            if blockedCount > 0 { return ("\(blockedCount) blocked", .systemRed) }
+            if !attention.isEmpty { return ("Needs attention", .systemOrange) }
+            if workingSessions > 0 && readySessions > 0 {
+                return ("\(workingSessions) working, \(readySessions) ready", .systemGreen)
+            }
+            if workingSessions > 0 { return ("\(workingSessions) working", .systemGreen) }
+            if readySessions > 0 { return ("\(readySessions) ready for review", .systemGreen) }
+            if idleSessions > 0 || sessions > 0 {
+                return ("\(max(idleSessions, sessions)) idle", .secondaryLabelColor)
+            }
+            return ("Protected", .secondaryLabelColor)
+        }()
+
+        headerItem(workspaceName, subtitle: statusSubtitle, subtitleColor: statusColor, icon: brandBadgeIcon)
+        menu.addItem(NSMenuItem.separator())
+
+        if !hasPolled {
+            infoRow("Scanning workspace...")
+        } else if !available {
+            let errText = (scanErrors.first?["message"] as? String)
+                ?? (attention.first?["message"] as? String)
+                ?? (worktrees.first(where: { ($0["activity"] as? String) == "unknown" })?["detail"] as? String)
+                ?? lastPollError
+                ?? "Status unavailable for this workspace."
+            infoRow(errText, color: .labelColor)
+            menu.addItem(NSMenuItem.separator())
+            _ = actionItem("Run Doctor in Terminal", action: #selector(runDoctorInTerminalClicked), icon: makeSymbolIcon("stethoscope", color: .systemOrange))
+            _ = actionItem("Run Repair in Terminal", action: #selector(runRepairInTerminalClicked), icon: makeSymbolIcon("wrench.and.screwdriver", color: .systemOrange))
         } else {
-            let attention = coordination["attention"] as? [[String: Any]] ?? []
-            for row in attention.prefix(5) {
-                note("Needs attention: " + (row["message"] as? String ?? "Inspect saved work"))
-                note(row["nextStep"] as? String ?? "Run kith recover.")
+            var addedTopSection = false
+
+            if !collisions.isEmpty || !attention.isEmpty {
+                let blockedTargets = deriveBlockedTargets(
+                    collisions: collisions,
+                    attention: attention,
+                    worktrees: worktrees,
+                    watchDir: watchDir
+                )
+                let blockedItemCount = collisions.count + attention.count
+                sectionHeading("Blocked (\(blockedItemCount))")
+
+                for row in collisions.prefix(6) {
+                    let filePath = row["filePath"] as? String ?? "Path unavailable"
+                    let peers = row["repos"] as? [String] ?? []
+                    let detail = submenuItem(
+                        radarLabel("\(filePath) · Overlap"),
+                        icon: makeSymbolIcon("exclamationmark.circle.fill", color: .systemRed)
+                    )
+                    infoRow("Different uncommitted copies across worktrees.", in: detail)
+                    if !peers.isEmpty { detail.addItem(NSMenuItem.separator()) }
+                    for peer in peers {
+                        let peerName = URL(fileURLWithPath: peer).lastPathComponent
+                        _ = actionItem("Open \(peerName) in Cursor", action: #selector(openInCursorClicked(_:)), icon: makeSymbolIcon("macwindow"), object: peer, in: detail)
+                        _ = actionItem("Reveal \(peerName) in Finder", action: #selector(openCheckoutClicked(_:)), icon: makeSymbolIcon("folder"), object: peer, in: detail)
+                    }
+                }
+                if collisions.count > 6 {
+                    infoRow("+\(collisions.count - 6) more overlaps (run kith watch --once)")
+                }
+
+                var worktreesByAgent: [String: String] = [:]
+                for wt in worktrees {
+                    if let path = wt["path"] as? String, !path.isEmpty {
+                        for agentId in wt["agentIds"] as? [String] ?? [] {
+                            if worktreesByAgent[agentId] == nil { worktreesByAgent[agentId] = path }
+                        }
+                    }
+                }
+                for row in attention.prefix(4) {
+                    let msg = row["message"] as? String ?? "Inspect saved work"
+                    let next = row["nextStep"] as? String ?? "Run kith recover"
+                    let agentTarget = extractFailedIntegrationAgent(msg).flatMap { worktreesByAgent[$0] } ?? watchDir
+                    let detail = submenuItem(
+                        radarLabel(msg),
+                        icon: makeSymbolIcon("exclamationmark.triangle.fill", color: .systemOrange)
+                    )
+                    infoRow(next, in: detail)
+                    infoRow(agentTarget, in: detail)
+                    detail.addItem(NSMenuItem.separator())
+                    _ = actionItem("Open in Cursor", action: #selector(openInCursorClicked(_:)), icon: makeSymbolIcon("macwindow"), object: agentTarget, in: detail)
+                    _ = actionItem("Reveal in Finder", action: #selector(openCheckoutClicked(_:)), icon: makeSymbolIcon("folder"), object: agentTarget, in: detail)
+                }
+
+                for target in blockedTargets {
+                    _ = actionItem("Open \(target.name) in Cursor", action: #selector(openInCursorClicked(_:)), icon: makeSymbolIcon("macwindow"), object: target.path)
+                    _ = actionItem("Reveal \(target.name) in Finder", action: #selector(openCheckoutClicked(_:)), icon: makeSymbolIcon("folder"), object: target.path)
+                }
+                addedTopSection = true
             }
-            let working = coordination["working"] as? [[String: Any]] ?? []
-            note(coordinationHeadline(tasks: working.count, sessions: coordination["sessions"] as? Int ?? 0))
-            if working.isEmpty { note("Ask your agent to use Kith to begin this task.") }
-            for row in working.prefix(8) {
-                let agent = row["agentId"] as? String ?? "Agent"
-                let item = NSMenuItem(title: radarLabel("\(agent): \(row["title"] as? String ?? "Task")"), action: nil, keyEquivalent: ""), detail = NSMenu()
-                note(row["checkout"] as? String ?? "Checkout unavailable", in: detail)
-                let scopes = row["scopes"] as? [String] ?? []
-                note(scopes.isEmpty ? "No current file claims" : "Claimed: " + scopes.joined(separator: ", "), in: detail)
-                note("Recorded Kith task; writes outside Kith are not attributed.", in: detail)
-                item.submenu = detail; menu.addItem(item)
+
+            if !sessionItems.isEmpty {
+                if addedTopSection { menu.addItem(NSMenuItem.separator()) }
+                sectionHeading("Sessions (\(sessionItems.count))")
+                for session in sessionItems.prefix(8) {
+                    let (icon, stateColor): (NSImage?, NSColor) = {
+                        switch session.state {
+                        case .blocked:
+                            return (makeSymbolIcon("exclamationmark.circle.fill", color: .systemRed), .systemRed)
+                        case .ready:
+                            return (makeSymbolIcon("checkmark.circle.fill", color: .systemGreen), .systemGreen)
+                        case .working:
+                            return (makeSymbolIcon("bolt.circle.fill", color: .systemBlue), .systemBlue)
+                        case .idle:
+                            return (makeSymbolIcon("pause.circle", color: .secondaryLabelColor), .secondaryLabelColor)
+                        }
+                    }()
+                    let detail = submenuItem(
+                        radarLabel("\(session.title) · \(session.state.label)"),
+                        icon: icon
+                    )
+                    infoRow(session.state.label, color: stateColor, in: detail)
+                    infoRow(session.detail, in: detail)
+                    infoRow(session.checkoutPath, in: detail)
+                    if !session.checkoutPath.isEmpty {
+                        detail.addItem(NSMenuItem.separator())
+                        _ = actionItem("Open in Cursor", action: #selector(openInCursorClicked(_:)), icon: makeSymbolIcon("macwindow"), object: session.checkoutPath, in: detail)
+                        _ = actionItem("Open in Terminal", action: #selector(openInTerminalClicked(_:)), icon: makeSymbolIcon("terminal"), object: session.checkoutPath, in: detail)
+                        _ = actionItem("Reveal in Finder", action: #selector(openCheckoutClicked(_:)), icon: makeSymbolIcon("folder"), object: session.checkoutPath, in: detail)
+                        _ = actionItem("Copy Path", action: #selector(copyTextClicked(_:)), icon: makeSymbolIcon("doc.on.doc"), object: session.checkoutPath, in: detail)
+                    }
+                }
+                if sessionItems.count > 8 {
+                    infoRow("+\(sessionItems.count - 8) more (run kith status)")
+                }
+                addedTopSection = true
             }
-            if working.count > 8 { note("\(working.count - 8) more tasks: kith status --offline") }
+
             let queued = coordination["queued"] as? [[String: Any]] ?? []
+            let using = coordination["using"] as? [[String: Any]] ?? []
+            let hasSubmenus = !queued.isEmpty || !using.isEmpty || !worktrees.isEmpty || !linkedContracts.isEmpty || !contractWarnings.isEmpty
+
+            if addedTopSection && hasSubmenus {
+                menu.addItem(NSMenuItem.separator())
+            }
+
             if !queued.isEmpty {
-                let detail = section("Queued tasks (\(queued.count))")
+                let sub = submenuItem("Queued tasks (\(queued.count))", icon: makeSymbolIcon("checklist"))
                 for row in queued.prefix(12) {
                     let scopes = (row["scopes"] as? [String] ?? []).joined(separator: ", ")
-                    note("\(row["title"] ?? "Task") [p\(row["priority"] ?? 10)]" + (scopes.isEmpty ? "" : " — \(scopes)"), in: detail)
+                    infoRow("\(row["title"] ?? "Task")\(scopes.isEmpty ? "" : " (\(scopes))")", in: sub)
                 }
             }
-            let waiting = coordination["waiting"] as? [[String: Any]] ?? []
-            for row in waiting.prefix(6) {
-                note("Waiting: \(row["agentId"] ?? "Agent") → \(row["resource"] ?? "resource") (held by \(row["holder"] ?? "not recorded"))")
-            }
-            let using = coordination["using"] as? [[String: Any]] ?? []
+
             if !using.isEmpty {
-                let detail = section("Shared resources (\(using.count))")
-                for row in using.prefix(12) { note("\(row["agentId"] ?? "Agent"): \(row["resource"] ?? "resource") — \(row["detail"] ?? "Reserved")", in: detail) }
+                let sub = submenuItem("Shared resources (\(using.count))", icon: makeSymbolIcon("network"))
+                for row in using.prefix(12) {
+                    infoRow("\(row["agentId"] ?? "Agent"): \(row["resource"] ?? "resource") (\(row["detail"] ?? "Reserved"))", in: sub)
+                }
+            }
+
+            if !worktrees.isEmpty {
+                let sub = submenuItem("Checkouts (\(worktrees.count))", icon: makeSymbolIcon("arrow.triangle.branch"))
+                for row in worktrees.prefix(25) {
+                    checkoutRow(row, in: sub)
+                }
+            }
+
+            if !linkedContracts.isEmpty || !contractWarnings.isEmpty {
+                let sub = submenuItem("Linked contracts (\(linkedContracts.count))", icon: makeSymbolIcon("link"))
+                for warning in contractWarnings.prefix(6) { infoRow(warning, in: sub) }
+                for row in linkedContracts.prefix(8) {
+                    let alias = row["alias"] as? String ?? "@contract"
+                    let repo = row["sourceRepoName"] as? String ?? "repo"
+                    let file = row["filePath"] as? String ?? "file"
+                    infoRow("\(alias) -> \(repo)/\(file)", in: sub)
+                }
             }
         }
-        if !collisions.isEmpty {
-            menu.addItem(NSMenuItem.separator())
-            let detail = section("Review before integration: \(collisions.count) shared files")
-            note("Different or unverified copies; a merge conflict is not established.", in: detail)
-            for row in collisions.prefix(12) {
-                note(row["filePath"] as? String ?? "Path unavailable", in: detail)
-                for peer in row["repos"] as? [String] ?? [] { note("  " + peer, in: detail) }
-            }
-            if collisions.count > 12 { note("More: kith watch --once", in: detail) }
-        }
-        let saved = worktrees.filter { $0["activity"] as? String == "retained" }
-        if !saved.isEmpty {
-            let detail = section("Saved work (\(saved.count) checkouts)")
-            note("Kept for inspection; saved does not mean safe to delete.", in: detail)
-            for row in saved.prefix(20) { checkout(row, in: detail) }
-            if saved.count > 20 { note("More: kith status --offline", in: detail) }
-        }
-        if !linkedContracts.isEmpty || !contractWarnings.isEmpty {
-            let detail = section("Linked cross-repo contracts (\(linkedContracts.count))")
-            for warning in contractWarnings.prefix(8) { note(warning, in: detail) }
-            for row in linkedContracts.prefix(8) {
-                let alias = row["alias"] as? String ?? "@contract"
-                let repo = row["sourceRepoName"] as? String ?? "repo"
-                let file = row["filePath"] as? String ?? "file"
-                let locked = row["lockedByAgent"] as? String
-                let dirty = row["dirtyInCheckout"] as? Bool == true
-                let status = row["ownershipAvailable"] as? Bool != true ? " [ownership unavailable]" : (locked != nil ? " [locked by \(locked!)]" : (dirty ? " [dirty]" : ""))
-                note("\(alias) → \(repo)/\(file)\(status)", in: detail)
-            }
-        }
-        let detail = section("All checkouts (\(worktrees.count))")
-        for row in worktrees.prefix(30) { checkout(row, in: detail) }
-        if worktrees.count > 30 { note("More: kith watch --once", in: detail) }
+
         menu.addItem(NSMenuItem.separator())
-        let wsMenu = section("Switch Workspace")
+
+        let wsMenu = submenuItem("Workspaces", icon: makeSymbolIcon("folder.badge.gearshape"))
         for ws in recentWorkspaces where FileManager.default.fileExists(atPath: ws) {
-            let label = "\(URL(fileURLWithPath: ws).lastPathComponent) (\(ws))"
-            let item = NSMenuItem(title: radarLabel(label), action: #selector(switchWorkspaceClicked(_:)), keyEquivalent: "")
-            item.target = self; item.representedObject = ws
+            let name = URL(fileURLWithPath: ws).lastPathComponent
+            let item = actionItem(name, action: #selector(switchWorkspaceClicked(_:)), object: ws, in: wsMenu)
+            item.toolTip = ws
             item.state = (ws == watchDir) ? .on : .off
-            wsMenu.addItem(item)
         }
         wsMenu.addItem(NSMenuItem.separator())
-        let chooseWs = NSMenuItem(title: "Choose Folder…", action: #selector(chooseWorkspaceClicked), keyEquivalent: "")
-        chooseWs.target = self; wsMenu.addItem(chooseWs)
-        let refresh = NSMenuItem(title: "Refresh", action: #selector(scanNowClicked), keyEquivalent: "r")
-        refresh.target = self; menu.addItem(refresh)
-        let quit = NSMenuItem(title: "Quit Kith", action: #selector(quitClicked), keyEquivalent: "q")
-        quit.target = self; menu.addItem(quit)
+        _ = actionItem("Choose Folder...", action: #selector(chooseWorkspaceClicked), icon: makeSymbolIcon("folder.badge.plus"), in: wsMenu)
+
+        menu.addItem(NSMenuItem.separator())
+        _ = actionItem("Open Status in Terminal", action: #selector(openStatusInTerminalClicked), icon: makeSymbolIcon("terminal"))
+        _ = actionItem("Open in Cursor", action: #selector(openInCursorClicked(_:)), icon: makeSymbolIcon("macwindow"), object: watchDir)
+        if available {
+            _ = actionItem("Run Doctor", action: #selector(runDoctorInTerminalClicked), icon: makeSymbolIcon("stethoscope"))
+        }
+
+        menu.addItem(NSMenuItem.separator())
+        _ = actionItem("Refresh", action: #selector(scanNowClicked), key: "r")
+        _ = actionItem("Quit Kith", action: #selector(quitClicked), key: "q")
+
         statusItem.menu = menu
+    }
+
+    private func runInTerminal(_ command: String) {
+        let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        let script = """
+        tell application "Terminal"
+            activate
+            do script "\(escaped)"
+        end tell
+        """
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", script]
+        try? proc.run()
+    }
+
+    private func shellQuote(_ value: String) -> String {
+        return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    @objc func openStatusInTerminalClicked() {
+        runInTerminal("cd \(shellQuote(watchDir)) && \(shellQuote(kithCliPath)) \(shellQuote(kithScriptPath)) status --human")
+    }
+
+    @objc func runDoctorInTerminalClicked() {
+        runInTerminal("cd \(shellQuote(watchDir)) && \(shellQuote(kithCliPath)) \(shellQuote(kithScriptPath)) doctor --human")
+    }
+
+    @objc func runRepairInTerminalClicked() {
+        runInTerminal("cd \(shellQuote(watchDir)) && \(shellQuote(kithCliPath)) \(shellQuote(kithScriptPath)) repair --dry-run --human")
+    }
+
+    @objc func openInTerminalClicked(_ sender: NSMenuItem) {
+        guard let target = sender.representedObject as? String else { return }
+        runInTerminal("cd \(shellQuote(target))")
+    }
+
+    @objc func openInCursorClicked(_ sender: NSMenuItem) {
+        let target = (sender.representedObject as? String) ?? watchDir
+        let cursorCli = "/Applications/Cursor.app/Contents/Resources/app/bin/cursor"
+        if FileManager.default.isExecutableFile(atPath: cursorCli) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: cursorCli)
+            proc.arguments = [target]
+            try? proc.run()
+            return
+        }
+        let openProc = Process()
+        openProc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
+        openProc.arguments = ["-a", "Cursor", target]
+        try? openProc.run()
     }
 
     @objc func switchWorkspaceClicked(_ sender: NSMenuItem) {
@@ -262,32 +675,19 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
     func selectWorkspace(_ path: String) {
         selection.select(path)
         registerWorkspace(watchDir)
-        scanAvailable = false; ownershipAvailable = false
-        coordination = [:]; worktrees = []; linkedContracts = []; contractWarnings = []
-        statusItem.button?.title = "⚪ Kith"
+        hasPolled = false
+        scanAvailable = false
+        consecutivePollFailures = 0
+        lastPollError = nil
+        ownershipAvailable = false
+        coordination = [:]
+        worktrees = []
+        linkedContracts = []
+        contractWarnings = []
+        scanErrors = []
+        updateStatusButton()
         buildMenu(collisions: [], recentEdits: [], repos: [])
         pollRadar()
-    }
-
-    @objc func copyPromptClicked(_ sender: NSMenuItem) {
-        guard let values = sender.representedObject as? [String], values.count == 2 else { return }
-        DispatchQueue.global(qos: .userInitiated).async {
-            do {
-                let output = try runOutput(executable: self.kithCliPath, arguments: [self.kithScriptPath, "prompt", values[1], "--repo", values[0], "--raw"])
-                guard let prompt = String(data: output, encoding: .utf8), !prompt.isEmpty else { throw RadarError.invalid }
-                DispatchQueue.main.async {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(prompt, forType: .string)
-                }
-            } catch {
-                DispatchQueue.main.async {
-                    let alert = NSAlert()
-                    alert.messageText = "Could not prepare task prompt"
-                    alert.informativeText = "Choose an available Git checkout and try again. Existing work is unchanged."
-                    alert.runModal()
-                }
-            }
-        }
     }
 
     @objc func copyTextClicked(_ sender: NSMenuItem) {
@@ -311,7 +711,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate {
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory) // Accessory means menu bar only, no Dock icon!
+app.setActivationPolicy(.accessory)
 let delegate = KithMenuBarApp()
 app.delegate = delegate
 app.run()

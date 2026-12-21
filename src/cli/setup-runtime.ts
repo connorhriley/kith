@@ -5,35 +5,28 @@ import {KITH_VERSION} from '../version.js';
 import {physicalPath} from '../core/repository.js';
 import {installedCliPath} from './runtime.js';
 
-/** CLI bundle plus the chunks it imports, and the supervised worker it forks. */
-function bundledRuntimeFiles(cli: string, dist: string): Map<string, Buffer> {
-  const packageRoot = path.resolve(dist, '..');
-  const payload = new Map<string, Buffer>();
-  const queue = [cli, path.join(dist, 'command-worker.js')];
-  const seen = new Set<string>();
-  while (queue.length) {
-    const resolved = path.resolve(queue.pop()!);
-    if (seen.has(resolved)) continue;
-    seen.add(resolved);
-    const bytes = fs.readFileSync(resolved);
-    const rel = path.relative(packageRoot, resolved).split(path.sep).join('/');
-    if (!rel.startsWith('dist/') || rel.includes('..')) throw new Error(`Refusing to retain a runtime file outside dist: ${rel}`);
-    payload.set(rel, bytes);
-    for (const match of bytes.toString('utf8').matchAll(/(?:from|import)\s*\(?\s*['"](\.[^'"]+)['"]/g)) {
-      const spec = match[1];
-      if (!spec) continue;
-      const next = path.resolve(path.dirname(resolved), spec.endsWith('.js') ? spec : `${spec}.js`);
-      queue.push(next);
+function collectRuntimeJs(baseDir: string, currentDir = baseDir, out: string[] = []): string[] {
+  for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
+    const full = path.join(currentDir, entry.name);
+    if (entry.isDirectory()) {
+      collectRuntimeJs(baseDir, full, out);
+    } else if (entry.isFile() && entry.name.endsWith('.js')) {
+      out.push(path.relative(baseDir, full).split(path.sep).join('/'));
     }
   }
-  return payload;
+  return out;
 }
 
 /** Content-addressed, atomic copy of the bundled runtime. Never replace a running installation. */
 export function setupRuntime(home: string, dryRun = false): string {
   const cli = installedCliPath(), dist = path.resolve(path.dirname(cli), '..');
   const root = path.resolve(dist, '..');
-  const payload = bundledRuntimeFiles(cli, dist);
+  const payload = new Map<string, Buffer>();
+  for (const rel of collectRuntimeJs(dist).sort()) {
+    payload.set(`dist/${rel}`, fs.readFileSync(path.join(dist, rel)));
+  }
+  if (!payload.has('dist/cli/index.js')) payload.set('dist/cli/index.js', fs.readFileSync(cli));
+  if (!payload.has('dist/command-worker.js')) payload.set('dist/command-worker.js', fs.readFileSync(path.join(dist, 'command-worker.js')));
   payload.set('package.json', Buffer.from(JSON.stringify({name: 'kith-coord', version: KITH_VERSION, type: 'module'})));
   for (const name of ['bin/kith-menubar', 'LICENSE', 'dist/THIRD_PARTY_NOTICES.txt']) {
     const file = path.join(root, name);

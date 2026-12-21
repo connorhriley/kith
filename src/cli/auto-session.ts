@@ -13,14 +13,6 @@ import { isWithin, physicalPath, type RepositoryLayout } from '../core/repositor
 
 /** How long a presence row is kept after that session's own last hook. This is not a coordination lease. */
 const PRESENCE_TTL_MS = 12 * 60 * 60 * 1000;
-
-/**
- * Lease written by a session's own hook. One real hook covers the idle window (20 minutes
- * by default), not twelve hours. Another session's command does not call this.
- */
-export function autoSessionLeaseMs(): number {
-  return idleSessionThresholdMs();
-}
 const require = createRequire(import.meta.url);
 
 function openSqlite(filePath: string): SqliteDatabaseSync {
@@ -105,6 +97,39 @@ export function presenceDbPath(home?: string): string {
   return path.join(resolveHomeDir(home), '.local/share/kith/presence.db');
 }
 
+/**
+ * Optional child scope for subagent fan-out. When a hook payload (or KITH_AGENT_SCOPE)
+ * identifies a subagent/task scope, the session key becomes `client:session_id::scope`,
+ * giving each child its own agent identity, capability, presence row, and file leases,
+ * so two subagents editing the same file under one parent session conflict like any
+ * other pair of writers instead of sharing the parent's identity.
+ */
+export function extractHookScope(payload?: Record<string, any>): string | null {
+  const payloadAgentId =
+    typeof payload?.agent_id === 'string' &&
+    payload.agent_id.trim() &&
+    payload.agent_id.trim() !== (typeof payload?.session_id === 'string' ? payload.session_id.trim() : '')
+      ? payload.agent_id.trim()
+      : null;
+  const raw =
+    (typeof process.env.KITH_AGENT_SCOPE === 'string' && process.env.KITH_AGENT_SCOPE.trim()) ||
+    (typeof payload?.subagent_id === 'string' && payload.subagent_id.trim()) ||
+    (typeof payload?.agent_scope === 'string' && payload.agent_scope.trim()) ||
+    payloadAgentId ||
+    null;
+  if (!raw) return null;
+  // Readable slug plus a digest of the raw scope: sanitisation and truncation alone would let
+  // distinct scopes ('Sub One!', 'sub-one', a 60-char prefix-sharing id) collapse to one key.
+  const rawSlug = raw.trim().toLowerCase().replace(/[^a-z0-9._-]+/g, '-');
+  let start = 0;
+  let end = rawSlug.length;
+  while (start < end && rawSlug.charCodeAt(start) === 45) start++;
+  while (end > start && rawSlug.charCodeAt(end - 1) === 45) end--;
+  const slug = rawSlug.slice(start, end).slice(0, 32);
+  const digest = crypto.createHash('sha256').update(raw.trim()).digest('hex').slice(0, 8);
+  return `${slug || 'scope'}-${digest}`;
+}
+
 export function extractHookSessionKey(
   client: string | boolean | undefined,
   payload?: Record<string, any>
@@ -117,7 +142,37 @@ export function extractHookSessionKey(
       : null;
   if (!rawId || rawId.length > 200) return null;
   const prefix = typeof client === 'string' && /^[a-z0-9_-]{1,20}$/i.test(client) ? client.toLowerCase() : 'auto';
-  return `${prefix}:${rawId}`;
+  // '%' and '::' are escaped so an unscoped id can never contain the '::' scope marker:
+  // 'sess::a' and (session 'sess', scope 'a') must not alias the same agent.
+  const safeRawId = rawId.replace(/%/g, '%25').replace(/::/g, '%3A%3A');
+  const scope = extractHookScope(payload);
+  if (!scope) {
+    const key = `${prefix}:${safeRawId}`;
+    if (key.length <= 200) return key;
+    return `${prefix}:${crypto.createHash('sha256').update(safeRawId).digest('hex').slice(0, 24)}`;
+  }
+  let scopedId = safeRawId;
+  if (`${prefix}:${scopedId}::${scope}`.length > 200) {
+    scopedId = crypto.createHash('sha256').update(safeRawId).digest('hex').slice(0, 24);
+  }
+  return `${prefix}:${scopedId}::${scope}`;
+}
+
+/** Scoped children are ephemeral: they get the short default lease, not the idle-window lease. */
+export function isScopedSessionKey(sessionKey: string): boolean {
+  return sessionKey.includes('::');
+}
+
+/**
+ * Lease written by a session's own hook. Scoped subagents get the short default lease (5 minutes);
+ * unscoped sessions cover the idle window (20 minutes by default), not twelve hours.
+ * Another session's command does not call this.
+ */
+export function autoSessionLeaseMs(sessionKey?: string): number {
+  if (sessionKey && isScopedSessionKey(sessionKey)) {
+    return FencingAndAgentManager.DEFAULT_LEASE_MS;
+  }
+  return idleSessionThresholdMs();
 }
 
 function existingParentDir(targetPath: string): string | null {
@@ -185,6 +240,65 @@ export function resolveHookStartDir(
   return baseCwd;
 }
 
+interface ProcessEntry {
+  ppid: number;
+  comm: string;
+}
+
+let cachedProcTable: { at: number; map: Map<number, ProcessEntry> } | null = null;
+const PROC_TABLE_TTL_MS = 1500;
+
+function readLinuxProcEntry(pid: number): ProcessEntry | null {
+  try {
+    const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+    const open = stat.indexOf('(');
+    const close = stat.lastIndexOf(')');
+    if (open < 0 || close <= open) return null;
+    const comm = stat.slice(open + 1, close);
+    const fields = stat.slice(close + 2).trim().split(/\s+/);
+    const ppid = Number(fields[1]);
+    return Number.isSafeInteger(ppid) ? { ppid, comm } : null;
+  } catch {
+    return null;
+  }
+}
+
+function readPosixProcTable(force = false): Map<number, ProcessEntry> {
+  const now = Date.now();
+  if (!force && cachedProcTable && now - cachedProcTable.at < PROC_TABLE_TTL_MS) {
+    return cachedProcTable.map;
+  }
+  const map = new Map<number, ProcessEntry>();
+  try {
+    const out = execFileSync('ps', ['-eo', 'pid=,ppid=,comm='], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 1500,
+    });
+    for (const rawLine of out.split('\n')) {
+      const match = /^\s*(\d+)\s+(\d+)\s+(.+)$/.exec(rawLine);
+      if (!match) continue;
+      const pid = Number(match[1]);
+      const ppid = Number(match[2]);
+      if (Number.isSafeInteger(pid) && Number.isSafeInteger(ppid)) {
+        map.set(pid, { ppid, comm: match[3].trim() });
+      }
+    }
+  } catch { /* process inspection unavailable */ }
+  cachedProcTable = { at: now, map };
+  return map;
+}
+
+function readProcessEntry(pid: number): ProcessEntry | null {
+  if (process.platform === 'win32' || !Number.isSafeInteger(pid) || pid <= 0) return null;
+  if (process.platform === 'linux') return readLinuxProcEntry(pid);
+  const table = readPosixProcTable(false);
+  const found = table.get(pid);
+  if (found) return found;
+  // Refresh once on miss in case a child process spawned since the last snapshot.
+  return readPosixProcTable(true).get(pid) ?? null;
+}
+
 /**
  * Hooks are often spawned inside transient `/bin/sh -c` subshells that exit as soon as the
  * hook finishes. Walk past shell wrappers on POSIX so fencing binds to the persistent host PID.
@@ -195,22 +309,12 @@ export function resolvePersistentOwnerPid(startPid = process.ppid || process.pid
   }
   let current = startPid;
   for (let hop = 0; hop < 4; hop++) {
-    try {
-      const line = execFileSync('ps', ['-o', 'ppid=,comm=', '-p', String(current)], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 1000,
-      }).trim();
-      const match = /^(\d+)\s+(.+)$/.exec(line);
-      if (!match) break;
-      const parentPid = Number(match[1]);
-      const base = path.basename(match[2].trim()).replace(/^-/, '').toLowerCase();
-      if (!['sh', 'dash', 'bash', 'zsh', 'ash', 'ksh'].includes(base)) break;
-      if (!Number.isSafeInteger(parentPid) || parentPid <= 1) break;
-      current = parentPid;
-    } catch {
-      break;
-    }
+    const entry = readProcessEntry(current);
+    if (!entry) break;
+    const base = path.basename(entry.comm).replace(/^-/, '').toLowerCase();
+    if (!['sh', 'dash', 'bash', 'zsh', 'ash', 'ksh'].includes(base)) break;
+    if (!Number.isSafeInteger(entry.ppid) || entry.ppid <= 1) break;
+    current = entry.ppid;
   }
   return current > 0 ? current : process.pid;
 }
@@ -286,20 +390,23 @@ function pruneDeadPresence(db: SqliteDatabaseSync, now: number): void {
     if (!isPidAlive(row.pid)) {
       db.prepare('DELETE FROM presence WHERE session_key = ?').run(row.session_key);
       db.prepare('DELETE FROM capabilities WHERE session_key = ?').run(row.session_key);
-    } else if (row.last_seen_at < now - PRESENCE_TTL_MS) {
-      db.prepare('DELETE FROM presence WHERE repo_common_dir = ? AND session_key = ?').run(row.repo_common_dir, row.session_key);
-      db.prepare('DELETE FROM capabilities WHERE repo_common_dir = ? AND session_key = ?').run(row.repo_common_dir, row.session_key);
+    } else {
+      const ttl = isScopedSessionKey(row.session_key) ? FencingAndAgentManager.DEFAULT_LEASE_MS : PRESENCE_TTL_MS;
+      if (row.last_seen_at < now - ttl) {
+        db.prepare('DELETE FROM presence WHERE repo_common_dir = ? AND session_key = ?').run(row.repo_common_dir, row.session_key);
+        db.prepare('DELETE FROM capabilities WHERE repo_common_dir = ? AND session_key = ?').run(row.repo_common_dir, row.session_key);
+      }
     }
   }
   db.prepare(`
     DELETE FROM capabilities
-    WHERE updated_at < ?
+    WHERE updated_at < CASE WHEN session_key LIKE '%::%' THEN ? ELSE ? END
       AND NOT EXISTS (
         SELECT 1 FROM presence p
         WHERE p.repo_common_dir = capabilities.repo_common_dir
           AND p.session_key = capabilities.session_key
       )
-  `).run(now - PRESENCE_TTL_MS);
+  `).run(now - FencingAndAgentManager.DEFAULT_LEASE_MS, now - PRESENCE_TTL_MS);
 }
 
 export function recordPresence(
@@ -407,16 +514,6 @@ export function listSessionPresence(home: string | undefined, sessionKey: string
   }) ?? [];
 }
 
-export function listAllLiveRepoRoots(home?: string): string[] {
-  const now = Date.now();
-  return withPresenceDb(home, false, (db) => {
-    pruneDeadPresence(db, now);
-    const rows = db.prepare('SELECT DISTINCT checkout_root FROM presence WHERE last_seen_at >= ?')
-      .all(now - PRESENCE_TTL_MS) as Array<{ checkout_root: string }>;
-    return rows.map(r => r.checkout_root).filter(root => fs.existsSync(root));
-  }) ?? [];
-}
-
 export function getAutoCapability(
   home: string | undefined,
   repoCommonDir: string,
@@ -443,6 +540,51 @@ export function clearPresenceAndCapability(
       db.prepare('DELETE FROM capabilities WHERE session_key = ?').run(sessionKey);
     }
   });
+}
+
+/**
+ * Scoped children (`client:session_id::scope`) share the parent session's checkout. Inherit the
+ * parent's worktree binding so file paths normalize identically for lock comparison; the child
+ * keeps its own agent row, session, and leases but never takes over the worktree registration.
+ */
+function scopedKeyBelongsToParent(childKey: string, parentKey: string): boolean {
+  if (!isScopedSessionKey(childKey)) return false;
+  if (childKey.startsWith(`${parentKey}::`)) return true;
+  const colon = parentKey.indexOf(':');
+  if (colon <= 0) return false;
+  const prefix = parentKey.slice(0, colon);
+  const rawParentId = parentKey.slice(colon + 1);
+  const hashed = `${prefix}:${crypto.createHash('sha256').update(rawParentId).digest('hex').slice(0, 24)}`;
+  return childKey.startsWith(`${hashed}::`);
+}
+
+function inheritScopedWorktree(
+  home: string | undefined,
+  engine: KithEngine,
+  repoCommonDir: string,
+  sessionKey: string,
+  childAgentId: string
+): void {
+  const cut = sessionKey.indexOf('::');
+  if (cut <= 0) return;
+  const directParentKey = sessionKey.slice(0, cut);
+  let parentCap = getAutoCapability(home, repoCommonDir, directParentKey);
+  if (!parentCap) {
+    // Handle long parent session IDs (160-200 chars) whose scoped child hashed the id portion.
+    const caps = loadCapMap(home, repoCommonDir);
+    for (const [key, cap] of caps) {
+      if (!isScopedSessionKey(key) && scopedKeyBelongsToParent(sessionKey, key)) {
+        parentCap = cap;
+        break;
+      }
+    }
+  }
+  if (!parentCap || parentCap.agentId === childAgentId) return;
+  const parent = engine.fencing.getAgent(parentCap.agentId);
+  const child = engine.fencing.getAgent(childAgentId);
+  if (!parent?.worktree_path || child?.worktree_path) return;
+  engine.coordDb.db.prepare('UPDATE agents SET worktree_path = ?, branch = ? WHERE id = ?')
+    .run(parent.worktree_path, parent.branch, childAgentId);
 }
 
 function deterministicAgentId(client: string, sessionKey: string): string {
@@ -505,19 +647,12 @@ export function ancestorChain(pid: number): Set<number> {
   if (process.platform === 'win32') return chain;
   let current = pid;
   for (let hop = 0; hop < 16; hop++) {
-    try {
-      const line = execFileSync('ps', ['-o', 'ppid=', '-p', String(current)], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        timeout: 500,
-      }).trim();
-      const parentPid = Number(line);
-      if (!Number.isSafeInteger(parentPid) || parentPid <= 1 || chain.has(parentPid)) break;
-      chain.add(parentPid);
-      current = parentPid;
-    } catch {
-      break;
-    }
+    const entry = readProcessEntry(current);
+    if (!entry) break;
+    const parentPid = entry.ppid;
+    if (!Number.isSafeInteger(parentPid) || parentPid <= 1 || chain.has(parentPid)) break;
+    chain.add(parentPid);
+    current = parentPid;
   }
   return chain;
 }
@@ -541,7 +676,7 @@ function resumeFresh(
   try {
     engine.fencing.resumeSession(cap.agentId, cap.sessionToken);
     // Heartbeat is this session's own activity. A peer sweep must not renew it.
-    if (renewLease) engine.fencing.heartbeat(cap.agentId, autoSessionLeaseMs());
+    if (renewLease) engine.fencing.heartbeat(cap.agentId, autoSessionLeaseMs(sessionKey));
     return { ...cap, newlyJoined: false };
   } catch { return null; }
 }
@@ -555,10 +690,11 @@ function registerOrResumeAgent(
 ): { agentId: string; sessionToken: string; newlyJoined: boolean } | null {
   const renewLease = options.renewLease !== false;
   const existingCap = existingCaps.get(params.sessionKey);
+  const leaseMs = autoSessionLeaseMs(params.sessionKey);
   if (existingCap) {
     try {
       engine.fencing.resumeSession(existingCap.agentId, existingCap.sessionToken);
-      if (renewLease) engine.fencing.heartbeat(existingCap.agentId, autoSessionLeaseMs());
+      if (renewLease) engine.fencing.heartbeat(existingCap.agentId, leaseMs);
       return { ...existingCap, newlyJoined: false };
     } catch {
       const current = engine.fencing.getAgent(existingCap.agentId);
@@ -586,13 +722,14 @@ function registerOrResumeAgent(
     id: agentId,
     client: params.client,
     pid: params.pid,
-    leaseDurationMs: autoSessionLeaseMs(),
+    leaseDurationMs: leaseMs,
+    ephemeral: isScopedSessionKey(params.sessionKey),
   });
   // A peer registered from someone else's hook keeps the peer's own last-seen time.
   if (!renewLease && options.activityAt != null) {
     const at = options.activityAt;
     engine.coordDb.db.prepare('UPDATE agents SET last_heartbeat_at=?, lease_expires_at=? WHERE id=?')
-      .run(at, at + autoSessionLeaseMs(), reg.agent.id);
+      .run(at, at + leaseMs, reg.agent.id);
   }
   saveCap(home, params.repoCommonDir, params.sessionKey, agentId, reg.sessionToken);
   return { agentId, sessionToken: reg.sessionToken, newlyJoined: true };
@@ -612,8 +749,11 @@ export function bindMcpSessionToAutoPresence(
   try {
     const ancestors = ancestorChain(params.mcpPid ?? process.pid);
     const peers = listRepoPresence(home, params.repoCommonDir).filter(p => ancestors.has(p.pid));
-    if (peers.length !== 1) return;
-    const match = peers[0];
+    // Scoped subagent rows share the parent's owner pid; only the unscoped parent session is a
+    // valid MCP bind target. Never hijack a scoped subagent's locks/capability onto the parent.
+    const unscoped = peers.filter(p => !isScopedSessionKey(p.sessionKey));
+    if (unscoped.length !== 1) return;
+    const match = unscoped[0];
     const caps = loadCapMap(home, params.repoCommonDir);
     const prevCap = caps.get(match.sessionKey);
     const autoId = deterministicAgentId(match.client, match.sessionKey);
@@ -661,6 +801,7 @@ export function promoteAutoSession(
   if (!self) {
     throw new AutoSessionConflictError(params.sessionKey);
   }
+  inheritScopedWorktree(home, engine, params.repoCommonDir, params.sessionKey, self.agentId);
 
   const now = Date.now();
   for (const peer of params.peers) {
@@ -681,6 +822,9 @@ export function promoteAutoSession(
         client: peer.client,
         pid: peer.pid,
       }, { renewLease: false, activityAt: peer.lastSeenAt });
+      if (peerSession) {
+        inheritScopedWorktree(home, engine, params.repoCommonDir, peer.sessionKey, peerSession.agentId);
+      }
       if (peerSession && peer.touchedFiles.length) {
         engine.locks.acquireLocks({
           agentId: peerSession.agentId,
@@ -691,6 +835,8 @@ export function promoteAutoSession(
       }
     } catch { /* Best effort for sibling peers whose PID may not be inspectable. */ }
   }
+  // Re-check worktree inheritance in case the parent session was promoted from `params.peers`.
+  inheritScopedWorktree(home, engine, params.repoCommonDir, params.sessionKey, self.agentId);
 
   const selfPresence = params.peers.find(p => p.sessionKey === params.sessionKey);
   const earlierSelfFiles = (selfPresence?.touchedFiles ?? []).filter(f => f !== params.pendingFile);
@@ -734,10 +880,15 @@ export function clearAutoSession(
 ): { agentId: string | null; reclaimed: boolean; conflictsCleared: number } {
   let agentId: string | null = null;
   let idle = false;
+  let agentIdsToReclaim: string[] = [];
   if (params.target) {
     const caps = loadCapMap(home, params.repoCommonDir);
+    const presenceRows = listRepoPresence(home, params.repoCommonDir);
     const bySession = caps.get(params.target);
-    agentId = bySession?.agentId ?? (engine.fencing.getAgent(params.target) ? params.target : null);
+    const byPresence = presenceRows.find(p => p.sessionKey === params.target);
+    agentId = bySession?.agentId
+      ?? byPresence?.agentId
+      ?? (engine.fencing.getAgent(params.target) ? params.target : null);
     if (!agentId) {
       const m = /^([a-z0-9_-]+):/i.exec(params.target);
       if (m) agentId = deterministicAgentId(m[1], params.target);
@@ -751,27 +902,53 @@ export function clearAutoSession(
       const refusal = engine.fencing.sessionClearRefusal(targetBefore);
       if (refusal) throw new SessionClearError(refusal);
     }
-    clearPresenceAndCapability(home, params.target, params.repoCommonDir);
+    // Resolve canonical parent session key(s) whether the user passed a session key OR an agent id.
+    const matchedKeys = new Set<string>([params.target]);
     for (const [key, cap] of caps) {
-      if (key === params.target || cap.agentId === agentId) clearPresenceAndCapability(home, key, params.repoCommonDir);
+      if (key === params.target || (agentId && cap.agentId === agentId)) matchedKeys.add(key);
+    }
+    for (const row of presenceRows) {
+      if (row.sessionKey === params.target || (agentId && row.agentId === agentId)) matchedKeys.add(row.sessionKey);
+    }
+    const familyKeys = new Set<string>(matchedKeys);
+    const familyAgentIds = new Set<string>(agentId ? [agentId] : []);
+    for (const [key, cap] of caps) {
+      if (familyKeys.has(key) || [...matchedKeys].some(parent => scopedKeyBelongsToParent(key, parent))) {
+        familyKeys.add(key);
+        familyAgentIds.add(cap.agentId);
+      }
+    }
+    for (const row of presenceRows) {
+      if (familyKeys.has(row.sessionKey) || [...matchedKeys].some(parent => scopedKeyBelongsToParent(row.sessionKey, parent))) {
+        familyKeys.add(row.sessionKey);
+        familyAgentIds.add(row.agentId);
+      }
+    }
+    for (const key of familyKeys) {
+      clearPresenceAndCapability(home, key, params.repoCommonDir);
+    }
+    agentIdsToReclaim = [...familyAgentIds];
+  }
+
+  let conflictsCleared = 0;
+  if (!params.target || params.conflictsOnly) {
+    conflictsCleared = engine.fencing.clearConflicts(undefined);
+  } else if (agentIdsToReclaim.length) {
+    for (const id of agentIdsToReclaim) {
+      conflictsCleared += engine.fencing.clearConflicts(id);
     }
   }
-  const scope = params.conflictsOnly || !agentId ? undefined : agentId;
-  const before = (scope
-    ? engine.coordDb.db.prepare('SELECT COUNT(*) AS n FROM conflicts WHERE agent_a=? OR agent_b=?').get(scope, scope)
-    : engine.coordDb.db.prepare('SELECT COUNT(*) AS n FROM conflicts').get()) as { n: number };
   let reclaimed = false;
-  if (agentId && !params.conflictsOnly) {
-    reclaimed = engine.fencing.forceReclaimAgent(agentId, params.force ? 'forced_clear' : idle ? 'idle_session_reaped' : 'manual_clear');
+  if (!params.conflictsOnly && agentIdsToReclaim.length) {
+    const reason = params.force ? 'forced_clear' : idle ? 'idle_session_reaped' : 'manual_clear';
+    reclaimed = agentIdsToReclaim.map(id => engine.fencing.forceReclaimAgent(id, reason)).some(Boolean);
+    if (reclaimed && agentId) {
+      engine.coordDb.logEvent(params.callerAgentId ?? null, 'session_reaped', {
+        target: agentId,
+        reason: params.force ? 'forced' : idle ? 'idle' : 'manual',
+        caller: params.callerAgentId ?? null,
+      });
+    }
   }
-  if (reclaimed && agentId) {
-    engine.coordDb.logEvent(params.callerAgentId ?? null, 'session_reaped', {
-      target: agentId,
-      reason: params.force ? 'forced' : idle ? 'idle' : 'manual',
-      caller: params.callerAgentId ?? null,
-    });
-  }
-  engine.fencing.clearConflicts(scope);
-  const conflictsCleared = Number(before.n);
   return { agentId, reclaimed, conflictsCleared };
 }

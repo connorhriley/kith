@@ -13,6 +13,7 @@ export default defineConfig({
   sourcemap: true,
   // The MCP server is a separate chunk so `kith hook` does not evaluate it.
   splitting: true,
+  minify: true,
   // The setup command retains this exact runtime outside transient npx caches.
   noExternal: [/.*/],
   banner: { js: "import { createRequire as __kithRequire } from 'node:module'; const require = __kithRequire(import.meta.url);" },

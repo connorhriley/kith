@@ -2,30 +2,8 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { KITH_VERSION } from '../version.js';
-
-import { formatBrief } from '../core/brief.js';
-import { buildSwarmPrompts, KithEngine } from '../core/engine.js';
-import { gcCoordination } from '../core/gc.js';
-import { parseWorkflowMode } from '../core/mode.js';
-import { readBrief, readCoordinationState, recoveryReport } from '../core/observation.js';
-import { discoverChildRepositories, discoverRepository, physicalPath } from '../core/repository.js';
-import { clearAutoSession, listRepoPresence, resolveHomeDir } from './auto-session.js';
-import { bootoutHostAutostart } from './autostart.js';
-import { runEngineCommand } from './coord-commands.js';
-import { repairCoordinationDatabase } from '../core/coord-wal.js';
-import { isCoordinationStateError } from '../core/state-error.js';
-import { doctorReport } from './doctor.js';
 import { helpTopic, interruptible, parseFlags, printCommandHelp, printHelp } from './flags.js';
-import { formatDoctorHuman, formatGcHuman, formatInstallHuman, formatRepairHuman, formatStatusHuman, formatWorkspaceStatusHuman, shouldUseHumanOutput } from './format.js';
-import { handleHookCommand } from './hook-commands.js';
-import { enforcementMode } from './hook-handler.js';
-import { INTEGRATIONS, Integration, initializeKithRepository } from './init.js';
-import { installKith } from './install.js';
-import { startRadar } from './radar.js';
-import { runWithKith } from './run.js';
-import { installedCliPath } from './runtime.js';
-import { uninstallKith } from './setup-ledger.js';
-import { runWatchCommand } from './watch-command.js';
+import { isCoordinationStateError } from '../core/state-error.js';
 import { sweepStaleKithTempDirsOnce } from '../core/temp-dirs.js';
 
 function suppressSqliteExperimentalWarning(): void {
@@ -43,6 +21,7 @@ async function runLegacySetupCommand(
   targetDir: string,
   flags: Record<string, string | boolean>
 ): Promise<void> {
+  const { installKith } = await import('./install.js');
   const report = await installKith({
     targetDir,
     dryRun: Boolean(flags['dry-run']),
@@ -52,7 +31,7 @@ async function runLegacySetupCommand(
     project: true,
     strictRadar: true,
   });
-  console.log(`\n✨ Kith Auto-Detect & Setup for ${report.targetDir}\n`);
+  console.log(`\nKith setup for ${report.targetDir}\n`);
   for (const r of report.clients) {
     const statusIcon = r.configured ? '✓' : r.found ? '!' : '✗';
     console.log(`  ${statusIcon} ${r.clientName.padEnd(24)} -> ${r.notes}`);
@@ -81,13 +60,6 @@ async function main(): Promise<void> {
   const { positional, flags, passthroughCmd } = parseFlags(process.argv.slice(2));
   const cmd = positional[0] ?? (!flags.help && !flags.version && !flags.json && (process.stdout.isTTY || Boolean(flags.human) || Boolean(flags.watch)) ? 'overview' : 'help');
   const subCmd = positional[1];
-  const targetFromPositional = (['init', 'setup', 'install', 'gc', 'watch', 'menubar', 'bar', 'tray', 'doctor', 'recover', 'repair'].includes(cmd) && positional[1])
-    ? path.resolve(positional[1])
-    : undefined;
-  const repoRoot = typeof flags.repo === 'string'
-    ? path.resolve(flags.repo)
-    : (targetFromPositional ?? (cmd === 'mcp' ? process.env.CLAUDE_PROJECT_DIR : undefined) ?? process.cwd());
-
   if (flags.version && !flags.help) { console.log(KITH_VERSION); return; }
   if (flags.help || cmd === 'help') {
     const topic = helpTopic(positional);
@@ -97,9 +69,63 @@ async function main(): Promise<void> {
   }
   if (cmd === 'version') { console.log(KITH_VERSION); return; }
 
+  // Ultra-fast pass-through for disabled or non-participating hooks: never loads SQLite, Git, or MCP chunks.
+  const hooksDisabled = /^(off|0|false|disabled)$/i.test(process.env.KITH_HOOKS?.trim() ?? '');
+  if (
+    cmd === 'hook' &&
+    subCmd &&
+    ['pre', 'post', 'stop', 'session-start', 'pre-commit'].includes(subCmd) &&
+    (hooksDisabled || (
+      ['pre', 'post', 'stop'].includes(subCmd) &&
+      !flags.auto &&
+      !flags['require-session'] &&
+      !process.env.KITH_REQUIRE_SESSION &&
+      !flags.agent &&
+      !flags['session-token'] &&
+      !process.env.KITH_AGENT_ID &&
+      !process.env.KITH_SESSION_TOKEN
+    ))
+  ) {
+    if (flags.client === 'cursor') {
+      console.log(JSON.stringify(
+        subCmd === 'pre' ? { permission: 'allow' }
+          : (subCmd === 'post' || subCmd === 'session-start') ? { additional_context: '' }
+            : {}
+      ));
+    }
+    process.exitCode = 0;
+    return;
+  }
+
+  const targetFromPositional = (['init', 'setup', 'install', 'gc', 'watch', 'menubar', 'bar', 'tray', 'doctor', 'recover', 'repair', 'audit', 'events'].includes(cmd) && positional[1])
+    ? path.resolve(positional[1])
+    : undefined;
+  const repoRoot = typeof flags.repo === 'string'
+    ? path.resolve(flags.repo)
+    : (targetFromPositional ?? (cmd === 'mcp' ? process.env.CLAUDE_PROJECT_DIR : undefined) ?? process.cwd());
+
+  if (cmd === 'hook') {
+    const { handleHookCommand } = await import('./hook-commands.js');
+    handleHookCommand({ subCmd, flags, repoRoot });
+    return;
+  }
+
+  if (cmd === 'mcp') {
+    const { runKithMcpStdioServer } = await import('../mcp/server.js');
+    const compact = flags.compact ? true : flags.full ? false : undefined;
+    await runKithMcpStdioServer(repoRoot, typeof flags.repo === 'string', { compact });
+    return;
+  }
+
   if (cmd === 'init') {
+    const [{ INTEGRATIONS, initializeKithRepository }, { enforcementMode }, { parseWorkflowMode }, { readCoordinationState }] = await Promise.all([
+      import('./init.js'),
+      import('./hook-handler.js'),
+      import('../core/mode.js'),
+      import('../core/observation.js'),
+    ]);
     const integrations = typeof flags.only === 'string' ? flags.only.split(',') : undefined;
-    if (integrations?.some((name) => !INTEGRATIONS.includes(name as Integration))) {
+    if (integrations?.some((name) => !(INTEGRATIONS as readonly string[]).includes(name))) {
       throw new Error(`--only accepts: ${INTEGRATIONS.join(', ')}`);
     }
     let selectedMode = typeof flags.mode === 'string' ? parseWorkflowMode(flags.mode) : undefined;
@@ -122,20 +148,20 @@ async function main(): Promise<void> {
       refreshGuidance: Boolean(flags['refresh-guidance']),
       mode: selectedMode,
       mcpOnly: flags['mcp-only'] ? true : undefined,
-      integrations: integrations as Integration[] | undefined,
+      integrations: integrations as Array<(typeof INTEGRATIONS)[number]> | undefined,
     });
     console.log(JSON.stringify({ ok: true, ...report }, null, 2));
     return;
   }
 
-  if (cmd === 'mcp') {
-    const compact = flags.compact ? true : flags.full ? false : undefined;
-    const { runKithMcpStdioServer } = await import('../mcp/server.js');
-    await runKithMcpStdioServer(repoRoot, typeof flags.repo === 'string', { compact });
-    return;
-  }
 
   if (cmd === 'uninstall') {
+    const [{ resolveHomeDir }, { bootoutHostAutostart }, { uninstallKith }, { physicalPath }] = await Promise.all([
+      import('./auto-session.js'),
+      import('./autostart.js'),
+      import('./setup-ledger.js'),
+      import('../core/repository.js'),
+    ]);
     const dryRun = Boolean(flags['dry-run']);
     const home = resolveHomeDir();
     const scopeGlobal = Boolean(flags.global) || (!flags.repo && !positional[1] && physicalPath(repoRoot) !== home && fs.existsSync(path.join(home, '.coord/setup')));
@@ -158,6 +184,11 @@ async function main(): Promise<void> {
 
   // Read-only and session-free: runs for any shell, hook or agent, never creates or changes state, and never fails the caller.
   if (cmd === 'brief') {
+    const [{ formatBrief }, { readBrief }, { discoverChildRepositories, discoverRepository }] = await Promise.all([
+      import('../core/brief.js'),
+      import('../core/observation.js'),
+      import('../core/repository.js'),
+    ]);
     const scope = typeof flags.scope === 'string' ? flags.scope.split(',').map(glob => glob.trim()).filter(Boolean) : undefined;
     let rootLayout = null;
     try { rootLayout = discoverRepository(repoRoot); } catch { /* handled below */ }
@@ -192,7 +223,96 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (cmd === 'repair') {
+    if (flags['dry-run'] || flags.force) {
+      const [{ formatRepairHuman, repairCoordinationState }, { shouldUseHumanOutput }] = await Promise.all([
+        import('../core/repair.js'),
+        import('./format.js'),
+      ]);
+      const report = repairCoordinationState(repoRoot, {
+        dryRun: Boolean(flags['dry-run']),
+        force: Boolean(flags.force),
+      });
+      console.log(shouldUseHumanOutput(flags) ? formatRepairHuman(report) : JSON.stringify(report, null, 2));
+      process.exitCode = report.ok ? 0 : 1;
+      return;
+    }
+    const [{ repairCoordinationDatabase }, { formatRepairHuman, shouldUseHumanOutput }] = await Promise.all([
+      import('../core/coord-wal.js'),
+      import('./format.js'),
+    ]);
+    const report = repairCoordinationDatabase(repoRoot);
+    console.log(shouldUseHumanOutput(flags) ? formatRepairHuman(report) : JSON.stringify(report, null, 2));
+    process.exitCode = report.ok ? 0 : 1;
+    return;
+  }
+
+  // Read-only audit: replays recent Git history and the event stream; never creates or changes state.
+  if (cmd === 'audit') {
+    const { formatAuditHuman, runAudit } = await import('../core/audit.js');
+    const windowDays = typeof flags.days === 'string' ? Number(flags.days) : undefined;
+    const report = runAudit(repoRoot, { windowDays });
+    console.log(flags.json ? JSON.stringify(report, null, 2) : formatAuditHuman(report));
+    process.exitCode = report.ok ? 0 : 1;
+    return;
+  }
+
+  // Read-only event tail: the append-only coordination log (claims, denials, contracts, merges).
+  // Default shows the latest `limit` events; an explicit --since pages forward from that cursor.
+  if (cmd === 'events') {
+    let limit = 50;
+    if (flags.limit !== undefined) {
+      if (typeof flags.limit !== 'string' || !/^\d+$/.test(flags.limit) || Number(flags.limit) < 1) {
+        console.error('kith events: --limit must be a positive integer (1..500)');
+        process.exitCode = 2;
+        return;
+      }
+      limit = Math.min(Number(flags.limit), 500);
+    }
+    let since: number | undefined;
+    if (flags.since !== undefined) {
+      if (typeof flags.since !== 'string' || !/^\d+$/.test(flags.since)) {
+        console.error('kith events: --since must be a non-negative integer event id');
+        process.exitCode = 2;
+        return;
+      }
+      since = Number(flags.since);
+    }
+    const { readCoordinationEvents } = await import('../core/observation.js');
+    const typePrefix = typeof flags.type === 'string' && flags.type ? flags.type : undefined;
+    const snap = readCoordinationEvents(repoRoot, { since, limit, typePrefix });
+    if (!snap.ok) {
+      if (flags.json) {
+        console.log(JSON.stringify({ ok: false, state: snap.state, error: snap.error }, null, 2));
+      } else {
+        console.error(`Coordination event log unavailable: ${snap.error ?? 'unknown error'}`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+    const { events, nextSince } = snap;
+    if (flags.json) {
+      console.log(JSON.stringify({ ok: true, events, nextSince }, null, 2));
+    } else {
+      for (const e of events) {
+        let stamp = '??:??:??.???';
+        if (typeof e.timestamp === 'number' && Number.isFinite(e.timestamp)) {
+          try { stamp = new Date(e.timestamp).toISOString().slice(11, 23); } catch { /* invalid timestamp */ }
+        }
+        const payload = JSON.stringify(e.payload);
+        console.log(`${stamp} #${e.id} ${e.agent_id ?? '-'} ${e.event_type}${payload && payload !== '{}' ? ` ${payload.length > 200 ? payload.slice(0, 200) + '…' : payload}` : ''}`);
+      }
+      if (!events.length) console.log('No coordination events in range.');
+      else console.log(`${events.length} event(s); resume with --since ${nextSince}`);
+    }
+    return;
+  }
+
   if (cmd === 'install') {
+    const [{ installKith }, { formatInstallHuman, shouldUseHumanOutput }] = await Promise.all([
+      import('./install.js'),
+      import('./format.js'),
+    ]);
     const targetDir = positional[1] ? path.resolve(positional[1]) : (typeof flags.repo === 'string' ? path.resolve(flags.repo) : process.cwd());
     const report = await installKith({
       targetDir,
@@ -209,6 +329,11 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'gc') {
+    const [{ gcCoordination }, { discoverChildRepositories, discoverRepository }, { formatGcHuman, shouldUseHumanOutput }] = await Promise.all([
+      import('../core/gc.js'),
+      import('../core/repository.js'),
+      import('./format.js'),
+    ]);
     const staleDays = typeof flags['stale-days'] === 'string' ? Number(flags['stale-days']) : undefined;
     const layout = discoverRepository(repoRoot);
     if (!layout.commonGitDir && !flags.repo) {
@@ -237,6 +362,7 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'run') {
+    const { runWithKith } = await import('./run.js');
     const scopeGlobs = typeof flags.scope === 'string' ? flags.scope.split(',').map(s => s.trim()).filter(Boolean) : undefined;
     const command = passthroughCmd.length ? passthroughCmd : positional.slice(1);
     process.exitCode = await runWithKith({
@@ -254,75 +380,91 @@ async function main(): Promise<void> {
     return;
   }
 
-  const renderStatusText = (): { text: string; unavailable: boolean } => {
-    const state = readCoordinationState(repoRoot);
-    if (!state.repository.commonGitDir && !flags.repo) {
-      const children = discoverChildRepositories(repoRoot);
-      if (children.length > 0) {
-        const enrichedChildren = children.map((child) => {
-          const childState = readCoordinationState(child.checkoutRoot);
-          const peers = child.commonGitDir ? listRepoPresence(undefined, child.commonGitDir) : [];
-          return { state: { ...childState, ...(peers.length ? { presencePeers: peers } : {}) } };
-        });
-        return { text: formatWorkspaceStatusHuman(state.repository.root, enrichedChildren), unavailable: false };
-      }
-    }
-    const presencePeers = state.repository.commonGitDir ? listRepoPresence(undefined, state.repository.commonGitDir) : [];
-    return {
-      text: formatStatusHuman({ ...state, ...(presencePeers.length ? { presencePeers } : {}) }),
-      unavailable: state.state === 'unavailable',
-    };
-  };
-
-  if (cmd === 'overview' || (cmd === 'status' && flags.watch && shouldUseHumanOutput(flags))) {
-    if (flags.watch && shouldUseHumanOutput(flags)) {
-      await interruptible(async (signal) => {
-        while (!signal.aborted) {
-          const { text } = renderStatusText();
-          const stamp = new Date().toLocaleTimeString();
-          process.stdout.write(`\x1b[2J\x1b[H[${stamp}] kith status --watch (Ctrl-C to stop)\n\n${text}\n`);
-          await new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, 2000);
-            signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+  if (cmd === 'overview' || cmd === 'recover' || cmd === 'status') {
+    const [{ readCoordinationState, recoveryReport }, { discoverChildRepositories, discoverRepository }, { listRepoPresence }, { formatStatusHuman, formatWorkspaceStatusHuman, shouldUseHumanOutput }] = await Promise.all([
+      import('../core/observation.js'),
+      import('../core/repository.js'),
+      import('./auto-session.js'),
+      import('./format.js'),
+    ]);
+    const renderStatusText = (): { text: string; unavailable: boolean } => {
+      const state = readCoordinationState(repoRoot, { slim: true });
+      if (!state.repository.commonGitDir && !flags.repo) {
+        const children = discoverChildRepositories(repoRoot);
+        if (children.length > 0) {
+          const enrichedChildren = children.map((child) => {
+            const childState = readCoordinationState(child.checkoutRoot, { slim: true });
+            const peers = child.commonGitDir ? listRepoPresence(undefined, child.commonGitDir) : [];
+            return { state: { ...childState, ...(peers.length ? { presencePeers: peers } : {}) } };
           });
+          return { text: formatWorkspaceStatusHuman(state.repository.root, enrichedChildren), unavailable: false };
         }
-      });
+      }
+      const presencePeers = state.repository.commonGitDir ? listRepoPresence(undefined, state.repository.commonGitDir) : [];
+      return {
+        text: formatStatusHuman({ ...state, ...(presencePeers.length ? { presencePeers } : {}) }),
+        unavailable: state.state === 'unavailable',
+      };
+    };
+
+    if (cmd === 'overview' || (cmd === 'status' && flags.watch && shouldUseHumanOutput(flags))) {
+      if (flags.watch && shouldUseHumanOutput(flags)) {
+        await interruptible(async (signal) => {
+          while (!signal.aborted) {
+            const { text } = renderStatusText();
+            const stamp = new Date().toLocaleTimeString();
+            process.stdout.write(`\x1b[2J\x1b[H[${stamp}] kith status --watch (Ctrl-C to stop)\n\n${text}\n`);
+            await new Promise<void>((resolve) => {
+              const timer = setTimeout(resolve, 2000);
+              signal.addEventListener('abort', () => { clearTimeout(timer); resolve(); }, { once: true });
+            });
+          }
+        });
+        return;
+      }
+      const { text } = renderStatusText();
+      console.log(text);
+      console.log("\nRun 'kith help' for commands.");
       return;
     }
-    const { text } = renderStatusText();
-    console.log(text);
-    console.log("\nRun 'kith help' for commands.");
-    return;
+
+    if (cmd === 'recover' || (cmd === 'status' && (flags.offline || (!flags.live && !fs.existsSync(path.join(discoverRepository(repoRoot).coordDir, 'state.db')))))) {
+      if (cmd === 'status' && shouldUseHumanOutput(flags)) {
+        const { text } = renderStatusText();
+        console.log(text);
+        process.exitCode = 0;
+        return;
+      }
+      const state = cmd === 'recover'
+        ? recoveryReport(repoRoot)
+        : readCoordinationState(repoRoot, flags['coordination-only'] ? { coordinationOnly: true } : { slim: true });
+      const payload = cmd === 'status' && flags['coordination-only'] && state.repository.commonGitDir
+        ? (() => {
+            const peers = listRepoPresence(undefined, state.repository.commonGitDir);
+            return peers.length ? { ...state, presencePeers: peers } : state;
+          })()
+        : state;
+      console.log(JSON.stringify(payload, null, 2));
+      process.exitCode = state.state === 'unavailable' ? 1 : 0;
+      return;
+    }
   }
 
   if (cmd === 'doctor') {
+    const [{ doctorReport }, { resolveHomeDir }, { formatDoctorHuman, shouldUseHumanOutput }] = await Promise.all([
+      import('./doctor.js'),
+      import('./auto-session.js'),
+      import('./format.js'),
+    ]);
     const report = doctorReport(repoRoot, resolveHomeDir());
     console.log(shouldUseHumanOutput(flags) ? formatDoctorHuman(report) : JSON.stringify(report, null, 2));
     process.exitCode = report.ok ? 0 : 1;
     return;
   }
 
-  if (cmd === 'repair') {
-    const report = repairCoordinationDatabase(repoRoot);
-    console.log(shouldUseHumanOutput(flags) ? formatRepairHuman(report) : JSON.stringify(report, null, 2));
-    process.exitCode = report.ok ? 0 : 1;
-    return;
-  }
-
-  if (cmd === 'recover' || (cmd === 'status' && (flags.offline || (!flags.live && !fs.existsSync(path.join(discoverRepository(repoRoot).coordDir, 'state.db')))))) {
-    if (cmd === 'status' && shouldUseHumanOutput(flags)) {
-      const { text } = renderStatusText();
-      console.log(text);
-      process.exitCode = 0;
-      return;
-    }
-    const state = cmd === 'recover' ? recoveryReport(repoRoot) : readCoordinationState(repoRoot);
-    console.log(JSON.stringify(state, null, 2));
-    process.exitCode = state.state === 'unavailable' ? 1 : 0;
-    return;
-  }
 
   if (cmd === 'prompt') {
+    const { buildSwarmPrompts } = await import('../core/engine.js');
     const prompts = buildSwarmPrompts(repoRoot);
     const role = subCmd === 'architect' || subCmd === 'worker' ? subCmd : undefined;
     if (flags.raw && role) { console.log(prompts[role]); return; }
@@ -336,6 +478,10 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'menubar' || cmd === 'bar' || cmd === 'tray') {
+    const [{ startRadar }, { installedCliPath }] = await Promise.all([
+      import('./radar.js'),
+      import('./runtime.js'),
+    ]);
     const targetDir = positional[1] ? path.resolve(positional[1]) : repoRoot;
     if (process.platform !== 'darwin') throw new Error('The menu-bar view requires macOS. Use kith watch on this platform.');
     const state = await startRadar(targetDir, installedCliPath());
@@ -344,11 +490,17 @@ async function main(): Promise<void> {
   }
 
   if (cmd === 'watch' || cmd === 'monitor') {
+    const { runWatchCommand } = await import('./watch-command.js');
     await runWatchCommand({ targetDir: positional[1] ? path.resolve(positional[1]) : repoRoot, flags });
     return;
   }
 
   if (cmd === 'session' && subCmd === 'clear') {
+    const [{ discoverRepository }, { KithEngine }, { clearAutoSession, resolveHomeDir }] = await Promise.all([
+      import('../core/repository.js'),
+      import('../core/engine.js'),
+      import('./auto-session.js'),
+    ]);
     const layout = discoverRepository(repoRoot);
     if (!layout.commonGitDir || !fs.existsSync(path.join(layout.coordDir, 'state.db'))) throw new Error('No Kith state in this repository');
     const engine = new KithEngine(layout.checkoutRoot);
@@ -367,11 +519,7 @@ async function main(): Promise<void> {
     return;
   }
 
-  if (cmd === 'hook') {
-    handleHookCommand({ subCmd, flags, repoRoot });
-    return;
-  }
-
+  const { runEngineCommand } = await import('./coord-commands.js');
   await runEngineCommand({ cmd, subCmd, positional, flags, passthroughCmd, repoRoot });
 }
 

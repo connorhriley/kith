@@ -8,6 +8,7 @@ import { processLockIsStale } from './process-lock.js';
 import { redactSecrets, sessionSecrets } from './redact.js';
 import { cloneDirectoryIsolated } from './worktree-cow.js';
 import { CoordDatabase } from './db.js';
+import { AstAnalyzer } from './ast-analyzer.js';
 
 export interface MergeTrainEntry {
   id: string;
@@ -161,7 +162,8 @@ export class SpeculativeMergeTrain {
       }).trim();
       // Fail fast, before staging or verification: local edits elsewhere in the target are fine (a shared
       // checkout is normally dirty with other agents' work), but edits to files this merge changes are not.
-      this.requireNoTargetOverlap(this.pathsChangedBySource(sourceSha));
+      const changedFiles = this.pathsChangedBySource(sourceSha);
+      this.requireNoTargetOverlap(changedFiles);
       // Clean up any previous staging worktree
       this.cleanupStageWorktree(stageDir);
 
@@ -202,10 +204,23 @@ export class SpeculativeMergeTrain {
 
       const verifiedSha = this.gitHead(stageDir);
 
+      // Advisory contract delta: exported signatures that appeared, changed or disappeared
+      // relative to the merge base. Reported in diagnostics; verification still decides.
+      const contractNotes = this.contractDeltaNotes(changedFiles, stageDir, baseHead);
+      const contractSection = contractNotes.length
+        ? `Contract changes detected (advisory):\n${contractNotes.map(note => `  - ${note}`).join('\n')}`
+        : '';
+
       // 3. Run verification command inside the speculative staging tree if specified
-      let diagnostics = 'Speculative merge clean.';
+      let diagnostics = contractSection || 'Speculative merge clean.';
       if (params.verificationCmd) {
-        diagnostics = runVerificationCommand(params.verificationCmd, stageDir, sessionEnv, params.verificationTimeoutMs);
+        try {
+          const verifyOut = runVerificationCommand(params.verificationCmd, stageDir, sessionEnv, params.verificationTimeoutMs);
+          diagnostics = contractSection ? `${contractSection}\n\n${verifyOut}` : verifyOut;
+        } catch (err) {
+          const detail = err instanceof Error ? err.message : String(err);
+          throw new Error(contractSection ? `${detail}\n\n${contractSection}` : detail);
+        }
       }
 
       // 4. Advance the main repository to the verified speculative commit
@@ -290,6 +305,50 @@ export class SpeculativeMergeTrain {
         fs.unlinkSync(lockPath);
       }
     }
+  }
+
+  /**
+   * Compares exported symbol signatures between the merge base and the staged merge for each
+   * changed source file. Advisory only: dependents are looked up in `file_deps` when present.
+   */
+  private contractDeltaNotes(changedFiles: string[], stageDir: string, baseHead: string): string[] {
+    const notes: string[] = [];
+    const sourceFiles = changedFiles.filter(file => /\.(?:ts|tsx|js|jsx|mjs|cjs)$/.test(file));
+    for (const file of sourceFiles.slice(0, 50)) {
+      let merged: string | null = null;
+      try { merged = fs.readFileSync(path.join(stageDir, file), 'utf8'); } catch { /* deleted by the merge */ }
+      let base: string | null = null;
+      try {
+        base = execFileSync('git', ['show', `${baseHead}:${file}`], {
+          cwd: this.coordDb.repoRoot, encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'ignore'], maxBuffer: 4 * 1024 * 1024,
+        });
+      } catch { /* added by the merge, binary, or unreadable */ }
+      if (merged === null && base === null) continue;
+      if (merged !== null && base !== null && merged === base) continue;
+      const before = new Map((base !== null ? AstAnalyzer.extractExports(base) : []).map(s => [s.symbolName, s]));
+      const after = new Map((merged !== null ? AstAnalyzer.extractExports(merged) : []).map(s => [s.symbolName, s]));
+      const changes: string[] = [];
+      for (const [name, sym] of after) {
+        const prev = before.get(name);
+        if (!prev) changes.push(`+${name}`);
+        else if (prev.signature !== sym.signature || prev.kind !== sym.kind) changes.push(`~${name}`);
+      }
+      for (const name of before.keys()) if (!after.has(name)) changes.push(`-${name}`);
+      if (!changes.length) continue;
+      let dependents: string[] = [];
+      try {
+        dependents = (this.coordDb.db
+          .prepare('SELECT DISTINCT source_file FROM file_deps WHERE target_file = ? LIMIT 5')
+          .all(file) as Array<{ source_file: string }>).map(row => row.source_file);
+      } catch { /* Advisory lookup only. */ }
+      notes.push(`${file}: ${changes.slice(0, 8).join(', ')}${changes.length > 8 ? ` +${changes.length - 8} more` : ''}${dependents.length ? ` (imported by ${dependents.join(', ')})` : ''}`);
+      if (notes.length >= 10) {
+        notes.push('… more files with contract changes omitted');
+        break;
+      }
+    }
+    return notes;
   }
 
   private gitHead(cwd: string): string {

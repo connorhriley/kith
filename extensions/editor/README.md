@@ -1,4 +1,4 @@
-![Kith — Parallel agents. Shared direction.](banner.png)
+![Kith: Parallel agents. Shared direction.](banner.png)
 
 # Kith for VS Code and Cursor
 
@@ -24,6 +24,8 @@ The extension offers Kith through the editor's native MCP API. **Kith: MCP Tool 
 Tell the agent which repository contains the task. The same connection supports multiple repositories through Kith's `repository` argument; ownership stays scoped to each repository. Follow the returned worktree path and retain your normal verification and merge gates.
 
 The default view shows recorded tasks and claims, resource waits, integration failures with next steps, a saved-work count, and a read-only `Background hooks:` status summary. It says **Watching only** when no task has begun. Detailed checkout and path observations are available through **Kith: Show Coordination Details**; no files are cleaned up automatically.
+
+The **Kith** Activity Bar Webview sidebar (also opened by clicking **Kith** in the Status Bar) surfaces conflicts first, followed by human-labeled active and watching agents (`[C1] Claude`, `[X1] Codex`) ordered by session state (`Blocked`, `Ready for review`, `Working`, `Idle`) with clickable file/symbol claims, merge-train status, held resources, and open tasks. Inline actions run **Refresh**, **Collision & Churn Audit**, **Doctor**, storage health **Repair** / **Compact**, confirmed **GC**, and per-agent **Release Session**; when idle, it shows hook status and one-click setup. Explorer file badges (**Kith: Fleet Decorations**, `kith.fleetDecorations`, enabled by default) color-code each agent (`C1`, `X1`, `U1`) and highlight recorded conflicts with `!`.
 
 Run **Kith: Install Global Hooks & Autostart** (`kith.installGlobal`) in a trusted workspace to run `kith install <workspace> --human` in a terminal for detected clients. The VSIX bundles the JavaScript server without the native macOS `kith-menubar` helper, so Radar login autostart still needs `kith install` from the CLI package.
 
