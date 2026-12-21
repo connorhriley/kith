@@ -124,10 +124,29 @@ function withReadOnlySnapshot<T>(
       const s = fs.statSync(f, { bigint: true });
       return [s.dev, s.ino, s.size, s.mtimeNs, s.ctimeNs].join(':');
     };
-    const before = files.map(identity);
-    scratch = createOwnedTempDir('kith-observe-');
-    snapshotCoordinationDatabase(file, scratch);
-    if (JSON.stringify(before) !== JSON.stringify(files.map(identity))) {
+    const sleepSync = (ms: number) => {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+    };
+    const maxAttempts = 4;
+    let consistent = false;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      const before = files.map(identity);
+      const attemptDir = createOwnedTempDir('kith-observe-');
+      scratch = attemptDir;
+      // Do not VACUUM INTO before checking consistency: on large repos with active writers,
+      // copying via APFS reflink takes ~1ms while VACUUM INTO takes seconds and widens the race.
+      snapshotCoordinationDatabase(file, attemptDir, { compactWal: false });
+      if (JSON.stringify(before) === JSON.stringify(files.map(identity))) {
+        consistent = true;
+        break;
+      }
+      removeOwnedTempDir(attemptDir);
+      scratch = undefined;
+      if (attempt + 1 < maxAttempts) {
+        sleepSync(15 * (attempt + 1));
+      }
+    }
+    if (!consistent || !scratch) {
       throw new Error('Coordination state changed during snapshot; stop writers or retry');
     }
     db = new (sqliteDatabase())(path.join(scratch, 'state.db'), { readOnly: true });

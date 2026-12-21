@@ -187,6 +187,46 @@ it('compacts a checkpoint-blocked WAL instead of keeping a second full copy', ()
   writer.close();
 });
 
+it('skips WAL VACUUM INTO when compactWal is disabled or when base DB outweighs the WAL', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-snap-large-src-'));
+  const scratchA = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-snap-large-a-'));
+  const scratchB = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-snap-large-b-'));
+  scratchDirs.push(root, scratchA, scratchB);
+  const dbPath = path.join(root, 'state.db');
+  const writer = new DatabaseSync(dbPath);
+  writer.exec('PRAGMA journal_mode=WAL; CREATE TABLE t(id INTEGER PRIMARY KEY, payload TEXT);');
+  const insert = writer.prepare('INSERT INTO t(payload) VALUES (?)');
+  writer.exec('BEGIN');
+  for (let i = 0; i < 80; i++) {
+    insert.run('b'.repeat(30_000));
+  }
+  writer.exec('COMMIT');
+  writer.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+
+  const reader = new DatabaseSync(dbPath, { readOnly: true });
+  reader.exec('BEGIN');
+  reader.prepare('SELECT count(*) FROM t').get();
+  writer.exec('BEGIN');
+  for (let i = 0; i < 40; i++) {
+    insert.run('w'.repeat(30_000));
+  }
+  writer.exec('COMMIT');
+
+  const dbSize = fs.statSync(dbPath).size;
+  const walSize = fs.statSync(`${dbPath}-wal`).size;
+  expect(dbSize).toBeGreaterThan(walSize);
+  expect(walSize).toBeGreaterThan(1_000_000);
+
+  snapshotCoordinationDatabase(dbPath, scratchA);
+  expect(fs.existsSync(path.join(scratchA, 'state.db-wal'))).toBe(true);
+
+  snapshotCoordinationDatabase(dbPath, scratchB, { compactWal: false });
+  expect(fs.existsSync(path.join(scratchB, 'state.db-wal'))).toBe(true);
+
+  reader.close();
+  writer.close();
+});
+
 it('leaves no observe dir after a successful or failed coordination read', () => {
   const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kith-observe-repo-')));
   scratchDirs.push(root);
