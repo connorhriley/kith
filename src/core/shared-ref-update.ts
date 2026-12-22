@@ -178,7 +178,8 @@ export function suggestKithCommit(host: RefHost, command: string): string {
   const shown = files.slice(0, 20).map(quoteArg);
   const more = files.length > 20 ? ' ...' : '';
   const filePart = shown.length ? ` ${shown.join(' ')}${more}` : ' [files...]';
-  return `kith commit -m ${quoteArg(message)}${filePart}`;
+  const agentPart = host.agentId ? ` --agent ${quoteArg(host.agentId)}` : '';
+  return `kith commit -m ${quoteArg(message)}${agentPart}${filePart}`;
 }
 
 export function assessSharedCheckoutUpdate(host: RefHost, command: string, startDir: string): AssessResult {

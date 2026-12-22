@@ -317,10 +317,21 @@ describe('Git-ignored paths are not shared source', () => {
     fs.writeFileSync(path.join(dir, 'src/a.ts'), 'export const a = 2;\n');
     fs.writeFileSync(path.join(dir, 'src/peer.ts'), 'export const peer = 2;\n');
 
-    // Raw git update-ref is blocked by the Bash firewall while peers are active, and points to `kith commit`
+    // Raw git update-ref is blocked by the Bash firewall while peers are active, and points to `kith commit` with --agent
     const safety = engine.bashGuard.checkCommandSafety({ agentId: 'caller-agent', command: 'git update-ref HEAD deadbeef' });
     expect(safety.safe).toBe(false);
     expect(safety.reason).toContain('kith commit -m');
+    expect(safety.reason).toContain('--agent caller-agent');
+
+    // Without --agent under a shared host PID, commit refuses with a clear same-PID hint instead of blaming a foreign peer
+    const ambiguous = engine.commit({
+      message: 'missing agent under shared pid',
+      files: ['src/a.ts'],
+      callerPid: process.pid,
+    });
+    expect(ambiguous.ok).toBe(false);
+    expect(ambiguous.error).toContain('shares your host process');
+    expect(ambiguous.error).toContain('--agent caller-agent');
 
     // Refuses if caller-agent tries to commit peer-agent's locked file
     const forbidden = engine.commit({

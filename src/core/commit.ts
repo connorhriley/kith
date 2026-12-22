@@ -205,6 +205,8 @@ export function commitScopedFiles(engine: KithEngine, params: CommitParams): Com
     for (const lock of activeLocks) {
       if (callerAgentIds.has(lock.owner_agent_id)) continue;
       if (LockEngine.patternsOverlap(requested, lock.pattern)) {
+        const owner = engine.fencing.getAgent(lock.owner_agent_id);
+        const sameProcess = !params.agentId && owner && ownedByCaller(owner.pid, callerPid);
         return {
           ok: false,
           commit: null,
@@ -212,7 +214,9 @@ export function commitScopedFiles(engine: KithEngine, params: CommitParams): Com
           files: [],
           agentId: primaryAgentId,
           message,
-          error: `Cannot commit '${relFile}': locked by active peer agent '${lock.owner_agent_id}' (${lock.pattern}).`,
+          error: sameProcess
+            ? `Cannot commit '${relFile}': locked by '${lock.owner_agent_id}' (${lock.pattern}), which shares your host process (PID ${owner.pid}). Multiple sessions share this PID; if this is your session, re-run with: kith commit -m ${JSON.stringify(message)} --agent ${lock.owner_agent_id} ${targetFiles.join(' ')}`
+            : `Cannot commit '${relFile}': locked by active peer agent '${lock.owner_agent_id}' (${lock.pattern}).`,
         };
       }
     }
