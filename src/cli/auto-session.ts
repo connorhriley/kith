@@ -663,6 +663,71 @@ export function ownedByCaller(agentPid: number, callerPid: number): boolean {
   return ancestorChain(callerPid).has(agentPid) || ancestorChain(agentPid).has(callerPid);
 }
 
+/**
+ * Pair a live agent with its presence row by exact `agentId` first.
+ * Falls back to PID/process-tree matching only when the match is strictly 1-to-1
+ * (one unscoped agent and one unscoped presence row sharing that process), so
+ * multi-session hosts like Claude Desktop never cross-contaminate sibling files.
+ */
+export function matchPresenceForAgent<
+  P extends { agentId?: string | null; sessionKey?: string; pid?: number | null }
+>(
+  agent: { id: string; pid?: number | null; ephemeral?: boolean },
+  peers: P[],
+  allUnscopedAgents: Array<{ id: string; pid?: number | null }>
+): P | undefined {
+  const exact = peers.find((p) => p.agentId && p.agentId === agent.id);
+  if (exact) return exact;
+  if (agent.ephemeral || typeof agent.pid !== 'number') return undefined;
+  const agentPid = agent.pid;
+  const matchingPeers = peers.filter(
+    (p) =>
+      !(typeof p.sessionKey === 'string' && isScopedSessionKey(p.sessionKey)) &&
+      typeof p.pid === 'number' &&
+      (p.pid === agentPid || ownedByCaller(agentPid, p.pid))
+  );
+  if (matchingPeers.length !== 1) return undefined;
+  const matchingPeer = matchingPeers[0]!;
+  if (matchingPeer.agentId && matchingPeer.agentId !== agent.id) return undefined;
+  const matchingPeerPid = matchingPeer.pid!;
+  const matchingAgents = allUnscopedAgents.filter(
+    (a) => typeof a.pid === 'number' && (a.pid === matchingPeerPid || ownedByCaller(a.pid, matchingPeerPid))
+  );
+  return matchingAgents.length === 1 ? matchingPeer : undefined;
+}
+
+/**
+ * True when an unpromoted presence row is unambiguously already represented by an active agent.
+ * Exact `agentId` / `autoId` match always wins; PID fallback only applies when both sides
+ * are strictly 1-to-1 unscoped on that process, so sibling sessions sharing a host PID stay visible.
+ */
+export function isPresenceRepresentedByAgent(
+  peer: { agentId?: string | null; sessionKey?: string; client?: string; pid?: number | null },
+  activeAgentIds: ReadonlySet<string>,
+  unscopedActiveAgents: Array<{ id: string; pid?: number | null }>,
+  allPeers: Array<{ agentId?: string | null; sessionKey?: string; pid?: number | null }>
+): boolean {
+  if (peer.agentId && activeAgentIds.has(peer.agentId)) return true;
+  if (peer.client && peer.sessionKey) {
+    const autoId = deterministicAgentId(peer.client, peer.sessionKey);
+    if (activeAgentIds.has(autoId)) return true;
+  }
+  const scoped = typeof peer.sessionKey === 'string' && isScopedSessionKey(peer.sessionKey);
+  if (scoped || typeof peer.pid !== 'number' || peer.agentId) return false;
+  const peerPid = peer.pid;
+  const matchingPeers = allPeers.filter(
+    (p) =>
+      !(typeof p.sessionKey === 'string' && isScopedSessionKey(p.sessionKey)) &&
+      typeof p.pid === 'number' &&
+      (p.pid === peerPid || ownedByCaller(p.pid, peerPid))
+  );
+  if (matchingPeers.length !== 1) return false;
+  const matchingAgents = unscopedActiveAgents.filter(
+    (a) => typeof a.pid === 'number' && (a.pid === peerPid || ownedByCaller(a.pid, peerPid))
+  );
+  return matchingAgents.length === 1;
+}
+
 /** A concurrent hook of the same session may have registered since our capability read. */
 function resumeFresh(
   home: string | undefined,

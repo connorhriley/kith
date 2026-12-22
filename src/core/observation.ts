@@ -3,7 +3,11 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync as Database } from 'node:sqlite';
-import { isScopedSessionKey, listRepoPresence, ownedByCaller } from '../cli/auto-session.js';
+import {
+  isPresenceRepresentedByAgent,
+  listRepoPresence,
+  matchPresenceForAgent,
+} from '../cli/auto-session.js';
 import { CoordDatabase, sqliteDatabase, type CoordEvent } from './db.js';
 import { detectCloudSyncProvider, discoverRepository, isWithin, physicalPath, type RepositoryLayout } from './repository.js';
 import { findCloudSyncConflictSidecars } from './repair.js';
@@ -432,14 +436,16 @@ export function readBrief(directory = process.cwd(), options: { scopeGlobs?: str
     ? listRepoPresence(undefined, state.repository.commonGitDir)
     : [];
   const seenAgentIds = new Set<string>();
-  const seenUnscopedPids = new Set<number>();
+  const unscopedActiveAgents = state.agents.filter(
+    (a) => a.status === 'active' && !ephemeralSet.has(a.id)
+  );
   for (const agent of state.agents) {
     const isEphemeral = ephemeralSet.has(agent.id);
-    const matchPeer =
-      peers.find(p => p.agentId === agent.id) ??
-      (!isEphemeral
-        ? peers.find(p => !isScopedSessionKey(p.sessionKey) && (p.pid === agent.pid || ownedByCaller(agent.pid, p.pid)))
-        : undefined);
+    const matchPeer = matchPresenceForAgent(
+      { id: agent.id, pid: agent.pid, ephemeral: isEphemeral },
+      peers,
+      unscopedActiveAgents
+    );
     const recentFiles = matchPeer?.touchedFiles?.length
       ? matchPeer.touchedFiles
       : matchPeer?.recentFiles?.length
@@ -450,7 +456,6 @@ export function readBrief(directory = process.cwd(), options: { scopeGlobs?: str
       const leaseActive = agent.lease_expires_at > state.observedAt;
       if (alive && (!isEphemeral || leaseActive)) {
         seenAgentIds.add(agent.id);
-        if (!isEphemeral) seenUnscopedPids.add(agent.pid);
         agents.push({
           ...agent,
           ...(recentFiles?.length ? { recentFiles } : {}),
@@ -466,7 +471,6 @@ export function readBrief(directory = process.cwd(), options: { scopeGlobs?: str
     }
     if (agent.status === 'active') {
       seenAgentIds.add(agent.id);
-      if (!isEphemeral) seenUnscopedPids.add(agent.pid);
     }
     agents.push({
       ...agent,
@@ -479,19 +483,10 @@ export function readBrief(directory = process.cwd(), options: { scopeGlobs?: str
       const hash = crypto.createHash('sha1').update(peer.sessionKey).digest('hex').slice(0, 8);
       const autoId = `auto-${cleanClient}-${hash}`;
       const resolvedId = peer.agentId || autoId;
-      const scoped = isScopedSessionKey(peer.sessionKey);
-      if (
-        seenAgentIds.has(resolvedId) ||
-        seenAgentIds.has(autoId) ||
-        (!scoped && (
-          seenUnscopedPids.has(peer.pid) ||
-          [...seenUnscopedPids].some(pid => ownedByCaller(pid, peer.pid))
-        ))
-      ) {
+      if (isPresenceRepresentedByAgent(peer, seenAgentIds, unscopedActiveAgents, peers)) {
         continue;
       }
       seenAgentIds.add(resolvedId);
-      if (!scoped) seenUnscopedPids.add(peer.pid);
       const recentFiles = peer.touchedFiles.length
         ? peer.touchedFiles
         : peer.recentFiles.length

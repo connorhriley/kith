@@ -2,7 +2,10 @@ import path from 'node:path';
 import { FencingAndAgentManager } from '../core/fencing.js';
 import type { GcReport } from '../core/gc.js';
 import type { TaskRecord } from '../core/intents.js';
-import { isScopedSessionKey, ownedByCaller } from './auto-session.js';
+import {
+  isPresenceRepresentedByAgent,
+  matchPresenceForAgent,
+} from './auto-session.js';
 import type { InstallReport } from './install.js';
 import { createTheme } from './ui.js';
 
@@ -152,15 +155,10 @@ function summarizeStatus(state: Record<string, any>) {
   const handoffs = Array.isArray(state.handoffs) ? state.handoffs : [];
   const presencePeers = Array.isArray(state.presencePeers) ? state.presencePeers : [];
   const unscopedActiveAgents = activeAgents.filter((a: any) => !ephemeralSet.has(a.id));
-  const unscopedActivePids = new Set(unscopedActiveAgents.map((a: any) => a.pid));
   const activeAgentIds = new Set(activeAgents.map((a: any) => a.id));
-  const extraPresence = presencePeers.filter((p: any) => {
-    if (p.agentId && activeAgentIds.has(p.agentId)) return false;
-    const scoped = typeof p.sessionKey === 'string' && isScopedSessionKey(p.sessionKey);
-    if (scoped) return true;
-    return !unscopedActivePids.has(p.pid) &&
-      !unscopedActiveAgents.some((a: any) => typeof a.pid === 'number' && typeof p.pid === 'number' && ownedByCaller(a.pid, p.pid));
-  });
+  const extraPresence = presencePeers.filter(
+    (p: any) => !isPresenceRepresentedByAgent(p, activeAgentIds, unscopedActiveAgents, presencePeers)
+  );
   return { activeAgents, extraPresence, ephemeralSet, locks, openTasks, conflicts, handoffs, presencePeers, now };
 }
 
@@ -258,6 +256,7 @@ export function formatStatusHuman(state: Record<string, any>): string {
     lines.push('');
     lines.push(t.bold(`Active sessions (${activeAgents.length + extraPresence.length})`));
     const registrations = Array.isArray(state.worktreeRegistrations) ? state.worktreeRegistrations : [];
+    const unscopedActiveAgents = activeAgents.filter((a: any) => !ephemeralSet.has(a.id));
     for (const a of activeAgents) {
       const registration = registrations.find((row: { agentId?: string }) => row.agentId === a.id);
       const wt = a.worktree_path
@@ -267,15 +266,11 @@ export function formatStatusHuman(state: Record<string, any>): string {
         : '';
       const activeTask = openTasks.find((t: any) => t.status === 'active' && t.owner_agent_id === a.id);
       const taskLabel = activeTask?.title ? `  "${String(activeTask.title).slice(0, 52)}"` : '';
-      const peer =
-        presencePeers.find((p: any) => p.agentId && p.agentId === a.id) ??
-        (!ephemeralSet.has(a.id)
-          ? presencePeers.find(
-              (p: any) =>
-                !(typeof p.sessionKey === 'string' && isScopedSessionKey(p.sessionKey)) &&
-                (p.pid === a.pid || (typeof a.pid === 'number' && typeof p.pid === 'number' && ownedByCaller(a.pid, p.pid)))
-            )
-          : undefined);
+      const peer = matchPresenceForAgent(
+        { id: a.id, pid: a.pid, ephemeral: ephemeralSet.has(a.id) },
+        presencePeers,
+        unscopedActiveAgents
+      );
       const activeList = peer?.touchedFiles?.length
         ? { label: 'touched', list: peer.touchedFiles }
         : peer?.recentFiles?.length
