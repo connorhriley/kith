@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { physicalPath } from '../core/repository.js';
+import { stableNodeExecPath } from './runtime.js';
 import { applySetupPlan } from './setup-ledger.js';
 
 export const KITH_LAUNCHAGENT_LABEL = 'dev.kith.radar';
@@ -101,7 +102,7 @@ export function installAutostart(params: {
   const logDir = path.join(realHome, '.local/share/kith/logs');
   const plist = buildLaunchAgentPlist({
     label: KITH_LAUNCHAGENT_LABEL,
-    programArgs: [physicalPath(helper), physicalPath(params.targetDir), physicalPath(process.execPath), physicalPath(params.cliPath)],
+    programArgs: [physicalPath(helper), physicalPath(params.targetDir), stableNodeExecPath(), physicalPath(params.cliPath)],
     logDir,
   });
 

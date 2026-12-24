@@ -448,7 +448,7 @@ export class ShadowGitEngine {
     }
   }
 
-  /** Remove orphaned shadow Git index files left behind by dead or completed sessions. */
+  /** Remove orphaned shadow Git index and `.index.base` files left behind by dead or completed sessions. */
   public pruneStaleShadowIndexes(dryRun = false): number {
     const indexDir = path.join(this.coordDb.coordDir, 'shadow-index');
     if (!fs.existsSync(indexDir)) return 0;
@@ -459,16 +459,31 @@ export class ShadowGitEngine {
         WHERE a.status = 'active'
       `)
       .all() as Array<{ agent_id: string; epoch: number }>;
-    const keep = new Set(activeRows.map(r => `${r.agent_id.replace(/[^a-zA-Z0-9_-]/g, '_')}-${r.epoch}.index`));
+    const keep = new Set<string>();
+    for (const r of activeRows) {
+      const base = `${r.agent_id.replace(/[^a-zA-Z0-9_-]/g, '_')}-${r.epoch}.index`;
+      keep.add(base);
+      keep.add(`${base}.base`);
+    }
+    const commitGraceCutoff = Date.now() - 5 * 60 * 1000;
     let removed = 0;
     for (const entry of fs.readdirSync(indexDir, { withFileTypes: true })) {
-      if (!entry.isFile() || !entry.name.endsWith('.index') || keep.has(entry.name)) continue;
+      if (!entry.isFile()) continue;
+      if (!entry.name.endsWith('.index') && !entry.name.endsWith('.index.base')) continue;
+      if (keep.has(entry.name)) continue;
+      const full = path.join(indexDir, entry.name);
+      // Do not remove an active `kith commit` temporary index while a commit is in flight.
+      if (entry.name.startsWith('commit-')) {
+        try {
+          if (fs.lstatSync(full).mtimeMs >= commitGraceCutoff) continue;
+        } catch { continue; }
+      }
       if (dryRun) {
         removed++;
         continue;
       }
       try {
-        fs.unlinkSync(path.join(indexDir, entry.name));
+        fs.unlinkSync(full);
         removed++;
       } catch { /* Best effort */ }
     }

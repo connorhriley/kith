@@ -462,19 +462,50 @@ export class FencingAndAgentManager {
   }
 
   /**
-   * Drop recorded conflicts, file claims, and AST contract/dep rows on paths Git ignores
-   * (dev-server logs, traces, build output). Older versions recorded them; they must neither block
-   * a session nor survive an upgrade.
+   * Startup housekeeping: always clean ignored conflicts/locks when present, but only scan
+   * the larger historical `contracts`/`file_deps` tables once per repository (and on `kith gc`),
+   * instead of piping thousands of contract paths into `git check-ignore` on every hook call.
    */
-  public purgeIgnoredClaims(force = false): { conflicts: number; locks: number } {
+  public purgeIgnoredClaimsOnStartup(): { conflicts: number; locks: number } {
+    const db = this.coordDb.db;
+    const row = db.prepare(`
+      SELECT
+        EXISTS(SELECT 1 FROM conflicts) OR EXISTS(SELECT 1 FROM locks WHERE lock_type = 'file') AS has_active,
+        EXISTS(SELECT 1 FROM contracts) OR EXISTS(SELECT 1 FROM file_deps) AS has_catalog,
+        EXISTS(SELECT 1 FROM meta WHERE key = 'ignored_catalog_purged' AND value = '1') AS catalog_done
+    `).get() as { has_active?: number; has_catalog?: number; catalog_done?: number } | undefined;
+    const includeCatalog = Boolean(row?.has_catalog) && !row?.catalog_done;
+    if (!row?.has_active && !includeCatalog) return { conflicts: 0, locks: 0 };
+    const result = this.purgeIgnoredClaims(true, { includeCatalog });
+    if (includeCatalog) {
+      try {
+        this.coordDb.withTransaction(() => {
+          db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('ignored_catalog_purged', '1')").run();
+        });
+      } catch { /* Best-effort stamp. */ }
+    }
+    return result;
+  }
+
+  /**
+   * Drop recorded conflicts, file claims, and (optionally) AST contract/dep rows on paths Git
+   * ignores (dev-server logs, traces, build output). Older versions recorded them; they must
+   * neither block a session nor survive an upgrade.
+   */
+  public purgeIgnoredClaims(force = false, options: { includeCatalog?: boolean } = {}): { conflicts: number; locks: number } {
     const now = Date.now();
     if (!force && now - this.lastIgnoredPurge < 30_000) return { conflicts: 0, locks: 0 };
     this.lastIgnoredPurge = now;
+    const includeCatalog = options.includeCatalog ?? force;
     const db = this.coordDb.db;
     const conflictRows = db.prepare('SELECT id, file_path FROM conflicts').all() as Array<{ id: string; file_path: string }>;
     const lockRows = db.prepare("SELECT id, pattern FROM locks WHERE lock_type = 'file'").all() as Array<{ id: string; pattern: string }>;
-    const contractFiles = db.prepare('SELECT DISTINCT file_path FROM contracts').all() as Array<{ file_path: string }>;
-    const depRows = db.prepare('SELECT DISTINCT source_file, target_file FROM file_deps').all() as Array<{ source_file: string; target_file: string }>;
+    const contractFiles = includeCatalog
+      ? (db.prepare('SELECT DISTINCT file_path FROM contracts').all() as Array<{ file_path: string }>)
+      : [];
+    const depRows = includeCatalog
+      ? (db.prepare('SELECT DISTINCT source_file, target_file FROM file_deps').all() as Array<{ source_file: string; target_file: string }>)
+      : [];
     const lockFile = (pattern: string) => pattern.startsWith('file:') ? pattern.slice(5) : pattern;
     const allPaths = [
       ...conflictRows.map(r => r.file_path),
@@ -673,8 +704,8 @@ export class FencingAndAgentManager {
         .run(now - FencingAndAgentManager.IDLE_CONFLICT_MS, now, now - FencingAndAgentManager.IDLE_CONFLICT_MS, now);
     } catch { /* Housekeeping must never block a session. */ }
     if (!candidates.length) return [];
-    return this.coordDb.withTransaction(() => {
-      const reaped: string[] = [];
+    const reaped = this.coordDb.withTransaction(() => {
+      const ids: string[] = [];
       for (const previous of candidates) {
         const current = this.getAgent(previous.id);
         // Recheck after taking the writer lock: a heartbeat or replacement may have won.
@@ -683,10 +714,12 @@ export class FencingAndAgentManager {
         const idle = this.isIdleSession(current, Date.now());
         if (!idle && current.lease_expires_at > Date.now() && FencingAndAgentManager.isProcessAlive(current.pid, current.pid_start_time)) continue;
         this.reclaim(current.id, 'dead', idle ? 'idle_session' : 'process_died_or_lease_expired');
-        reaped.push(current.id);
+        ids.push(current.id);
       }
-      return reaped;
+      return ids;
     });
+    for (const id of reaped) this.cleanupReclaimedArtifacts(id);
+    return reaped;
   }
 
   /**
@@ -694,12 +727,14 @@ export class FencingAndAgentManager {
    * Used by `kith session clear` for an auto-session whose capability was lost or is stuck.
    */
   public forceReclaimAgent(agentId: string, reason = 'manual_clear'): boolean {
-    return this.coordDb.withTransaction(() => {
+    const reclaimed = this.coordDb.withTransaction(() => {
       const agent = this.getAgent(agentId);
       if (!agent || agent.status !== 'active') return false;
       this.reclaim(agentId, 'dead', reason);
       return true;
     });
+    if (reclaimed) this.cleanupReclaimedArtifacts(agentId);
+    return reclaimed;
   }
 
   /** Delete recorded conflicts involving `agentId`, or every conflict when omitted. */
@@ -715,11 +750,33 @@ export class FencingAndAgentManager {
   public completeAgentSession(agentId: string): void {
     this.coordDb.withTransaction(() => { this.assertSession(agentId); this.reclaim(agentId, 'completed', 'session_completed'); });
     this.capabilities.delete(agentId);
+    this.cleanupReclaimedArtifacts(agentId);
   }
 
   public abandonAgentSession(agentId: string): void {
     this.coordDb.withTransaction(() => { this.assertSession(agentId); this.reclaim(agentId, 'dead', 'client_disconnected'); });
     this.capabilities.delete(agentId);
+    this.cleanupReclaimedArtifacts(agentId);
+  }
+
+  /** Best-effort removal of ephemeral shadow indexes and delta-seen state for a reclaimed agent. */
+  private cleanupReclaimedArtifacts(agentId: string): void {
+    const safeId = agentId.replace(/[^a-zA-Z0-9_-]/g, '_');
+    const prefix = `${safeId}-`;
+    try {
+      const indexDir = path.join(this.coordDb.coordDir, 'shadow-index');
+      if (fs.existsSync(indexDir)) {
+        for (const entry of fs.readdirSync(indexDir, { withFileTypes: true })) {
+          if (!entry.isFile() || !entry.name.startsWith(prefix)) continue;
+          if (!entry.name.endsWith('.index') && !entry.name.endsWith('.index.base')) continue;
+          try { fs.unlinkSync(path.join(indexDir, entry.name)); } catch { /* Best effort. */ }
+        }
+      }
+    } catch { /* Best effort. */ }
+    try {
+      const seenFile = path.join(this.coordDb.coordDir, 'delta-seen', `${safeId}.json`);
+      if (fs.existsSync(seenFile)) fs.unlinkSync(seenFile);
+    } catch { /* Best effort. */ }
   }
 
   private reclaim(agentId: string, status: 'dead' | 'completed', reason: string): void {

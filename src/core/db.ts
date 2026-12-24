@@ -168,13 +168,27 @@ export class CoordDatabase {
       throw new Error('Missing coordination database with existing recovery state. Stop clients and preserve the database, sidecars and worktrees before repair.');
     }
     // Reject unknown state through a read-only connection before pragmas, checkpoints or setup writes.
-    if (fs.existsSync(this.dbPath)) {
+    const existed = fs.existsSync(this.dbPath);
+    let schemaReady = false;
+    if (existed) {
+      const dbFileSize = (() => { try { return fs.statSync(this.dbPath).size; } catch { return 0; } })();
       const probe = openSqlite(this.dbPath, true);
       try {
         probe.exec('PRAGMA busy_timeout=10000; BEGIN');
-        CoordDatabase.schemaVersion(probe, !recoveryFiles);
-        const check = probe.prepare('PRAGMA quick_check(1)').get() as { quick_check: string };
-        if (check.quick_check !== 'ok') throw new CoordinationStateError('Damaged coordination database. Preserve all state before repair.', 'corrupt');
+        const version = CoordDatabase.schemaVersion(probe, !recoveryFiles);
+        // Full B-tree quick_check scans every page in the database (~2s on a 355 MB DB).
+        // Keep it on normal-sized DBs (<= 4 MB, <5ms); larger DBs rely on schema/fencing
+        // validation on hot open and reserve full quick_check for doctor/repair.
+        if (dbFileSize <= CoordDatabase.QUICK_CHECK_MAX_BYTES) {
+          const check = probe.prepare('PRAGMA quick_check(1)').get() as { quick_check: string };
+          if (check.quick_check !== 'ok') throw new CoordinationStateError('Damaged coordination database. Preserve all state before repair.', 'corrupt');
+        }
+        if (version === 3) {
+          const optionalCount = Number(
+            (probe.prepare("SELECT COUNT(*) AS n FROM sqlite_master WHERE type='table' AND name IN ('handoffs', 'worktree_registrations')").get() as { n?: number } | undefined)?.n ?? 0
+          );
+          if (optionalCount === 2) schemaReady = true;
+        }
       } finally { probe.close(); }
     }
     fs.mkdirSync(this.coordDir, { recursive: true, mode: 0o700 });
@@ -189,7 +203,8 @@ export class CoordDatabase {
     this.db = openSqlite(this.dbPath, false);
 
     try {
-      this.configurePragmas(); this.migrate(!recoveryFiles);
+      this.configurePragmas(!existed);
+      if (!schemaReady) this.migrate(!recoveryFiles);
       this.machineId = this.resolveMachineId();
       this.repoId = this.resolveRepoId();
     }
@@ -239,17 +254,40 @@ export class CoordDatabase {
   }
 
   /** Validate an existing snapshot without migration or ownership changes. */
-  public static inspectSchema(db: DatabaseSyncType): number {
+  public static inspectSchema(
+    db: DatabaseSyncType,
+    options: { fullCheck?: boolean; fileSizeBytes?: number } = {}
+  ): number {
     const version = this.schemaVersion(db, false);
-    const check = db.prepare('PRAGMA quick_check(1)').get() as { quick_check: string };
-    if (check.quick_check !== 'ok') throw new CoordinationStateError('Damaged coordination database. Preserve all state before repair.', 'corrupt');
+    const shouldCheck = options.fullCheck === true || (() => {
+      if (typeof options.fileSizeBytes === 'number') {
+        return options.fileSizeBytes <= CoordDatabase.QUICK_CHECK_MAX_BYTES;
+      }
+      try {
+        const pageCount = Number((db.prepare('PRAGMA page_count').get() as { page_count?: number } | undefined)?.page_count ?? 0);
+        const pageSize = Number((db.prepare('PRAGMA page_size').get() as { page_size?: number } | undefined)?.page_size ?? 4096);
+        return pageCount * pageSize <= CoordDatabase.QUICK_CHECK_MAX_BYTES;
+      } catch {
+        return true;
+      }
+    })();
+    if (shouldCheck) {
+      const check = db.prepare('PRAGMA quick_check(1)').get() as { quick_check: string };
+      if (check.quick_check !== 'ok') throw new CoordinationStateError('Damaged coordination database. Preserve all state before repair.', 'corrupt');
+    }
     return version;
   }
 
-  private configurePragmas(): void {
+  private configurePragmas(isNewDb = false): void {
+    this.db.exec('PRAGMA busy_timeout = 10000;');
+    if (isNewDb) {
+      this.db.exec('PRAGMA auto_vacuum = INCREMENTAL;');
+    }
+    const mode = (this.db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined)?.journal_mode;
+    if (mode?.toLowerCase() !== 'wal') {
+      this.db.exec('PRAGMA journal_mode = WAL;');
+    }
     this.db.exec(`
-      PRAGMA busy_timeout = 10000;
-      PRAGMA journal_mode = WAL;
       PRAGMA synchronous = NORMAL;
       PRAGMA foreign_keys = ON;
       PRAGMA temp_store = MEMORY;
@@ -604,10 +642,11 @@ export class CoordDatabase {
     return CoordDatabase.fencingEpoch(this.db);
   }
 
-  private static readonly MAX_RETAINED_EVENTS = 10_000;
+  public static readonly MAX_RETAINED_EVENTS = 10_000;
   private static readonly EVENT_PRUNE_INTERVAL = 250;
   private static readonly MAX_EVENT_PAYLOAD_BYTES = 16_384;
-  private eventWritesSincePrune = 0;
+  public static readonly QUICK_CHECK_MAX_BYTES = 4 * 1024 * 1024;
+  private prunedEventsThisSession = false;
 
   public logEvent(
     agentId: string | null,
@@ -633,14 +672,13 @@ export class CoordDatabase {
       `)
       .run(Date.now(), agentId, eventType, serialized);
     const id = Number(res.lastInsertRowid);
-    if (++this.eventWritesSincePrune >= CoordDatabase.EVENT_PRUNE_INTERVAL) {
-      this.eventWritesSincePrune = 0;
+    // Trigger retention statelessly by row id so short-lived CLI hook processes actually prune.
+    if (id > CoordDatabase.MAX_RETAINED_EVENTS && id % CoordDatabase.EVENT_PRUNE_INTERVAL === 0) {
       const keepAbove = id - CoordDatabase.MAX_RETAINED_EVENTS;
-      if (keepAbove > 0) {
-        try {
-          this.db.prepare('DELETE FROM events WHERE id <= ?').run(keepAbove);
-        } catch { /* best-effort retention */ }
-      }
+      try {
+        const deleted = this.db.prepare('DELETE FROM events WHERE id <= ?').run(keepAbove);
+        if (Number(deleted.changes) > 0) this.prunedEventsThisSession = true;
+      } catch { /* best-effort retention */ }
     }
     return id;
   }
@@ -685,6 +723,13 @@ export class CoordDatabase {
       // Checkpoint and truncate the WAL when no active sessions remain so stale WAL sidecars
       // do not linger on disk between coding sessions.
       if (!this.inTransaction) {
+        if (this.prunedEventsThisSession) {
+          try {
+            this.db.exec('PRAGMA incremental_vacuum(64)');
+          } catch {
+            // Best-effort freelist reclamation for incremental auto_vacuum databases.
+          }
+        }
         try {
           const active = this.db
             .prepare("SELECT COUNT(*) AS n FROM agents WHERE status = 'active' AND lease_expires_at > ?")

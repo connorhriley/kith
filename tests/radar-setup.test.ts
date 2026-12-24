@@ -4,6 +4,7 @@ import path from 'node:path';
 import {execFileSync} from 'node:child_process';
 import {afterEach, beforeEach, expect, it} from 'vitest';
 import {startRadar} from '../src/cli/radar.js';
+import {stableNodeExecPath} from '../src/cli/runtime.js';
 
 let temp: string;
 beforeEach(() => { temp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'kith radar setup '))); });
@@ -20,7 +21,7 @@ function helper(source: string) {
 it.skipIf(process.platform === 'win32')('waits for native readiness and preserves exact paths, including spaces', async () => {
   const cli = helper(`const fs = require('node:fs'); fs.writeFileSync(${JSON.stringify(path.join(temp, 'args.json'))}, JSON.stringify(process.argv.slice(2))); process.stdout.write('KITH_RADAR_STARTED\\n');`);
   expect(await startRadar(temp, cli)).toBe('started');
-  expect(JSON.parse(fs.readFileSync(path.join(temp, 'args.json'), 'utf8'))).toEqual([temp, process.execPath, cli, '--ready']);
+  expect(JSON.parse(fs.readFileSync(path.join(temp, 'args.json'), 'utf8'))).toEqual([temp, stableNodeExecPath(), cli, '--ready']);
   helper("process.stdout.write('KITH_RADAR_RUNNING\\n');");
   expect(await startRadar(temp, cli)).toBe('running');
 });
@@ -57,7 +58,7 @@ it.skipIf(process.platform !== 'darwin')('setup opens the retained helper, stays
   expect(run()).toContain('Radar: opened'); expect(fs.readFileSync(config)).toEqual(configured);
   const retained = JSON.parse(configured.toString()).mcpServers.kith.args[0];
   const launch = JSON.parse(fs.readFileSync(log, 'utf8').trim());
-  expect(launch).toEqual([root, process.execPath, retained, '--ready']);
+  expect(launch).toEqual([root, stableNodeExecPath(), retained, '--ready']);
   fs.rmSync(transient, {recursive: true}); cli = retained;
   expect(run()).toContain('already open'); expect(fs.readFileSync(config)).toEqual(configured);
   expect(JSON.parse(configured.toString()).mcpServers.peer.command).toBe('keep');

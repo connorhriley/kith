@@ -5,7 +5,7 @@ import { parse as parseToml, stringify as stringifyToml } from 'smol-toml';
 import { discoverRepository, physicalPath, isWithin } from '../core/repository.js';
 import { KithEngine } from '../core/engine.js';
 import { applySetupPlan } from './setup-ledger.js';
-import { installedCliPath } from './runtime.js';
+import { installedCliPath, stableNodeExecPath } from './runtime.js';
 import { agentGuidance } from './init.js';
 import { readCoordinationState } from '../core/observation.js';
 
@@ -43,7 +43,7 @@ export function autoConfigureAllClients(targetWorkspace = process.cwd(), home = 
   const layout = target === path.parse(target).root ? undefined : discoverRepository(target);
   const workspace = layout?.checkoutRoot ?? target;
   home = physicalPath(home);
-  const server = { command: process.execPath, args: [options.cliPath ?? installedCliPath(), 'mcp', ...(options.compact ? ['--compact'] : [])] };
+  const server = { command: stableNodeExecPath(), args: [options.cliPath ?? installedCliPath(), 'mcp', ...(options.compact ? ['--compact'] : [])] };
   const projectServer = { ...server, args: [...server.args, '--repo', workspace] };
   const executable = (name: string) => (process.env.PATH ?? '').split(path.delimiter).some(dir =>
     [name, ...(process.platform === 'win32' ? [name+'.exe', name+'.cmd'] : [])].some(file => fs.existsSync(path.join(dir, file))));

@@ -45,6 +45,47 @@ private final class Capture {
     }
 }
 
+private final class ActiveRadarChildren {
+    static let shared = ActiveRadarChildren()
+    private let lock = NSLock()
+    private var pids = Set<pid_t>()
+
+    func register(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        lock.lock()
+        pids.insert(pid)
+        lock.unlock()
+    }
+
+    func unregister(_ pid: pid_t) {
+        lock.lock()
+        pids.remove(pid)
+        lock.unlock()
+    }
+
+    func terminateAll() {
+        lock.lock()
+        let snapshot = Array(pids)
+        pids.removeAll()
+        lock.unlock()
+        for pid in snapshot {
+            _ = kill(pid, SIGTERM)
+        }
+        if !snapshot.isEmpty {
+            usleep(150_000)
+            for pid in snapshot {
+                if kill(pid, 0) == 0 {
+                    _ = kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+}
+
+func terminateActiveRadarChildren() {
+    ActiveRadarChildren.shared.terminateAll()
+}
+
 /** Drain both pipes while the child runs; bound execution and reject failed/partial scans. */
 func runOutput(executable: String, arguments: [String], timeout: TimeInterval = 12) throws -> Data {
     let process = Process()
@@ -56,6 +97,9 @@ func runOutput(executable: String, arguments: [String], timeout: TimeInterval = 
     let finished = DispatchSemaphore(value: 0)
     process.terminationHandler = { _ in finished.signal() }
     try process.run()
+    let childPid = process.processIdentifier
+    ActiveRadarChildren.shared.register(childPid)
+    defer { ActiveRadarChildren.shared.unregister(childPid) }
     let group = DispatchGroup(), output = Capture(), errors = Capture()
     for (capture, pipe) in [(output, stdout), (errors, stderr)] {
         group.enter()
@@ -64,7 +108,7 @@ func runOutput(executable: String, arguments: [String], timeout: TimeInterval = 
     if finished.wait(timeout: .now() + timeout) == .timedOut {
         process.terminate()
         if finished.wait(timeout: .now() + 1) == .timedOut {
-            kill(process.processIdentifier, SIGKILL)
+            kill(childPid, SIGKILL)
             _ = finished.wait(timeout: .now() + 1)
         }
         _ = group.wait(timeout: .now() + 2)

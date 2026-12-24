@@ -344,6 +344,7 @@ export class LockEngine {
     fencingToken?: number;
   }): {
     allowed: boolean;
+    alreadyLockedBySelf?: boolean;
     reason?: string;
     conflictingLock?: LockRecord;
     ownerIntent?: string | null;
@@ -357,6 +358,7 @@ export class LockEngine {
 
     const activeLocks = this.locksVisibleFor([requested], now);
     const ownedTokens: number[] = [];
+    let alreadyLockedBySelf = false;
 
     for (const lock of activeLocks) {
       if (this.overlapsExisting(requested, lock.pattern)) {
@@ -386,6 +388,9 @@ export class LockEngine {
           };
         }
         ownedTokens.push(lock.fencing_token);
+        if (lock.mode === 'exclusive' && lock.pattern === requested && lock.expires_at > now + 60_000) {
+          alreadyLockedBySelf = true;
+        }
       }
     }
 
@@ -393,7 +398,7 @@ export class LockEngine {
       this.fencing.verifyFencingToken(normPath, params.fencingToken, Math.max(...ownedTokens));
     }
 
-    return { allowed: true };
+    return { allowed: true, alreadyLockedBySelf };
   }
 
   public releaseLocks(params: {

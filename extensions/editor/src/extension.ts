@@ -157,7 +157,8 @@ export function activate(context: vscode.ExtensionContext) {
     );
     if (choice !== 'Repair State') return false;
     const result = await runJson(executable, launcher, ['repair', '--json', '--repo', target], stopped.signal);
-    void vscode.window.showInformationMessage?.(`Kith repair: ${result.reason ?? result.action}`);
+    const detail = result.reason ?? (Array.isArray(result.notes) ? result.notes[0] : undefined) ?? result.action;
+    void vscode.window.showInformationMessage?.(`Kith repair: ${detail}`);
     await refresh();
     return Boolean(result.ok);
   }

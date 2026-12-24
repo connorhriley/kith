@@ -253,7 +253,7 @@ export class KithEngine {
     this.broker = new ResourceBroker(this.coordDb, this.fencing);
     this.handoffs = new HandoffEngine(this.coordDb, this.fencing);
     try {
-      if (this.fencing.hasIgnoredCleanupTargets()) this.fencing.purgeIgnoredClaims(true);
+      this.fencing.purgeIgnoredClaimsOnStartup();
     } catch { /* Housekeeping must never fail engine startup. */ }
     try { recoverAbandonedRefGuards(this.coordDb.coordDir); } catch { /* A missing git ref is retried by doctor and gc. */ }
   }

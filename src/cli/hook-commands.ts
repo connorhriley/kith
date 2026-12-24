@@ -209,9 +209,12 @@ export function runHookPhase(params: {
     typeof flags.cmd === 'string'
       ? flags.cmd
       : stdinPayload?.tool_input?.command;
+  const toolUseId = typeof stdinPayload?.tool_use_id === 'string' && stdinPayload.tool_use_id.trim()
+    ? stdinPayload.tool_use_id.trim()
+    : undefined;
 
   if (subCmd === 'pre') {
-    const res = handler.handlePreToolUse({ agentId, toolName, filePath, command });
+    const res = handler.handlePreToolUse({ agentId, toolName, filePath, command, toolUseId });
     const msg = presentHookMessage([res.message, res.allowed ? adoptionNotice : undefined, res.allowed ? promotedNotice : undefined].filter(Boolean).join('\n'));
     if (flags.client === 'cursor') {
       console.log(JSON.stringify({ permission: res.allowed ? 'allow' : 'deny', ...(msg ? { user_message: msg, agent_message: msg } : {}) }));
@@ -236,7 +239,7 @@ export function runHookPhase(params: {
       settledReverted = settled.reverted;
       for (const root of refUpdateResyncRoots(command, startDir)) resyncStaleIndexEntries(root);
     }
-    const res = handler.handlePostToolUse({ agentId, toolName, filePath, command });
+    const res = handler.handlePostToolUse({ agentId, toolName, filePath, command, toolUseId });
     const allowed = res.allowed && !settledReverted;
     const exitCode = settledReverted ? 2 : res.exitCode;
     const msg = presentHookMessage([adoptionNotice, promotedNotice, ...settledWarnings, ...res.warnings, res.deltaFooter].filter(Boolean).join('\n'));

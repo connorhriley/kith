@@ -151,14 +151,34 @@ export function sweepStaleKithTempDirsOnce(directory = os.tmpdir()): void {
 }
 
 function copySnapshotFile(src: string, dest: string): void {
-  const flag = fs.constants.COPYFILE_FICLONE;
-  if (typeof flag === 'number') {
+  // Use COPYFILE_FICLONE_FORCE so APFS clones atomically or fails immediately without
+  // falling back to libuv's uv_fs_copyfile (which can spin forever on macOS if SQLite
+  // truncates state.db-wal mid-copy).
+  const forceClone = fs.constants.COPYFILE_FICLONE_FORCE;
+  if (typeof forceClone === 'number') {
     try {
-      fs.copyFileSync(src, dest, flag);
+      fs.copyFileSync(src, dest, forceClone);
       return;
-    } catch { /* Reflink is not available on this volume. */ }
+    } catch { /* Reflink unavailable on this filesystem or file; stream copy below. */ }
   }
-  fs.copyFileSync(src, dest);
+  const srcFd = fs.openSync(src, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+  const destFd = fs.openSync(dest, fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC, 0o600);
+  try {
+    const buf = Buffer.allocUnsafe(256 * 1024);
+    for (;;) {
+      const read = fs.readSync(srcFd, buf, 0, buf.length, null);
+      if (read <= 0) break;
+      let offset = 0;
+      while (offset < read) {
+        const written = fs.writeSync(destFd, buf, offset, read - offset);
+        if (written <= 0) throw new Error('Short write while copying coordination snapshot');
+        offset += written;
+      }
+    }
+  } finally {
+    fs.closeSync(destFd);
+    fs.closeSync(srcFd);
+  }
 }
 
 function sqlString(value: string): string {

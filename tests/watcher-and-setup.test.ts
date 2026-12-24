@@ -7,6 +7,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { PassiveConflictWatcher } from '../src/core/watcher.js';
 import { autoConfigureAllClients } from '../src/cli/setup-auto.js';
+import { stableNodeExecPath } from '../src/cli/runtime.js';
 import { uninstallKith } from '../src/cli/setup-ledger.js';
 import { discoverRepository } from '../src/core/repository.js';
 
@@ -38,7 +39,7 @@ it('preserves existing servers, settings, hooks and capabilities while binding p
   const results = autoConfigureAllClients(repo, h);
   const cfg = JSON.parse(fs.readFileSync(cursor, 'utf8'));
   expect(cfg.mcpServers.peer).toEqual(original.mcpServers.peer); expect(cfg.setting).toBe('retain');
-  expect(cfg.mcpServers.kith.command).toBe(process.execPath);
+  expect(cfg.mcpServers.kith.command).toBe(stableNodeExecPath());
   expect(cfg.mcpServers.kith.args).toEqual([fs.realpathSync(cli), 'mcp', '--repo', repo]);
   expect(fs.readFileSync(hooks)).toEqual(beforeHooks);
   const user = JSON.parse(fs.readFileSync(path.join(h, '.claude.json'), 'utf8'));
@@ -66,7 +67,7 @@ it('preserves custom Kith transports and updates only recognized generated TOML 
   const custom = path.join(repo, '.cursor/mcp.json'); writeJson(custom, { mcpServers: { kith: { url: 'https://example.invalid/mcp', headers: { Custom: 'retain' } } } });
   const bytes = fs.readFileSync(custom);
   const toml = path.join(h, '.codex/config.toml');
-  const original = `# keep comment\nmodel = "retained"\n\n[mcp_servers.kith]\ncommand = ${JSON.stringify(process.execPath)}\nargs = ${JSON.stringify([fs.realpathSync(cli), 'mcp'])}\nenv_vars = ["KITH_AGENT_ID", "KITH_SESSION_TOKEN"]\n\n[mcp_servers.kith.env]\nCUSTOM = "retained"\n`;
+  const original = `# keep comment\nmodel = "retained"\n\n[mcp_servers.kith]\ncommand = ${JSON.stringify(stableNodeExecPath())}\nargs = ${JSON.stringify([fs.realpathSync(cli), 'mcp'])}\nenv_vars = ["KITH_AGENT_ID", "KITH_SESSION_TOKEN"]\n\n[mcp_servers.kith.env]\nCUSTOM = "retained"\n`;
   fs.writeFileSync(toml, original);
   const results = autoConfigureAllClients(repo, h);
   expect(results.find(r => r.clientName === 'Cursor')?.configured).toBe(false);

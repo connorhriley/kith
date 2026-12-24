@@ -131,7 +131,7 @@ export function registerCompactTools({ tool, disconnected, commands }: McpCompac
         agentId,
         title,
         intentSummary: title,
-        scopeGlobs: args.scopeGlobs ?? ['**'],
+        scopeGlobs: args.scopeGlobs ?? [],
         isolateWorktree: args.isolateWorktree,
         adoptWorktree: args.adoptWorktree,
         worktreePath: args.worktreePath,

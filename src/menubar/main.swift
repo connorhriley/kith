@@ -103,6 +103,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var scanAvailable = false
     var consecutivePollFailures = 0
     var lastPollError: String? = nil
+    var lastStateFingerprint: String = ""
+    var lastFullPollAt: Date = .distantPast
     var worktrees: [[String: Any]] = []
     var ownershipAvailable = false
     var coordination: [String: Any] = [:]
@@ -178,15 +180,65 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         acknowledge("KITH_RADAR_STARTED")
 
         timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.pollRadar()
+            self?.pollRadar(force: false)
         }
-        pollRadar()
+        pollRadar(force: true)
     }
 
-    func pollRadar() {
+    private func statStamp(_ filePath: String) -> String {
+        var info = stat()
+        guard lstat(filePath, &info) == 0 else { return "-" }
+        return "\(info.st_mtimespec.tv_sec).\(info.st_mtimespec.tv_nsec):\(info.st_size)"
+    }
+
+    /// Cheap sub-millisecond fingerprint of coordination & Git index files so idle 3s ticks
+    /// do not spawn a cold Node.js watch subprocess unless state actually changed.
+    private func computeStateFingerprint(for directory: String) -> String {
+        let fm = FileManager.default
+        let home = fm.homeDirectoryForCurrentUser.path
+        var parts: [String] = [
+            statStamp("\(home)/.local/share/kith/presence.db"),
+            statStamp("\(home)/.local/share/kith/presence.db-wal")
+        ]
+        var roots = [directory]
+        if let children = try? fm.contentsOfDirectory(atPath: directory) {
+            for name in children.sorted() where !name.hasPrefix(".") && name != "node_modules" {
+                let child = (directory as NSString).appendingPathComponent(name)
+                if fm.fileExists(atPath: (child as NSString).appendingPathComponent(".git")) {
+                    roots.append(child)
+                }
+            }
+        }
+        for root in roots.prefix(12) {
+            let coord = (root as NSString).appendingPathComponent(".coord")
+            let gitDir = (root as NSString).appendingPathComponent(".git")
+            parts.append(statStamp((coord as NSString).appendingPathComponent("state.db")))
+            parts.append(statStamp((coord as NSString).appendingPathComponent("state.db-wal")))
+            parts.append(statStamp((gitDir as NSString).appendingPathComponent("HEAD")))
+            parts.append(statStamp((gitDir as NSString).appendingPathComponent("index")))
+        }
+        return parts.joined(separator: "|")
+    }
+
+    func pollRadar(force: Bool = true) {
         guard !pollInFlight else { return }
-        pollInFlight = true
         let revision = selection.revision, directory = watchDir
+        let fingerprint = computeStateFingerprint(for: directory)
+        let healthy = hasPolled && scanAvailable && ownershipAvailable && (coordination["available"] as? Bool == true)
+        if !force && healthy && !menuIsOpen {
+            let elapsed = Date().timeIntervalSince(lastFullPollAt)
+            // When nothing changed on disk, back off to a 30s safety refresh.
+            // Even when writers are active, pace cold Node spawns to at least 6s apart.
+            if fingerprint == lastStateFingerprint && elapsed < 30.0 {
+                return
+            }
+            if elapsed < 6.0 {
+                return
+            }
+        }
+        pollInFlight = true
+        lastStateFingerprint = fingerprint
+        lastFullPollAt = Date()
         DispatchQueue.global(qos: .background).async { [weak self] in
             guard let self = self else { return }
             do {
@@ -197,7 +249,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 )
                 DispatchQueue.main.async {
                     self.pollInFlight = false
-                    guard self.selection.accepts(revision) else { self.pollRadar(); return }
+                    guard self.selection.accepts(revision) else { self.pollRadar(force: true); return }
                     let nextCoordination = json["coordination"] as? [String: Any] ?? [:]
                     let nextWorktrees = json["worktrees"] as? [[String: Any]] ?? []
                     let nextLinkedContracts = json["linkedContracts"] as? [[String: Any]] ?? []
@@ -252,7 +304,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 let reason = radarErrorSummary(error, timeoutSeconds: 20)
                 DispatchQueue.main.async {
                     self.pollInFlight = false
-                    guard self.selection.accepts(revision) else { self.pollRadar(); return }
+                    guard self.selection.accepts(revision) else { self.pollRadar(force: true); return }
                     self.consecutivePollFailures += 1
                     self.lastPollError = reason
                     let wasHealthy = self.hasPolled && self.scanAvailable && self.ownershipAvailable && (self.coordination["available"] as? Bool == true)
@@ -787,6 +839,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scanAvailable = false
         consecutivePollFailures = 0
         lastPollError = nil
+        lastStateFingerprint = ""
+        lastFullPollAt = .distantPast
         pendingPollResult = nil
         pendingPollError = nil
         ownershipAvailable = false
@@ -797,7 +851,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         scanErrors = []
         updateStatusButton()
         buildMenu(collisions: [], recentEdits: [], repos: [])
-        pollRadar()
+        pollRadar(force: true)
     }
 
     @objc func copyTextClicked(_ sender: NSMenuItem) {
@@ -812,13 +866,32 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc func scanNowClicked() {
-        pollRadar()
+        pollRadar(force: true)
     }
 
     @objc func quitClicked() {
         NSApplication.shared.terminate(nil)
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        terminateActiveRadarChildren()
+    }
 }
+
+signal(SIGTERM, SIG_IGN)
+signal(SIGINT, SIG_IGN)
+let termSource = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .main)
+termSource.setEventHandler {
+    terminateActiveRadarChildren()
+    NSApplication.shared.terminate(nil)
+}
+termSource.resume()
+let intSource = DispatchSource.makeSignalSource(signal: SIGINT, queue: .main)
+intSource.setEventHandler {
+    terminateActiveRadarChildren()
+    NSApplication.shared.terminate(nil)
+}
+intSource.resume()
 
 let app = NSApplication.shared
 app.setActivationPolicy(.accessory)

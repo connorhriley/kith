@@ -657,10 +657,34 @@ export class BashMerkleGuard {
     }
   }
 
-  private getSnapshotFilePath(agentId: string): string {
+  private getSnapshotFilePath(agentId: string, toolUseId?: string): string {
     const epoch = this.fencing.assertSession(agentId);
-    const safeId = crypto.createHash('sha256').update(`${agentId}:${epoch}`).digest('hex');
+    const key = toolUseId ? `${agentId}:${epoch}:${toolUseId}` : `${agentId}:${epoch}`;
+    const safeId = crypto.createHash('sha256').update(key).digest('hex');
     return path.join(this.coordDb.coordDir, 'snapshots', `${safeId}.json`);
+  }
+
+  private sweptSnapshots = false;
+
+  /** Remove orphaned pre-Bash snapshots from aborted/interrupted tool calls. */
+  public pruneStaleSnapshots(maxAgeMs = 60 * 60 * 1000): number {
+    const dir = path.join(this.coordDb.coordDir, 'snapshots');
+    if (!fs.existsSync(dir)) return 0;
+    const cutoff = Date.now() - maxAgeMs;
+    let removed = 0;
+    try {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        if (!entry.isFile() || !entry.name.endsWith('.json')) continue;
+        const full = path.join(dir, entry.name);
+        try {
+          if (fs.lstatSync(full).mtimeMs < cutoff) {
+            fs.unlinkSync(full);
+            removed++;
+          }
+        } catch { /* Best effort. */ }
+      }
+    } catch { /* Best effort. */ }
+    return removed;
   }
 
   /**
@@ -668,12 +692,31 @@ export class BashMerkleGuard {
    * For any file locked by another active agent, stores a full lossless backup so
    * unauthorized mutations by bash scripts (`sed`, `python`, etc.) can be reverted atomically.
    */
-  public capturePreBashSnapshot(agentId: string, rootDir = this.coordDb.repoRoot): string {
+  public capturePreBashSnapshot(agentId: string, rootDir = this.coordDb.repoRoot, toolUseId?: string): string {
+    if (!this.sweptSnapshots) {
+      this.sweptSnapshots = true;
+      this.pruneStaleSnapshots();
+    }
     const activeLocks = this.lockEngine
       .listLocks()
       .filter((l) => l.owner_agent_id !== agentId);
 
-    const snapPath = this.getSnapshotFilePath(agentId);
+    const snapPath = this.getSnapshotFilePath(agentId, toolUseId);
+    // When no sibling agent holds any lock, a whole-repo Bash snapshot has nothing to protect.
+    if (activeLocks.length === 0) {
+      return snapPath;
+    }
+
+    const literalPaths: string[] = [];
+    let allLiteral = true;
+    for (const lock of activeLocks) {
+      if (lock.pattern.startsWith('symbol:') || /[*?[\]{}]/.test(lock.pattern)) {
+        allLiteral = false;
+        break;
+      }
+      literalPaths.push(lock.pattern.replace(/\\/g, '/').replace(/^\.\//, ''));
+    }
+
     let prevEntries: Record<string, FileSnapshotEntry> = {};
     if (fs.existsSync(snapPath)) {
       try {
@@ -684,16 +727,23 @@ export class BashMerkleGuard {
 
     const now = Date.now();
     const entries: Record<string, FileSnapshotEntry> = {};
-    const files = this.walkWorkspaceFiles(rootDir);
+    const uniqueLiteralPaths = allLiteral ? [...new Set(literalPaths)] : [];
+    const files = allLiteral
+      ? uniqueLiteralPaths
+          .map((rel) => path.join(rootDir, rel))
+          .filter((abs) => {
+            try { return fs.statSync(abs).isFile(); } catch { return false; }
+          })
+      : this.walkWorkspaceFiles(rootDir);
 
     for (const absPath of files) {
       const relPath = path.relative(rootDir, absPath).replace(/\\/g, '/');
       const stat = fs.statSync(absPath);
       if (stat.size > 5 * 1024 * 1024) continue; // Skip >5MB binaries
 
-      const lockedByOther = activeLocks.some((l) =>
-        LockEngine.patternsOverlap(relPath, l.pattern)
-      );
+      const lockedByOther = allLiteral
+        ? true
+        : activeLocks.some((l) => LockEngine.patternsOverlap(relPath, l.pattern));
       const cached = prevEntries[relPath];
       const unchanged = cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size && stat.mtimeMs < now - 2000;
       if (unchanged && (!lockedByOther || cached.backupContentBase64 !== undefined)) {
@@ -720,7 +770,12 @@ export class BashMerkleGuard {
 
     fs.writeFileSync(
       snapPath,
-      JSON.stringify({ timestamp: Date.now(), rootDir, entries }),
+      JSON.stringify({
+        timestamp: Date.now(),
+        rootDir,
+        ...(allLiteral ? { lockedOnlyPaths: uniqueLiteralPaths } : {}),
+        entries,
+      }),
       { encoding: 'utf8', mode: 0o600 }
     );
     return snapPath;
@@ -736,8 +791,14 @@ export class BashMerkleGuard {
     command: string;
     rootDir?: string;
     restoreLockedFiles?: boolean;
+    toolUseId?: string;
   }): BashGuardPostReport {
-    const snapPath = this.getSnapshotFilePath(params.agentId);
+    const snapPath = this.getSnapshotFilePath(params.agentId, params.toolUseId);
+    const readOnlyCmd = isReadOnlyShellCommand(params.command);
+    if (!params.restoreLockedFiles && readOnlyCmd) {
+      try { if (fs.existsSync(snapPath)) fs.unlinkSync(snapPath); } catch { /* ignore */ }
+      return { allowed: true, authorizedModifiedFiles: [], quarantinedViolations: [] };
+    }
     if (!fs.existsSync(snapPath)) {
       return { allowed: true, authorizedModifiedFiles: [], quarantinedViolations: [] };
     }
@@ -745,12 +806,19 @@ export class BashMerkleGuard {
     const rawSnap = JSON.parse(fs.readFileSync(snapPath, 'utf8')) as {
       timestamp: number;
       rootDir: string;
+      lockedOnlyPaths?: string[];
       entries: Record<string, FileSnapshotEntry>;
     };
     const rootDir = params.rootDir ?? rawSnap.rootDir ?? this.coordDb.repoRoot;
     const beforeEntries = rawSnap.entries;
 
-    const currentFiles = this.walkWorkspaceFiles(rootDir);
+    const currentFiles = Array.isArray(rawSnap.lockedOnlyPaths)
+      ? rawSnap.lockedOnlyPaths
+          .map((rel) => path.join(rootDir, rel))
+          .filter((abs) => {
+            try { return fs.statSync(abs).isFile(); } catch { return false; }
+          })
+      : this.walkWorkspaceFiles(rootDir);
     const seenCurrentRelPaths = new Set<string>();
     const candidates: Array<{ relPath: string; buf: Buffer | null; prev: FileSnapshotEntry | null }> = [];
     const authorizedModifiedFiles: string[] = [];
@@ -794,7 +862,6 @@ export class BashMerkleGuard {
         .map((a) => a.id)
     );
     const myLocks = this.lockEngine.listLocks().filter((l) => l.owner_agent_id === params.agentId);
-    const readOnlyCmd = isReadOnlyShellCommand(params.command);
 
     for (const c of candidates) {
       if (ignored.has(c.relPath)) continue;

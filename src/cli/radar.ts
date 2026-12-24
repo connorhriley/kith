@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import {spawn} from 'node:child_process';
+import {stableNodeExecPath} from './runtime.js';
 
 /** Use the retained runtime, and acknowledge native startup rather than just a successful spawn. */
 export async function startRadar(workspace: string, cli: string, timeoutMs = 8000): Promise<'started' | 'running'> {
@@ -8,7 +9,7 @@ export async function startRadar(workspace: string, cli: string, timeoutMs = 800
   if (!fs.existsSync(helper)) throw new Error('Menu-bar helper is missing; reinstall Kith or build it with pnpm build:menubar.');
   const target = fs.realpathSync(workspace);
   return new Promise((resolve, reject) => {
-    const child = spawn(helper, [target, process.execPath, cli, '--ready'], {detached: true, stdio: ['ignore', 'pipe', 'pipe']});
+    const child = spawn(helper, [target, stableNodeExecPath(), cli, '--ready'], {detached: true, stdio: ['ignore', 'pipe', 'pipe']});
     let output = '', errors = '', settled = false;
     const finish = (error?: Error, state?: 'started' | 'running') => {
       if (settled) return;

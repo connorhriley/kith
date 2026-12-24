@@ -1,12 +1,14 @@
 import { discoverRepository } from '../core/repository.js';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs';
+import { isReadOnlyShellCommand } from '../core/bash-guard.js';
 import { LockEngine } from '../core/locks.js';
 import { KithEngine } from '../core/engine.js';
 
 export interface HookInputPayload {
   session_id?: string;
   agent_id?: string;
+  tool_use_id?: string;
   tool_name?: string;
   tool_input?: {
     file_path?: string;
@@ -54,6 +56,7 @@ export class HookHandler {
     toolName: string;
     filePath?: string;
     command?: string;
+    toolUseId?: string;
   }): { allowed: boolean; exitCode: number; message: string } {
     this.engine.fencing.assertSession(params.agentId);
 
@@ -85,16 +88,20 @@ export class HookHandler {
         );
       }
 
-      // Auto-acquire an advisory/exclusive file lock if the file was unlocked so sibling agents see it immediately
-      const acquired = this.engine.locks.acquireLocks({
-        agentId: params.agentId,
-        patterns: [params.filePath],
-        lockType: 'file',
-        reason: `Auto-locked on ${params.toolName}`,
-      });
+      // Auto-acquire an exclusive file lock only when this agent does not already hold a fresh
+      // lock on the exact file. Re-acquiring on every edit creates unnecessary write-lock convoys
+      // and duplicate `locks_acquired` event bloat.
+      if (!check.alreadyLockedBySelf) {
+        const acquired = this.engine.locks.acquireLocks({
+          agentId: params.agentId,
+          patterns: [params.filePath],
+          lockType: 'file',
+          reason: `Auto-locked on ${params.toolName}`,
+        });
 
-      if (!acquired.ok) {
-        return this.conflict('[KITH LOCK GUARD] Another agent acquired the file lock. Retry after resolving the conflict.');
+        if (!acquired.ok) {
+          return this.conflict('[KITH LOCK GUARD] Another agent acquired the file lock. Retry after resolving the conflict.');
+        }
       }
       const driftNotice = this.engine.consumeHeadDriftNotice(params.agentId, params.filePath);
       return { allowed: true, exitCode: 0, message: driftNotice ?? '' };
@@ -113,10 +120,16 @@ export class HookHandler {
       const conflict = !safety.safe ? this.conflict(`[KITH BASH FIREWALL] ${safety.reason}`) : null;
       if (conflict && !conflict.allowed) return conflict;
 
-      this.engine.bashGuard.capturePreBashSnapshot(
-        params.agentId,
-        agent?.worktree_path ?? this.engine.coordDb.repoRoot
-      );
+      // Purely observational commands (ls, git status, rg, tail, echo, etc.) are skipped in
+      // post-Bash verification anyway; avoid walking the entire workspace and serializing
+      // multi-MB snapshot JSONs before them.
+      if (!isReadOnlyShellCommand(cmd)) {
+        this.engine.bashGuard.capturePreBashSnapshot(
+          params.agentId,
+          agent?.worktree_path ?? this.engine.coordDb.repoRoot,
+          params.toolUseId
+        );
+      }
       const driftNotice = this.engine.consumeHeadDriftNotice(params.agentId);
       if (conflict) {
         return {
@@ -141,6 +154,7 @@ export class HookHandler {
     toolName: string;
     filePath?: string;
     command?: string;
+    toolUseId?: string;
   }): { allowed: boolean; exitCode: number; warnings: string[]; deltaFooter: string } {
     const agent = this.engine.fencing.getAgent(params.agentId);
     if (params.filePath) {
@@ -186,6 +200,7 @@ export class HookHandler {
         agentId: params.agentId,
         command: params.command ?? 'bash',
         rootDir: agent?.worktree_path ?? this.engine.coordDb.repoRoot,
+        toolUseId: params.toolUseId,
       });
 
       if (!report.allowed) {

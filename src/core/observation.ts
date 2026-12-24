@@ -153,9 +153,11 @@ function withReadOnlySnapshot<T>(
     if (!consistent || !scratch) {
       throw new Error('Coordination state changed during snapshot; stop writers or retry');
     }
-    db = new (sqliteDatabase())(path.join(scratch, 'state.db'), { readOnly: true });
+    const snapDbPath = path.join(scratch, 'state.db');
+    const snapSize = (() => { try { return fs.statSync(snapDbPath).size; } catch { return 0; } })();
+    db = new (sqliteDatabase())(snapDbPath, { readOnly: true });
     db.exec('PRAGMA query_only=ON; PRAGMA busy_timeout=1000; BEGIN');
-    const schemaVersion = CoordDatabase.inspectSchema(db);
+    const schemaVersion = CoordDatabase.inspectSchema(db, { fileSizeBytes: snapSize });
     if (schemaVersion < 2) {
       throw new Error('Offline observation requires schema 2 or newer; preserve state and upgrade with clients stopped');
     }

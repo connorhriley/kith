@@ -1,9 +1,10 @@
 import crypto from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { sqliteDatabase } from './db.js';
-import { discoverRepository } from './repository.js';
+import { detectCloudSyncProvider, discoverRepository } from './repository.js';
 import { withOwnedTempDir } from './temp-dirs.js';
 
 export type RepairAction = 'moved-sidecars' | 'kept-sidecars' | 'nothing-to-do' | 'refused';
@@ -27,6 +28,7 @@ export interface WalDiagnosis {
 export interface RepairReport {
   ok: boolean;
   action: RepairAction;
+  reason: string;
   repository: string;
   database: string;
   backupDir?: string;
@@ -192,6 +194,22 @@ function judge(dbPath: string): Judgement {
   const hasShm = fs.existsSync(shm);
   const journalBytes = fs.existsSync(journal) ? fs.statSync(journal).size : 0;
   const strays = listStrays(coordDir);
+  if (fs.existsSync(dbPath) && !hasWal && !hasShm && strays.length === 0 && journalBytes === 0) {
+    return {
+      diagnosis: {
+        applicable: false,
+        ok: true,
+        verdict: 'none',
+        detail: 'No WAL sidecars.',
+        main: { integrity: 'ok', fencingEpoch: null },
+        withWal: null,
+        frameEpoch: null,
+      },
+      moveCanonical: false,
+      moveStrays: [],
+      keepStrays: [],
+    };
+  }
   const main = fs.existsSync(dbPath) ? viewWith(dbPath) : { integrity: 'absent' as const, fencingEpoch: null };
   const withWal = hasWal ? viewWith(dbPath, wal, hasShm ? shm : undefined) : null;
   const walOnly = hasWal ? viewWith(dbPath, wal) : null;
@@ -433,12 +451,18 @@ export function repairCoordinationDatabase(directory: string, options: RepairOpt
   const layout = discoverRepository(directory);
   const dbPath = path.join(layout.coordDir, 'state.db');
   const notes: string[] = [];
-  const report = (partial: Omit<RepairReport, 'repository' | 'database' | 'notes'> & { notes?: string[] }): RepairReport => ({
-    repository: layout.checkoutRoot,
-    database: dbPath,
-    notes: partial.notes ?? notes,
-    ...partial,
-  });
+  const report = (
+    partial: Omit<RepairReport, 'repository' | 'database' | 'notes' | 'reason'> & { notes?: string[]; reason?: string }
+  ): RepairReport => {
+    const resolvedNotes = partial.notes ?? notes;
+    return {
+      repository: layout.checkoutRoot,
+      database: dbPath,
+      reason: partial.reason ?? resolvedNotes[0] ?? partial.action,
+      notes: resolvedNotes,
+      ...partial,
+    };
+  };
   if (!fs.existsSync(dbPath)) {
     const sidecars = CANONICAL_SIDECARS.some((suffix) => fs.existsSync(dbPath + suffix)) || listStrays(layout.coordDir).length > 0;
     return report({
@@ -465,7 +489,9 @@ export function repairCoordinationDatabase(directory: string, options: RepairOpt
       notes: [`A process has the coordination database open (${holders.holders.map((pid) => `pid ${pid}`).join(', ')}). Stop Kith clients and run kith repair again. Nothing was moved.`],
     });
   }
-  const backupDir = path.join(layout.coordDir, 'repair-backups', stamp());
+  const backupDir = detectCloudSyncProvider(layout.coordDir)
+    ? path.join(os.tmpdir(), `kith-repair-backup-${path.basename(layout.checkoutRoot)}-${stamp()}`)
+    : path.join(layout.coordDir, 'repair-backups', stamp());
   fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
   try {
     const manifest: Array<{ name: string; bytes: number; sha256: string }> = [];

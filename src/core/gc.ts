@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
+import { CoordDatabase } from './db.js';
 import { discoverRepository, isWithin, physicalPath } from './repository.js';
 import { KithEngine } from './engine.js';
 import type { ListedWorktree } from './worktree-adopt.js';
@@ -184,6 +185,7 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
   try {
     if (!dryRun) {
       report.reapedAgents = engine.fencing.reapDeadAgents().length;
+      try { engine.fencing.purgeIgnoredClaims(true, { includeCatalog: true }); } catch { /* Best effort */ }
       engine.coordDb.db
         .prepare("DELETE FROM handoffs WHERE task_id IS NULL AND summary = 'Session stopped with uncommitted changes.'")
         .run();
@@ -296,20 +298,44 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
       }
     }
 
-    for (const dirName of ['snapshots', 'quarantine']) {
+    const snapshotCutoff = Math.max(cutoff, now - 60 * 60 * 1000);
+    for (const [dirName, artifactCutoff] of [
+      ['snapshots', snapshotCutoff],
+      ['quarantine', cutoff],
+    ] as const) {
       const dir = path.join(layout.coordDir, dirName);
       if (!fs.existsSync(dir)) continue;
       for (const entry of fs.readdirSync(dir)) {
         const full = path.join(dir, entry);
         try {
           const stat = fs.lstatSync(full);
-          if (stat.mtimeMs < cutoff) {
+          if (stat.mtimeMs < artifactCutoff) {
             report.prunedArtifacts++;
             if (!dryRun) fs.rmSync(full, { recursive: true, force: true });
           }
         } catch { /* ignore */ }
       }
     }
+
+    const deltaSeenDir = path.join(layout.coordDir, 'delta-seen');
+    if (fs.existsSync(deltaSeenDir)) {
+      const activeSafeIds = new Set(activeAgents.map((a) => `${a.id.replace(/[^a-zA-Z0-9_-]/g, '_')}.json`));
+      for (const entry of fs.readdirSync(deltaSeenDir)) {
+        if (!entry.endsWith('.json') || activeSafeIds.has(entry)) continue;
+        const full = path.join(deltaSeenDir, entry);
+        try {
+          if (fs.lstatSync(full).mtimeMs < snapshotCutoff) {
+            report.prunedArtifacts++;
+            if (!dryRun) fs.rmSync(full, { force: true });
+          }
+        } catch { /* ignore */ }
+      }
+    }
+
+    const maxEventId = Number(
+      (engine.coordDb.db.prepare('SELECT COALESCE(MAX(id), 0) AS max_id FROM events').get() as { max_id?: number } | undefined)?.max_id ?? 0
+    );
+    const eventIdCutoff = Math.max(0, maxEventId - CoordDatabase.MAX_RETAINED_EVENTS);
 
     if (dryRun) {
       report.prunedExpiredLocks = Number(
@@ -327,7 +353,7 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
       ]);
       report.prunedDoneTasks = prunedTaskSet.size;
       report.prunedOldEvents = Number(
-        (engine.coordDb.db.prepare('SELECT COUNT(*) AS n FROM events WHERE timestamp < ?').get(cutoff) as { n: number }).n
+        (engine.coordDb.db.prepare('SELECT COUNT(*) AS n FROM events WHERE timestamp < ? OR id <= ?').get(cutoff, eventIdCutoff) as { n: number }).n
       );
       const deadRows = engine.coordDb.db.prepare(
         "SELECT id FROM agents WHERE status != 'active' AND (last_heartbeat_at < ? OR id LIKE 'auto-%')"
@@ -356,7 +382,7 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
           report.prunedDoneTasks++;
         }
         report.prunedOldEvents = Number(
-          engine.coordDb.db.prepare('DELETE FROM events WHERE timestamp < ?').run(cutoff).changes
+          engine.coordDb.db.prepare('DELETE FROM events WHERE timestamp < ? OR id <= ?').run(cutoff, eventIdCutoff).changes
         );
         engine.coordDb.db.prepare('DELETE FROM quarantine WHERE created_at < ?').run(cutoff);
         const deadRows = engine.coordDb.db.prepare(
@@ -382,13 +408,19 @@ export function gcCoordination(directory = process.cwd(), options: GcOptions = {
         const freelistPages = Number(
           (engine.coordDb.db.prepare('PRAGMA freelist_count').get() as { freelist_count?: number } | undefined)?.freelist_count ?? 0
         );
+        const autoVacuumMode = Number(
+          (engine.coordDb.db.prepare('PRAGMA auto_vacuum').get() as { auto_vacuum?: number } | undefined)?.auto_vacuum ?? 0
+        );
         const shouldVacuum =
           freelistPages >= 256 ||
           report.prunedOldEvents >= 500 ||
           report.prunedOperations >= 100 ||
-          (sizeBefore > 8 * 1024 * 1024 && freelistPages > 0);
+          (sizeBefore > 8 * 1024 * 1024 && (freelistPages > 0 || autoVacuumMode !== 2));
         if (shouldVacuum) {
           engine.coordDb.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
+          if (autoVacuumMode !== 2) {
+            engine.coordDb.db.exec('PRAGMA auto_vacuum = INCREMENTAL');
+          }
           engine.coordDb.db.exec('VACUUM');
           engine.coordDb.db.exec('PRAGMA wal_checkpoint(TRUNCATE)');
           const sizeAfter = fs.statSync(dbPath).size;

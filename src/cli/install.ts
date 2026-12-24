@@ -8,6 +8,7 @@ import { installAutostart, waitForHostAutostartRunning, type AutostartResult } f
 import { applySetupPlan } from './setup-ledger.js';
 import { claudeInstallHookNote, claudeKithPluginStatus } from './claude-plugin.js';
 import { kithPackageRoot, pruneUnreferencedRuntimes } from './runtime-pin.js';
+import { stableNodeExecPath } from './runtime.js';
 import { setupRuntime, verifySetupRuntime } from './setup-runtime.js';
 import { startRadar } from './radar.js';
 
@@ -114,7 +115,7 @@ function configureClaudeGlobalHooks(
   }
 
   const hooks: Record<string, any[]> = parsed.hooks ? { ...parsed.hooks } : {};
-  const nodeExec = physicalPath(process.execPath);
+  const nodeExec = stableNodeExecPath();
   const cli = physicalPath(cliPath);
   const prefix = `${quoteCommand(nodeExec)} ${quoteCommand(cli)}`;
 
@@ -210,7 +211,7 @@ function configureCursorGlobalHooks(
   }
 
   const hooks: Record<string, any[]> = parsed.hooks ? { ...parsed.hooks } : {};
-  const nodeExec = physicalPath(process.execPath);
+  const nodeExec = stableNodeExecPath();
   const cli = physicalPath(cliPath);
   const prefix = `${quoteCommand(nodeExec)} ${quoteCommand(cli)}`;
 

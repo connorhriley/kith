@@ -17,8 +17,23 @@ const require = createRequire(import.meta.url);
 
 function openSqlite(filePath: string): SqliteDatabaseSync {
   const { DatabaseSync } = require('node:sqlite') as typeof import('node:sqlite');
-  const db = new DatabaseSync(filePath);
-  db.exec('PRAGMA busy_timeout = 3000; PRAGMA journal_mode = WAL;');
+  let db: SqliteDatabaseSync;
+  try {
+    db = new DatabaseSync(filePath, { timeout: 3000 });
+  } catch {
+    db = new DatabaseSync(filePath);
+  }
+  db.exec('PRAGMA busy_timeout = 3000;');
+  const userVersion = Number(
+    (db.prepare('PRAGMA user_version').get() as { user_version?: number } | undefined)?.user_version ?? 0
+  );
+  if (userVersion >= 2) {
+    return db;
+  }
+  const mode = (db.prepare('PRAGMA journal_mode').get() as { journal_mode?: string } | undefined)?.journal_mode;
+  if (mode?.toLowerCase() !== 'wal') {
+    db.exec('PRAGMA journal_mode = WAL;');
+  }
   const existingCols = db.prepare('PRAGMA table_info(presence)').all() as Array<{ name: string; pk: number }>;
   const pkCount = existingCols.filter((c) => c.pk > 0).length;
   if (existingCols.length > 0 && pkCount < 2) {
@@ -72,6 +87,7 @@ function openSqlite(filePath: string): SqliteDatabaseSync {
       UPDATE presence SET recent_files_json = touched_files_json WHERE recent_files_json = '[]';
     `);
   }
+  db.exec('PRAGMA user_version = 2;');
   return db;
 }
 
@@ -379,34 +395,69 @@ function isPidAlive(pid: number): boolean {
   }
 }
 
-function pruneDeadPresence(db: SqliteDatabaseSync, now: number): void {
+function pruneDeadPresence(db: SqliteDatabaseSync, now: number, inTransaction = false): void {
   const rows = db.prepare('SELECT session_key, repo_common_dir, pid, last_seen_at FROM presence').all() as Array<{
     session_key: string;
     repo_common_dir: string;
     pid: number;
     last_seen_at: number;
   }>;
+  const deadKeys: string[] = [];
+  const expiredPairs: Array<{ repoCommonDir: string; sessionKey: string }> = [];
   for (const row of rows) {
     if (!isPidAlive(row.pid)) {
-      db.prepare('DELETE FROM presence WHERE session_key = ?').run(row.session_key);
-      db.prepare('DELETE FROM capabilities WHERE session_key = ?').run(row.session_key);
+      deadKeys.push(row.session_key);
     } else {
       const ttl = isScopedSessionKey(row.session_key) ? FencingAndAgentManager.DEFAULT_LEASE_MS : PRESENCE_TTL_MS;
       if (row.last_seen_at < now - ttl) {
-        db.prepare('DELETE FROM presence WHERE repo_common_dir = ? AND session_key = ?').run(row.repo_common_dir, row.session_key);
-        db.prepare('DELETE FROM capabilities WHERE repo_common_dir = ? AND session_key = ?').run(row.repo_common_dir, row.session_key);
+        expiredPairs.push({ repoCommonDir: row.repo_common_dir, sessionKey: row.session_key });
       }
     }
   }
-  db.prepare(`
-    DELETE FROM capabilities
+  const hasOrphanCap = Boolean(db.prepare(`
+    SELECT 1 FROM capabilities
     WHERE updated_at < CASE WHEN session_key LIKE '%::%' THEN ? ELSE ? END
       AND NOT EXISTS (
         SELECT 1 FROM presence p
         WHERE p.repo_common_dir = capabilities.repo_common_dir
           AND p.session_key = capabilities.session_key
       )
-  `).run(now - FencingAndAgentManager.DEFAULT_LEASE_MS, now - PRESENCE_TTL_MS);
+    LIMIT 1
+  `).get(now - FencingAndAgentManager.DEFAULT_LEASE_MS, now - PRESENCE_TTL_MS));
+  if (!deadKeys.length && !expiredPairs.length && !hasOrphanCap) return;
+  const runDeletes = () => {
+    for (const key of deadKeys) {
+      db.prepare('DELETE FROM presence WHERE session_key = ?').run(key);
+      db.prepare('DELETE FROM capabilities WHERE session_key = ?').run(key);
+    }
+    for (const pair of expiredPairs) {
+      db.prepare('DELETE FROM presence WHERE repo_common_dir = ? AND session_key = ?').run(pair.repoCommonDir, pair.sessionKey);
+      db.prepare('DELETE FROM capabilities WHERE repo_common_dir = ? AND session_key = ?').run(pair.repoCommonDir, pair.sessionKey);
+    }
+    if (hasOrphanCap) {
+      db.prepare(`
+        DELETE FROM capabilities
+        WHERE updated_at < CASE WHEN session_key LIKE '%::%' THEN ? ELSE ? END
+          AND NOT EXISTS (
+            SELECT 1 FROM presence p
+            WHERE p.repo_common_dir = capabilities.repo_common_dir
+              AND p.session_key = capabilities.session_key
+          )
+      `).run(now - FencingAndAgentManager.DEFAULT_LEASE_MS, now - PRESENCE_TTL_MS);
+    }
+  };
+  if (inTransaction) {
+    runDeletes();
+    return;
+  }
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    runDeletes();
+    db.exec('COMMIT');
+  } catch (err) {
+    try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+    throw err;
+  }
 }
 
 export function recordPresence(
@@ -423,51 +474,58 @@ export function recordPresence(
 ): ActivePresence[] {
   const now = Date.now();
   return withPresenceDb(home, true, (db) => {
-    pruneDeadPresence(db, now);
-    const existing = db.prepare('SELECT touched_files_json, recent_files_json, created_at FROM presence WHERE repo_common_dir = ? AND session_key = ?')
-      .get(params.repoCommonDir, params.sessionKey) as { touched_files_json?: string; recent_files_json?: string; created_at?: number } | undefined;
-    let touched: string[] = [];
-    let recent: string[] = [];
-    if (!params.clearTouchedFiles && existing?.touched_files_json) {
-      try {
-        const parsed = JSON.parse(existing.touched_files_json);
-        if (Array.isArray(parsed)) touched = parsed.filter((x): x is string => typeof x === 'string');
-      } catch { /* ignore */ }
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      pruneDeadPresence(db, now, true);
+      const existing = db.prepare('SELECT touched_files_json, recent_files_json, created_at FROM presence WHERE repo_common_dir = ? AND session_key = ?')
+        .get(params.repoCommonDir, params.sessionKey) as { touched_files_json?: string; recent_files_json?: string; created_at?: number } | undefined;
+      let touched: string[] = [];
+      let recent: string[] = [];
+      if (!params.clearTouchedFiles && existing?.touched_files_json) {
+        try {
+          const parsed = JSON.parse(existing.touched_files_json);
+          if (Array.isArray(parsed)) touched = parsed.filter((x): x is string => typeof x === 'string');
+        } catch { /* ignore */ }
+      }
+      const rawRecent = existing?.recent_files_json && existing.recent_files_json !== '[]'
+        ? existing.recent_files_json
+        : existing?.touched_files_json;
+      if (rawRecent) {
+        try {
+          const parsedRecent = JSON.parse(rawRecent);
+          if (Array.isArray(parsedRecent)) recent = parsedRecent.filter((x): x is string => typeof x === 'string');
+        } catch { /* ignore */ }
+      }
+      if (params.filePath) {
+        touched = [params.filePath, ...touched.filter(f => f !== params.filePath)].slice(0, 50);
+        recent = [params.filePath, ...recent.filter(f => f !== params.filePath)].slice(0, 10);
+      }
+      db.prepare(`
+        INSERT INTO presence (session_key, repo_common_dir, checkout_root, client, pid, touched_files_json, recent_files_json, created_at, last_seen_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(repo_common_dir, session_key) DO UPDATE SET
+          checkout_root = excluded.checkout_root,
+          client = excluded.client,
+          pid = excluded.pid,
+          touched_files_json = excluded.touched_files_json,
+          recent_files_json = excluded.recent_files_json,
+          last_seen_at = excluded.last_seen_at
+      `).run(
+        params.sessionKey,
+        params.repoCommonDir,
+        params.checkoutRoot,
+        params.client,
+        params.pid,
+        JSON.stringify(touched),
+        JSON.stringify(recent),
+        existing?.created_at ?? now,
+        now
+      );
+      db.exec('COMMIT');
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch { /* ignore */ }
+      throw err;
     }
-    const rawRecent = existing?.recent_files_json && existing.recent_files_json !== '[]'
-      ? existing.recent_files_json
-      : existing?.touched_files_json;
-    if (rawRecent) {
-      try {
-        const parsedRecent = JSON.parse(rawRecent);
-        if (Array.isArray(parsedRecent)) recent = parsedRecent.filter((x): x is string => typeof x === 'string');
-      } catch { /* ignore */ }
-    }
-    if (params.filePath) {
-      touched = [params.filePath, ...touched.filter(f => f !== params.filePath)].slice(0, 50);
-      recent = [params.filePath, ...recent.filter(f => f !== params.filePath)].slice(0, 10);
-    }
-    db.prepare(`
-      INSERT INTO presence (session_key, repo_common_dir, checkout_root, client, pid, touched_files_json, recent_files_json, created_at, last_seen_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(repo_common_dir, session_key) DO UPDATE SET
-        checkout_root = excluded.checkout_root,
-        client = excluded.client,
-        pid = excluded.pid,
-        touched_files_json = excluded.touched_files_json,
-        recent_files_json = excluded.recent_files_json,
-        last_seen_at = excluded.last_seen_at
-    `).run(
-      params.sessionKey,
-      params.repoCommonDir,
-      params.checkoutRoot,
-      params.client,
-      params.pid,
-      JSON.stringify(touched),
-      JSON.stringify(recent),
-      existing?.created_at ?? now,
-      now
-    );
     const rows = db.prepare(`
       SELECT p.*, c.agent_id
       FROM presence p
@@ -891,12 +949,22 @@ export function promoteAutoSession(
         inheritScopedWorktree(home, engine, params.repoCommonDir, peer.sessionKey, peerSession.agentId);
       }
       if (peerSession && peer.touchedFiles.length) {
-        engine.locks.acquireLocks({
-          agentId: peerSession.agentId,
-          patterns: peer.touchedFiles,
-          lockType: 'file',
-          reason: `Auto-locked from earlier solo edit (${peer.client})`,
-        });
+        // Only lock solo-touched files that the peer does not already actively hold.
+        // Re-locking every peer's touched files on every hook call turns N active sessions
+        // into O(N^2) serialized SQLite write locks and tens of thousands of duplicate events.
+        const heldRows = engine.coordDb.db
+          .prepare('SELECT pattern FROM locks WHERE owner_agent_id = ? AND expires_at > ?')
+          .all(peerSession.agentId, now + 60_000) as Array<{ pattern: string }>;
+        const heldPatterns = new Set(heldRows.map((r) => (r.pattern.startsWith('file:') ? r.pattern.slice(5) : r.pattern)));
+        const missingFiles = peer.touchedFiles.filter((file) => !heldPatterns.has(file));
+        if (missingFiles.length) {
+          engine.locks.acquireLocks({
+            agentId: peerSession.agentId,
+            patterns: missingFiles,
+            lockType: 'file',
+            reason: `Auto-locked from earlier solo edit (${peer.client})`,
+          });
+        }
       }
     } catch { /* Best effort for sibling peers whose PID may not be inspectable. */ }
   }
