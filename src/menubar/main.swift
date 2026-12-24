@@ -460,7 +460,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 _ = actionItem(
                     "Open in Cursor",
                     action: #selector(openInCursorClicked(_:)),
-                    icon: ClientIconLibrary.shared.icon(for: .cursor, size: 15),
+                    icon: ClientIconLibrary.shared.icon(for: .cursor, size: 16),
                     object: targetPath,
                     in: target
                 )
@@ -469,7 +469,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     _ = actionItem(
                         "Open in \(ed.name)",
                         action: #selector(openInEditorClicked(_:)),
-                        icon: ClientIconLibrary.shared.icon(for: ed.brand, size: 15),
+                        icon: ClientIconLibrary.shared.icon(for: ed.brand, size: 16),
                         object: [ed.appPath, ed.cliPath ?? "", targetPath],
                         in: target
                     )
@@ -511,7 +511,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 alt.target = self
                 alt.isAlternate = true
                 alt.keyEquivalentModifierMask = [.option]
-                alt.image = ClientIconLibrary.shared.icon(for: sec.brand, size: 15)
+                alt.image = ClientIconLibrary.shared.icon(for: sec.brand, size: 16)
                 alt.representedObject = [sec.appPath, sec.cliPath ?? "", fullPath]
                 if #available(macOS 14.4, *), let d = cleanDir {
                     alt.subtitle = radarLabel(d)
@@ -608,10 +608,9 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 addedTopSection = true
             }
 
-            // 2. Active Sessions with transparent floating client logos, native subtitles & badges.
+            // 2. Active Sessions: crisp single-line rows matching native macOS menu rhythm; full depth inside submenu.
             if !working.isEmpty {
                 if addedTopSection { menu.addItem(NSMenuItem.separator()) }
-                sectionHeading("Sessions")
                 for row in working.prefix(8) {
                     let agentId = row["agentId"] as? String ?? "agent"
                     let clientRaw = row["client"] as? String ?? ""
@@ -625,25 +624,13 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let lastSeenMs = (row["lastSeenAt"] as? NSNumber)?.int64Value ?? 0
                     let relTime = radarRelativeTime(epochMs: lastSeenMs)
 
-                    let title = repoName.isEmpty ? brand.displayName : "\(brand.displayName) · \(repoName)"
-                    let subtitle: String = {
-                        var parts: [String] = []
-                        if !lockedFiles.isEmpty {
-                            parts.append("\(lockedFiles.count) lock\(lockedFiles.count == 1 ? "" : "s")")
-                        }
-                        if !taskTitle.isEmpty {
-                            parts.append(String(taskTitle.prefix(30)))
-                        } else if !lockedFiles.isEmpty {
-                            parts.append(URL(fileURLWithPath: lockedFiles[0]).lastPathComponent)
-                        } else if !recentFiles.isEmpty {
-                            parts.append(URL(fileURLWithPath: recentFiles[0]).lastPathComponent)
-                        }
-                        if !relTime.isEmpty { parts.append(relTime) }
-                        return parts.joined(separator: " · ")
-                    }()
+                    let baseLabel = repoName.isEmpty ? brand.displayName : "\(brand.displayName) · \(repoName)"
+                    let title = lockedFiles.isEmpty
+                        ? baseLabel
+                        : "\(baseLabel) (\(lockedFiles.count))"
 
                     let icon = ClientIconLibrary.shared.icon(for: brand, size: 16)
-                    let detail = submenuItem(title, subtitle: subtitle, icon: icon)
+                    let detail = submenuItem(title, icon: icon)
 
                     var metaParts: [String] = []
                     if !branch.isEmpty { metaParts.append(branch) }
@@ -862,26 +849,26 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         menu.addItem(NSMenuItem.separator())
         if installedEditors.isEmpty {
-            _ = actionItem("Open in Cursor", action: #selector(openInCursorClicked(_:)), icon: ClientIconLibrary.shared.icon(for: .cursor, size: 15), object: watchDir)
+            _ = actionItem("Open in Cursor", action: #selector(openInCursorClicked(_:)), icon: ClientIconLibrary.shared.icon(for: .cursor, size: 16), object: watchDir)
         } else {
             for ed in installedEditors.prefix(2) {
                 _ = actionItem(
                     "Open in \(ed.name)",
                     action: #selector(openInEditorClicked(_:)),
-                    icon: ClientIconLibrary.shared.icon(for: ed.brand, size: 15),
+                    icon: ClientIconLibrary.shared.icon(for: ed.brand, size: 16),
                     object: [ed.appPath, ed.cliPath ?? "", watchDir]
                 )
             }
         }
-        _ = actionItem("Live Fleet", action: #selector(openLiveFleetClicked), icon: makeSymbolIcon("waveform.path.ecg"))
+        _ = actionItem("Live Fleet", action: #selector(openLiveFleetClicked), icon: makeSymbolIcon("terminal"))
         if available {
-            let tools = submenuItem("Tools", icon: makeSymbolIcon("wrench.and.screwdriver"))
+            let tools = submenuItem("More", icon: makeSymbolIcon("ellipsis.circle"))
             _ = actionItem("Copy Workspace Brief", action: #selector(copyBriefClicked), icon: makeSymbolIcon("doc.on.clipboard"), in: tools)
             _ = actionItem("Open Status in Terminal", action: #selector(openStatusInTerminalClicked), icon: makeSymbolIcon("terminal"), in: tools)
             _ = actionItem("Run Audit", action: #selector(runAuditClicked(_:)), icon: makeSymbolIcon("chart.bar.doc.horizontal"), object: watchDir, in: tools)
             tools.addItem(NSMenuItem.separator())
             _ = actionItem("Run Doctor", action: #selector(runDoctorInTerminalClicked), icon: makeSymbolIcon("stethoscope"), in: tools)
-            _ = actionItem("Compact State (GC)", action: #selector(runGCClicked), icon: makeSymbolIcon("arrow.triangle.2.circlepath"), in: tools)
+            _ = actionItem("Compact State", action: #selector(runGCClicked), icon: makeSymbolIcon("arrow.triangle.2.circlepath"), in: tools)
         }
 
         menu.addItem(NSMenuItem.separator())

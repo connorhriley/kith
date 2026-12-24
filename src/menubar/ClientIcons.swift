@@ -57,7 +57,7 @@ func makeKithMarkImage(size: CGFloat, template: Bool) -> NSImage {
     return image
 }
 
-func makeSymbolIcon(_ name: String, color: NSColor? = nil, size: CGFloat = 13.5, weight: NSFont.Weight = .medium) -> NSImage? {
+func makeSymbolIcon(_ name: String, color: NSColor? = nil, size: CGFloat = 13.0, weight: NSFont.Weight = .regular) -> NSImage? {
     let config = NSImage.SymbolConfiguration(pointSize: size, weight: weight)
     guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil)?
         .withSymbolConfiguration(config) else { return nil }
@@ -154,8 +154,8 @@ struct InstalledEditor {
     let cliPath: String?
 }
 
-/// Renders pure transparent-background floating brand glyphs (zero opaque Dock-icon boxes)
-/// designed specifically for native macOS Liquid Glass menus.
+/// Renders optically uniform (~13.5pt visual bounds on a 16pt canvas), pure transparent
+/// monochrome Liquid Glass template marks so every client logo aligns seamlessly with native SF Symbols.
 final class ClientIconLibrary {
     static let shared = ClientIconLibrary()
     private var cache: [String: NSImage] = [:]
@@ -183,7 +183,7 @@ final class ClientIconLibrary {
     func icon(for brand: KithClientBrand, size: CGFloat = 16) -> NSImage {
         let key = "\(brand.rawValue):\(Int(size * 10))"
         if let cached = cache[key] { return cached }
-        let img = buildTransparentIcon(for: brand, size: size)
+        let img = buildUniformTemplateIcon(for: brand, size: size)
         cache[key] = img
         return img
     }
@@ -192,105 +192,139 @@ final class ClientIconLibrary {
         return icon(for: KithClientBrand.resolve(client: client, agentId: agentId), size: size)
     }
 
-    /// Loads an official transparent PNG asset (never an opaque .icns Dock tile) and optionally tints it.
-    private func loadTransparentAsset(paths: [String], size: CGFloat, tint: NSColor?, template: Bool) -> NSImage? {
+    /// Trims built-in transparent padding from a PNG asset and scales its actual ink bounds
+    /// to a uniform optical target size inside a square template canvas.
+    private func loadCroppedTemplateAsset(paths: [String], canvasSize: CGFloat, opticalSize: CGFloat) -> NSImage? {
         let fm = FileManager.default
         for p in paths where fm.fileExists(atPath: p) {
-            guard let src = NSImage(contentsOfFile: p) else { continue }
-            let out = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
+            guard let src = NSImage(contentsOfFile: p),
+                  let cg = src.cgImage(forProposedRect: nil, context: nil, hints: nil) else { continue }
+            let cropped = trimAlphaBounds(cg) ?? cg
+            let w = CGFloat(cropped.width)
+            let h = CGFloat(cropped.height)
+            guard w > 0 && h > 0 else { continue }
+            let scale = opticalSize / max(w, h)
+            let drawW = w * scale
+            let drawH = h * scale
+            let drawRect = NSRect(
+                x: (canvasSize - drawW) / 2.0,
+                y: (canvasSize - drawH) / 2.0,
+                width: drawW,
+                height: drawH
+            )
+            let croppedNS = NSImage(cgImage: cropped, size: NSSize(width: w, height: h))
+            let out = NSImage(size: NSSize(width: canvasSize, height: canvasSize), flipped: false) { rect in
                 NSGraphicsContext.current?.imageInterpolation = .high
-                let inset = rect.insetBy(dx: size * 0.04, dy: size * 0.04)
-                src.draw(in: inset, from: .zero, operation: .sourceOver, fraction: 1.0)
-                if let tint = tint {
-                    tint.set()
-                    rect.fill(using: .sourceAtop)
-                }
+                croppedNS.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                NSColor.black.set()
+                rect.fill(using: .sourceAtop)
                 return true
             }
-            out.isTemplate = template
+            out.isTemplate = true
             return out
         }
         return nil
     }
 
-    private func buildTransparentIcon(for brand: KithClientBrand, size: CGFloat) -> NSImage {
+    private func trimAlphaBounds(_ cg: CGImage) -> CGImage? {
+        let width = cg.width
+        let height = cg.height
+        guard width > 0, height > 0 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: width * height * 4)
+        guard let ctx = CGContext(
+            data: &bytes,
+            width: width,
+            height: height,
+            bitsPerComponent: 8,
+            bytesPerRow: width * 4,
+            space: CGColorSpaceCreateDeviceRGB(),
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else { return nil }
+        ctx.draw(cg, in: CGRect(x: 0, y: 0, width: width, height: height))
+
+        var minX = width, minY = height, maxX = -1, maxY = -1
+        for y in 0..<height {
+            let rowOffset = y * width * 4
+            for x in 0..<width {
+                if bytes[rowOffset + x * 4 + 3] > 18 {
+                    if x < minX { minX = x }
+                    if x > maxX { maxX = x }
+                    if y < minY { minY = y }
+                    if y > maxY { maxY = y }
+                }
+            }
+        }
+        guard maxX >= minX, maxY >= minY else { return nil }
+        return cg.cropping(to: CGRect(x: minX, y: minY, width: maxX - minX + 1, height: maxY - minY + 1))
+    }
+
+    private func buildUniformTemplateIcon(for brand: KithClientBrand, size: CGFloat) -> NSImage {
+        let optical = size * 0.84 // ~13.4pt visual bounds inside 16pt canvas
+
         switch brand {
         case .claude:
-            let terracotta = NSColor(srgbRed: 0.85, green: 0.467, blue: 0.341, alpha: 1.0)
-            if let asset = loadTransparentAsset(
+            if let asset = loadCroppedTemplateAsset(
                 paths: [
                     "/Applications/Claude.app/Contents/Resources/TrayIconTemplate@3x.png",
                     "/Applications/Claude.app/Contents/Resources/TrayIconTemplate@2x.png",
                     "/Applications/Claude.app/Contents/Resources/TrayIconTemplate.png"
                 ],
-                size: size,
-                tint: terracotta,
-                template: false
+                canvasSize: size,
+                opticalSize: optical
             ) {
                 return asset
             }
-            return drawTransparentVector(brand, size: size)
+            return drawUniformVector(brand, size: size, opticalSize: optical)
 
         case .antigravity:
-            if let asset = loadTransparentAsset(
+            if let asset = loadCroppedTemplateAsset(
                 paths: [
                     "/Applications/Gemini.app/Contents/Resources/AntigravityLogo.bundle/Assets.xcassets/logo_antigravity_color.imageset/logo_antigravity_color_3x.png",
                     "/Applications/Gemini.app/Contents/Resources/AntigravityLogo.bundle/Assets.xcassets/logo_antigravity_color.imageset/logo_antigravity_color_2x.png"
                 ],
-                size: size,
-                tint: nil,
-                template: false
+                canvasSize: size,
+                opticalSize: optical
             ) {
                 return asset
             }
-            return drawTransparentVector(brand, size: size)
+            return drawUniformVector(brand, size: size, opticalSize: optical)
 
         case .codex:
-            if let asset = loadTransparentAsset(
+            if let asset = loadCroppedTemplateAsset(
                 paths: [
                     "/Applications/ChatGPT.app/Contents/Resources/chatgptTemplate@2x.png",
                     "/Applications/ChatGPT.app/Contents/Resources/chatgptTemplate.png"
                 ],
-                size: size,
-                tint: nil,
-                template: true
+                canvasSize: size,
+                opticalSize: optical
             ) {
                 return asset
             }
-            return drawTransparentVector(brand, size: size)
+            return drawUniformVector(brand, size: size, opticalSize: optical)
 
         case .terminal:
-            return makeSymbolIcon("terminal", size: size * 0.82) ?? drawTransparentVector(.terminal, size: size)
+            return makeSymbolIcon("terminal", size: 13.0, weight: .regular) ?? drawUniformVector(.terminal, size: size, opticalSize: optical)
 
         case .finder:
-            return makeSymbolIcon("folder", size: size * 0.82) ?? drawTransparentVector(.finder, size: size)
+            return makeSymbolIcon("folder", size: 13.0, weight: .regular) ?? drawUniformVector(.finder, size: size, opticalSize: optical)
 
         default:
-            return drawTransparentVector(brand, size: size)
+            return drawUniformVector(brand, size: size, opticalSize: optical)
         }
     }
 
-    /// Pure floating transparent-background vector brand glyphs with zero opaque container boxes.
-    private func drawTransparentVector(_ brand: KithClientBrand, size: CGFloat) -> NSImage {
-        // Must determine template flag BEFORE NSImage's lazy drawingHandler closure runs.
-        let templateMode: Bool = {
-            switch brand {
-            case .cursor, .codex, .opencode, .grok, .terminal, .finder, .generic:
-                return true
-            case .claude, .gemini, .antigravity, .devin, .vscode:
-                return false
-            }
-        }()
+    /// Pure floating transparent monochrome template vector glyphs with uniform optical size.
+    private func drawUniformVector(_ brand: KithClientBrand, size: CGFloat, opticalSize: CGFloat) -> NSImage {
         let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
             let cx = rect.midX
             let cy = rect.midY
-            let r = min(rect.width, rect.height) * 0.44
+            let r = opticalSize * 0.50
+
+            NSColor.black.setFill()
+            NSColor.black.setStroke()
 
             switch brand {
             case .claude:
-                // Organic Claude terracotta starburst (no background box).
-                NSColor(srgbRed: 0.85, green: 0.467, blue: 0.341, alpha: 1.0).setFill()
-                NSColor(srgbRed: 0.85, green: 0.467, blue: 0.341, alpha: 1.0).setStroke()
                 let core = NSBezierPath(ovalIn: NSRect(x: cx - r * 0.24, y: cy - r * 0.24, width: r * 0.48, height: r * 0.48))
                 core.fill()
                 let raySpecs: [(CGFloat, CGFloat, CGFloat)] = [
@@ -309,7 +343,6 @@ final class ClientIconLibrary {
                 }
 
             case .gemini:
-                // Floating 4-point concave Gemini sparkle star with signature blue-violet gradient.
                 let star = NSBezierPath()
                 star.move(to: NSPoint(x: cx, y: cy + r))
                 star.curve(to: NSPoint(x: cx + r, y: cy), controlPoint1: NSPoint(x: cx + r * 0.12, y: cy + r * 0.12), controlPoint2: NSPoint(x: cx + r * 0.12, y: cy + r * 0.12))
@@ -317,14 +350,10 @@ final class ClientIconLibrary {
                 star.curve(to: NSPoint(x: cx - r, y: cy), controlPoint1: NSPoint(x: cx - r * 0.12, y: cy - r * 0.12), controlPoint2: NSPoint(x: cx - r * 0.12, y: cy - r * 0.12))
                 star.curve(to: NSPoint(x: cx, y: cy + r), controlPoint1: NSPoint(x: cx - r * 0.12, y: cy + r * 0.12), controlPoint2: NSPoint(x: cx - r * 0.12, y: cy + r * 0.12))
                 star.close()
-                let grad = NSGradient(colors: [
-                    NSColor(srgbRed: 0.259, green: 0.522, blue: 0.957, alpha: 1.0),
-                    NSColor(srgbRed: 0.608, green: 0.447, blue: 0.796, alpha: 1.0)
-                ])
-                grad?.draw(in: star, angle: -45)
+                star.fill()
 
             case .cursor:
-                // Pure transparent faceted 3D isometric Cursor cube (template: crisp white in dark mode, black in light mode).
+                // Light, crisp isometric cube matching regular SF Symbol optical weight.
                 let dx = r * 0.866
                 let dy = r * 0.50
                 let top = NSPoint(x: cx, y: cy + r)
@@ -335,30 +364,23 @@ final class ClientIconLibrary {
                 let topL = NSPoint(x: cx - dx, y: cy + dy)
                 let center = NSPoint(x: cx, y: cy)
 
-                let fTop = NSBezierPath()
-                fTop.move(to: top); fTop.line(to: topR); fTop.line(to: center); fTop.line(to: topL); fTop.close()
-                NSColor.black.withAlphaComponent(0.35).setFill()
-                fTop.fill()
-
+                // Subtle single-plane fill for 3D legibility without looking chunky.
                 let fRight = NSBezierPath()
                 fRight.move(to: topR); fRight.line(to: botR); fRight.line(to: bot); fRight.line(to: center); fRight.close()
-                NSColor.black.withAlphaComponent(0.68).setFill()
+                NSColor.black.withAlphaComponent(0.32).setFill()
                 fRight.fill()
 
-                let fLeft = NSBezierPath()
-                fLeft.move(to: topL); fLeft.line(to: center); fLeft.line(to: bot); fLeft.line(to: botL); fLeft.close()
-                NSColor.black.withAlphaComponent(0.95).setFill()
-                fLeft.fill()
-
-                let outline = NSBezierPath()
-                outline.move(to: top); outline.line(to: topR); outline.line(to: botR); outline.line(to: bot); outline.line(to: botL); outline.line(to: topL); outline.close()
-                outline.lineWidth = max(0.9, size * 0.055)
-                outline.lineJoinStyle = .round
+                let wire = NSBezierPath()
+                wire.move(to: top); wire.line(to: topR); wire.line(to: botR); wire.line(to: bot); wire.line(to: botL); wire.line(to: topL); wire.close()
+                wire.move(to: topL); wire.line(to: center); wire.line(to: topR)
+                wire.move(to: center); wire.line(to: bot)
+                wire.lineWidth = 1.15
+                wire.lineJoinStyle = .round
+                wire.lineCapStyle = .round
                 NSColor.black.setStroke()
-                outline.stroke()
+                wire.stroke()
 
             case .antigravity:
-                // Pure floating curved Antigravity arch with signature multi-color gradient.
                 let arch = NSBezierPath()
                 arch.move(to: NSPoint(x: cx - r * 0.88, y: cy - r * 0.82))
                 arch.curve(to: NSPoint(x: cx, y: cy + r * 0.92), controlPoint1: NSPoint(x: cx - r * 0.42, y: cy - r * 0.15), controlPoint2: NSPoint(x: cx - r * 0.32, y: cy + r * 0.92))
@@ -366,60 +388,44 @@ final class ClientIconLibrary {
                 arch.curve(to: NSPoint(x: cx, y: cy - r * 0.06), controlPoint1: NSPoint(x: cx + r * 0.50, y: cy - r * 0.82), controlPoint2: NSPoint(x: cx + r * 0.34, y: cy - r * 0.06))
                 arch.curve(to: NSPoint(x: cx - r * 0.88, y: cy - r * 0.82), controlPoint1: NSPoint(x: cx - r * 0.34, y: cy - r * 0.06), controlPoint2: NSPoint(x: cx - r * 0.50, y: cy - r * 0.82))
                 arch.close()
-                let grad = NSGradient(colors: [
-                    NSColor(srgbRed: 0.19, green: 0.53, blue: 0.98, alpha: 1.0),
-                    NSColor(srgbRed: 0.22, green: 0.72, blue: 0.44, alpha: 1.0),
-                    NSColor(srgbRed: 0.98, green: 0.68, blue: 0.12, alpha: 1.0),
-                    NSColor(srgbRed: 0.92, green: 0.29, blue: 0.23, alpha: 1.0)
-                ])
-                grad?.draw(in: arch, angle: 65)
+                arch.fill()
 
             case .codex:
-                // Pure floating OpenAI/Codex 6-petal rosette knot (template monochrome).
-                NSColor.black.setStroke()
                 let petalR = r * 0.44
                 for i in 0..<6 {
                     let a = CGFloat(i) * (.pi / 3.0)
                     let px = cx + cos(a) * r * 0.46
                     let py = cy + sin(a) * r * 0.46
                     let petal = NSBezierPath(ovalIn: NSRect(x: px - petalR, y: py - petalR, width: petalR * 2, height: petalR * 2))
-                    petal.lineWidth = max(1.15, size * 0.075)
+                    petal.lineWidth = 1.15
                     petal.stroke()
                 }
 
             case .devin:
-                // Pure floating Devin interlocking 3-node teal emblem.
-                let teal = NSColor(srgbRed: 0.09, green: 0.72, blue: 0.65, alpha: 1.0)
-                teal.setStroke()
-                teal.setFill()
-                let nodeR = r * 0.30
+                let nodeR = r * 0.28
                 for i in 0..<3 {
                     let a = CGFloat(i) * (2.0 * .pi / 3.0) + (.pi / 2.0)
-                    let px = cx + cos(a) * r * 0.52
-                    let py = cy + sin(a) * r * 0.52
+                    let px = cx + cos(a) * r * 0.54
+                    let py = cy + sin(a) * r * 0.54
                     let dot = NSBezierPath(ovalIn: NSRect(x: px - nodeR, y: py - nodeR, width: nodeR * 2, height: nodeR * 2))
                     dot.fill()
                 }
-                let link = NSBezierPath(ovalIn: NSRect(x: cx - r * 0.50, y: cy - r * 0.50, width: r, height: r))
-                link.lineWidth = max(1.2, size * 0.085)
+                let link = NSBezierPath(ovalIn: NSRect(x: cx - r * 0.52, y: cy - r * 0.52, width: r * 1.04, height: r * 1.04))
+                link.lineWidth = 1.15
                 link.stroke()
 
             case .vscode:
-                // Pure floating VS Code ribbon mark.
-                let blue = NSColor(srgbRed: 0.0, green: 0.52, blue: 0.90, alpha: 1.0)
-                blue.setStroke()
                 let ribbon = NSBezierPath()
                 ribbon.move(to: NSPoint(x: cx - r * 0.78, y: cy - r * 0.46))
                 ribbon.line(to: NSPoint(x: cx + r * 0.68, y: cy + r * 0.78))
                 ribbon.line(to: NSPoint(x: cx + r * 0.68, y: cy - r * 0.78))
                 ribbon.line(to: NSPoint(x: cx - r * 0.78, y: cy + r * 0.46))
-                ribbon.lineWidth = max(1.6, size * 0.12)
+                ribbon.lineWidth = 1.4
                 ribbon.lineCapStyle = .round
                 ribbon.lineJoinStyle = .round
                 ribbon.stroke()
 
             case .opencode:
-                NSColor.black.setStroke()
                 let w = r * 0.75, h = r * 0.62
                 let b = NSBezierPath()
                 b.move(to: NSPoint(x: cx - w * 0.32, y: cy + h))
@@ -428,33 +434,32 @@ final class ClientIconLibrary {
                 b.move(to: NSPoint(x: cx + w * 0.32, y: cy + h))
                 b.line(to: NSPoint(x: cx + w, y: cy))
                 b.line(to: NSPoint(x: cx + w * 0.32, y: cy - h))
-                b.lineWidth = max(1.3, size * 0.095)
+                b.lineWidth = 1.2
                 b.lineCapStyle = .round
                 b.lineJoinStyle = .round
                 b.stroke()
 
             case .grok:
-                NSColor.black.setStroke()
                 let ring = NSBezierPath(ovalIn: NSRect(x: cx - r * 0.78, y: cy - r * 0.78, width: r * 1.56, height: r * 1.56))
-                ring.lineWidth = max(1.2, size * 0.085)
+                ring.lineWidth = 1.15
                 ring.stroke()
                 let slash = NSBezierPath()
                 slash.move(to: NSPoint(x: cx - r * 0.56, y: cy - r * 0.56))
                 slash.line(to: NSPoint(x: cx + r * 0.76, y: cy + r * 0.76))
-                slash.lineWidth = max(1.4, size * 0.095)
+                slash.lineWidth = 1.3
                 slash.lineCapStyle = .round
                 slash.stroke()
 
             case .terminal, .finder, .generic:
                 let symName = brand == .finder ? "folder" : "terminal"
-                if let sym = makeSymbolIcon(symName, size: size * 0.78) {
+                if let sym = makeSymbolIcon(symName, size: 13.0, weight: .regular) {
                     let sr = NSRect(x: (rect.width - sym.size.width) / 2, y: (rect.height - sym.size.height) / 2, width: sym.size.width, height: sym.size.height)
                     sym.draw(in: sr)
                 }
             }
             return true
         }
-        image.isTemplate = templateMode
+        image.isTemplate = true
         return image
     }
 }

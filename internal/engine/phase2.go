@@ -271,13 +271,17 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 	for _, l := range seen {
 		e.ensureRepoLocked(l)
 	}
-	for common, rec := range e.repos {
-		if _, ok := seen[common]; ok {
-			continue
-		}
-		if fi, err := os.Stat(rec.CheckoutRoot); err == nil && fi.IsDir() {
-			if l, err := repo.Discover(rec.CheckoutRoot); err == nil {
-				seen[l.CommonGitDir] = l
+	// Only fall back to all globally known repos when focusDir is empty or contains no Git repos itself,
+	// so focusing a workspace like /Users/user/Briefed never leaks unrelated repos (e.g. ~/Vault).
+	if len(seen) == 0 {
+		for common, rec := range e.repos {
+			if _, ok := seen[common]; ok {
+				continue
+			}
+			if fi, err := os.Stat(rec.CheckoutRoot); err == nil && fi.IsDir() {
+				if l, err := repo.Discover(rec.CheckoutRoot); err == nil {
+					seen[l.CommonGitDir] = l
+				}
 			}
 		}
 	}
