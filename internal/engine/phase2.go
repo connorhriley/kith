@@ -3,6 +3,7 @@ package engine
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -12,6 +13,7 @@ import (
 	"github.com/connorhriley/kith/internal/merge"
 	"github.com/connorhriley/kith/internal/repo"
 	"github.com/connorhriley/kith/internal/store"
+	"github.com/connorhriley/kith/internal/version"
 	"github.com/connorhriley/kith/internal/worktree"
 )
 
@@ -287,11 +289,55 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 	}
 	layouts := make([]*repo.Layout, 0, len(seen))
 	statuses := make([]RepoStatus, 0, len(seen))
+	var recentEvents []ActivityEvent
 	for _, l := range seen {
 		layouts = append(layouts, l)
 		statuses = append(statuses, e.repoStatusLocked(l))
+		if evs, err := e.store.QueryEvents(l.CommonGitDir, 0, "", 12); err == nil {
+			rName := filepath.Base(l.CheckoutRoot)
+			for _, ev := range evs {
+				recentEvents = append(recentEvents, ActivityEvent{
+					ID:        ev.ID,
+					RepoName:  rName,
+					RepoRoot:  l.CheckoutRoot,
+					SessionID: ev.SessionID,
+					EventType: ev.EventType,
+					Payload:   ev.Payload,
+					Timestamp: ev.Timestamp,
+				})
+			}
+		}
 	}
+	var knownWorkspaces []string
+	for _, rec := range e.repos {
+		if rec.CheckoutRoot != "" {
+			if fi, err := os.Stat(rec.CheckoutRoot); err == nil && fi.IsDir() {
+				knownWorkspaces = append(knownWorkspaces, rec.CheckoutRoot)
+			}
+		}
+	}
+	sort.Strings(knownWorkspaces)
+	enforcement := e.enforcementMode
+	if enforcement == "" {
+		enforcement = "block"
+	}
+	startedAt := e.startedAt
 	e.mu.Unlock()
+
+	sort.Slice(recentEvents, func(i, j int) bool {
+		if recentEvents[i].Timestamp != recentEvents[j].Timestamp {
+			return recentEvents[i].Timestamp > recentEvents[j].Timestamp
+		}
+		return recentEvents[i].ID > recentEvents[j].ID
+	})
+	if len(recentEvents) > 16 {
+		recentEvents = recentEvents[:16]
+	}
+
+	var dbBytes int64
+	if fi, err := os.Stat(e.store.Path()); err == nil {
+		dbBytes = fi.Size()
+	}
 
 	// Enrich every repo in parallel with real Git dirty files & worktree overlaps (no lock held).
 	var wg sync.WaitGroup
@@ -328,9 +374,18 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 	})
 
 	return WorkspaceStatus{
-		TargetDir:  focusDir,
-		MultiRepo:  len(statuses) > 1,
-		Repos:      statuses,
-		ObservedAt: now,
+		TargetDir:       focusDir,
+		MultiRepo:       len(statuses) > 1,
+		EnforcementMode: enforcement,
+		Daemon: &DaemonInfo{
+			Version:   version.Version,
+			PID:       os.Getpid(),
+			StartedAt: startedAt,
+			DBBytes:   dbBytes,
+		},
+		KnownWorkspaces: knownWorkspaces,
+		RecentEvents:    recentEvents,
+		Repos:           statuses,
+		ObservedAt:      now,
 	}
 }

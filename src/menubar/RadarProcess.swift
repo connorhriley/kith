@@ -393,9 +393,27 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [
         }
 
         var locksBySession: [String: [String]] = [:]
+        var lockRecordsBySession: [String: [[String: Any]]] = [:]
+        var sessionClientById: [String: String] = [:]
+        for sess in sessions {
+            let sid = sess["id"] as? String ?? ""
+            let rawC = sess["client"] as? String ?? ""
+            if !sid.isEmpty {
+                sessionClientById[sid] = rawC.isEmpty ? inferClientFromIdentifier(sid) : rawC
+            }
+        }
+        var repoLockRecords: [[String: Any]] = []
         for lock in locks {
             if let owner = lock["ownerSessionId"] as? String, let pat = lock["pattern"] as? String {
                 locksBySession[owner, default: []].append(pat)
+                var lr: [String: Any] = [:]
+                lr["id"] = lock["id"] as? String ?? ""
+                lr["pattern"] = pat
+                lr["ownerSessionId"] = owner
+                lr["ownerClient"] = sessionClientById[owner] ?? inferClientFromIdentifier(owner)
+                lr["reason"] = lock["reason"] as? String ?? ""
+                lockRecordsBySession[owner, default: []].append(lr)
+                repoLockRecords.append(lr)
             }
         }
         var taskBySession: [String: String] = [:]
@@ -440,6 +458,7 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [
             var workingEntry: [String: Any] = [:]
             workingEntry["agentId"] = id
             workingEntry["client"] = client
+            workingEntry["pid"] = (sess["pid"] as? NSNumber)?.intValue ?? 0
             workingEntry["title"] = title
             workingEntry["taskTitle"] = taskTitle ?? ""
             workingEntry["checkout"] = wtPath
@@ -448,10 +467,25 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [
             workingEntry["branch"] = sessBranch
             workingEntry["scopes"] = scopes
             workingEntry["lockedFiles"] = lockedForSess
+            workingEntry["lockRecords"] = lockRecordsBySession[id] ?? []
             workingEntry["recentFiles"] = recentForSess
             workingEntry["claimCount"] = lockedForSess.count
             workingEntry["lastSeenAt"] = lastSeenAt
             working.append(workingEntry)
+        }
+
+        var repoHandoffList: [[String: Any]] = []
+        for ho in repoHandoffs.prefix(6) {
+            var enriched = ho
+            enriched["repoName"] = repoLabel
+            enriched["repoRoot"] = root
+            if let details = ho["details"] as? [String: Any],
+               let c = details["client"] as? String, !c.isEmpty {
+                enriched["client"] = c
+            } else if let sid = ho["sessionId"] as? String {
+                enriched["client"] = inferClientFromIdentifier(sid)
+            }
+            repoHandoffList.append(enriched)
         }
 
         var summaryEntry: [String: Any] = [:]
@@ -463,10 +497,13 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [
         summaryEntry["sessionClients"] = sessionClients
         summaryEntry["locksCount"] = locks.count
         summaryEntry["lockedFiles"] = repoLockedFiles
+        summaryEntry["lockRecords"] = repoLockRecords
         summaryEntry["dirtyCount"] = dirtyCount
         summaryEntry["dirtyFiles"] = dirtyFiles
         summaryEntry["overlapCount"] = overlaps.count
         summaryEntry["worktreeCount"] = managedWTs.count
+        summaryEntry["managedWorktrees"] = managedWTs
+        summaryEntry["handoffs"] = repoHandoffList
         repoSummaries.append(summaryEntry)
 
         worktrees.append([
@@ -496,23 +533,26 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [
 
     handoffs.sort { (($0["createdAt"] as? NSNumber)?.int64Value ?? 0) > (($1["createdAt"] as? NSNumber)?.int64Value ?? 0) }
 
-    let coordination: [String: Any] = [
-        "available": true,
-        "sessions": totalSessions,
-        "locksCount": totalLocks,
-        "dirtyCount": totalDirty,
-        "branch": primaryBranch,
-        "workflowMode": primaryMode,
-        "reposCount": repoPaths.count,
-        "repoSummaries": repoSummaries,
-        "sessionKeys": sessionKeys,
-        "working": working,
-        "queued": queued,
-        "waiting": [[String: Any]](),
-        "using": using,
-        "attention": attention,
-        "handoffs": Array(handoffs.prefix(5))
-    ]
+    var coordination: [String: Any] = [:]
+    coordination["available"] = true
+    coordination["sessions"] = totalSessions
+    coordination["locksCount"] = totalLocks
+    coordination["dirtyCount"] = totalDirty
+    coordination["branch"] = primaryBranch
+    coordination["workflowMode"] = primaryMode
+    coordination["enforcementMode"] = ws["enforcementMode"] as? String ?? "block"
+    coordination["daemon"] = ws["daemon"] as? [String: Any] ?? [:]
+    coordination["knownWorkspaces"] = ws["knownWorkspaces"] as? [String] ?? []
+    coordination["recentEvents"] = ws["recentEvents"] as? [[String: Any]] ?? []
+    coordination["reposCount"] = repoPaths.count
+    coordination["repoSummaries"] = repoSummaries
+    coordination["sessionKeys"] = sessionKeys
+    coordination["working"] = working
+    coordination["queued"] = queued
+    coordination["waiting"] = [[String: Any]]()
+    coordination["using"] = using
+    coordination["attention"] = attention
+    coordination["handoffs"] = Array(handoffs.prefix(10))
     return [
         "complete": true,
         "ownershipComplete": true,
@@ -542,8 +582,71 @@ func runDaemonGC(socketPath: String, repoDir: String) {
     _ = callDaemonRPC(socketPath: socketPath, method: "gc", params: ["repoDir": repoDir, "staleDays": 30])
 }
 
-private func callDaemonRPC(socketPath: String, method: String, params: [String: Any]) -> [String: Any]? {
-    guard let fd = connectUnixSocket(path: socketPath, timeoutSec: 3) else { return nil }
+/// Updates global hook enforcement ("block", "warn", or "off") live via kithd.sock (<1 ms).
+func setDaemonEnforcement(socketPath: String, mode: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "config.set", params: ["enforcement": mode])
+}
+
+/// Force-releases a single lock by ID via kithd.sock (<1 ms) without terminating the session.
+func forceReleaseDaemonLock(socketPath: String, repoDir: String, lockId: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "lock.release", params: ["repoDir": repoDir, "lockId": lockId])
+}
+
+/// Releases all locks owned by a session via kithd.sock (<1 ms) while keeping the session alive.
+func releaseAllSessionLocks(socketPath: String, repoDir: String, sessionId: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "claim", params: ["repoDir": repoDir, "sessionId": sessionId, "release": true])
+}
+
+/// Writes a manual handoff note into kithd via kithd.sock (<1 ms).
+func writeDaemonHandoff(socketPath: String, repoDir: String, kind: String, summary: String) -> Bool {
+    let resp = callDaemonRPC(socketPath: socketPath, method: "handoff.write", params: [
+        "repoDir": repoDir,
+        "sessionId": "user-menubar",
+        "kind": kind,
+        "summary": summary
+    ])
+    return resp?["ok"] as? Bool == true
+}
+
+/// Creates a new Kith-isolated worktree with .env carryover via kithd.sock; returns its checkout path on success.
+func createDaemonWorktree(socketPath: String, repoDir: String) -> (path: String?, error: String?) {
+    guard let resp = callDaemonRPC(socketPath: socketPath, method: "worktree.create", params: ["repoDir": repoDir], timeoutSec: 15) else {
+        return (nil, "Daemon unreachable.")
+    }
+    if resp["ok"] as? Bool == true, let result = resp["result"] as? [String: Any], let p = result["path"] as? String {
+        return (p, nil)
+    }
+    return (nil, resp["error"] as? String ?? "Failed to create worktree.")
+}
+
+/// Safely removes a Kith-managed worktree via kithd.sock (refuses dirty/active worktrees).
+func removeDaemonWorktree(socketPath: String, repoDir: String, path: String) -> String? {
+    guard let resp = callDaemonRPC(socketPath: socketPath, method: "worktree.remove", params: ["repoDir": repoDir, "path": path, "force": false], timeoutSec: 15) else {
+        return "Daemon unreachable."
+    }
+    if resp["ok"] as? Bool == true { return nil }
+    return resp["error"] as? String ?? "Could not remove worktree."
+}
+
+/// Integrates a worktree branch into primary checkout via staged merge queue over kithd.sock.
+func integrateDaemonBranch(socketPath: String, repoDir: String, sourceBranch: String) -> (ok: Bool, detail: String) {
+    guard let resp = callDaemonRPC(socketPath: socketPath, method: "integrate", params: ["repoDir": repoDir, "sourceBranch": sourceBranch], timeoutSec: 60) else {
+        return (false, "Daemon unreachable.")
+    }
+    if resp["ok"] as? Bool == true, let res = resp["result"] as? [String: Any] {
+        let merged = res["ok"] as? Bool == true
+        let diag = res["diagnostics"] as? String ?? ""
+        let commit = res["resultCommit"] as? String ?? ""
+        if merged {
+            return (true, commit.isEmpty ? "Merged \(sourceBranch)." : "Merged \(sourceBranch) (\(String(commit.prefix(8)))).")
+        }
+        return (false, diag.isEmpty ? "Integration failed for \(sourceBranch)." : diag)
+    }
+    return (false, resp["error"] as? String ?? "Integration failed.")
+}
+
+private func callDaemonRPC(socketPath: String, method: String, params: [String: Any], timeoutSec: Int = 3) -> [String: Any]? {
+    guard let fd = connectUnixSocket(path: socketPath, timeoutSec: timeoutSec) else { return nil }
     defer { close(fd) }
     let reqObj: [String: Any] = ["method": method, "params": params]
     guard var payload = try? JSONSerialization.data(withJSONObject: reqObj) else { return nil }
@@ -552,6 +655,118 @@ private func callDaemonRPC(socketPath: String, method: String, params: [String: 
           let line = readLineData(fd: fd),
           let resp = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
     return resp
+}
+
+struct ClientIntegrationStatus {
+    let brandKey: String
+    let name: String
+    let connected: Bool
+    let detail: String
+}
+
+/// Zero-subprocess read-only check of installed client hook & MCP configs on disk.
+func inspectClientIntegrations() -> [ClientIntegrationStatus] {
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser.path
+    func fileContains(_ rel: String, _ needle: String) -> Bool {
+        let p = (home as NSString).appendingPathComponent(rel)
+        guard let data = fm.contents(atPath: p), let text = String(data: data, encoding: .utf8) else { return false }
+        return text.contains(needle)
+    }
+    let claudeHooks = fileContains(".claude/settings.json", "kith")
+    let claudeMCP = fileContains(".claude.json", "\"kith\"")
+    let cursorHooks = fileContains(".cursor/hooks.json", "kith")
+    let cursorMCP = fileContains(".cursor/mcp.json", "\"kith\"")
+    let agyMCP = fileContains(".gemini/config/mcp_config.json", "\"kith\"")
+    let codexMCP = fileContains(".codex/config.toml", "kith")
+    let daemonPlist = fm.fileExists(atPath: (home as NSString).appendingPathComponent("Library/LaunchAgents/dev.kith.daemon.plist"))
+    let radarPlist = fm.fileExists(atPath: (home as NSString).appendingPathComponent("Library/LaunchAgents/dev.kith.radar.plist"))
+
+    return [
+        ClientIntegrationStatus(
+            brandKey: "claude",
+            name: "Claude Code",
+            connected: claudeHooks || claudeMCP,
+            detail: claudeHooks && claudeMCP ? "Hooks + MCP" : (claudeHooks ? "Hooks only" : (claudeMCP ? "MCP only" : "Not configured"))
+        ),
+        ClientIntegrationStatus(
+            brandKey: "cursor",
+            name: "Cursor",
+            connected: cursorHooks || cursorMCP,
+            detail: cursorHooks && cursorMCP ? "Hooks + MCP" : (cursorHooks ? "Hooks only" : (cursorMCP ? "MCP only" : "Not configured"))
+        ),
+        ClientIntegrationStatus(
+            brandKey: "antigravity",
+            name: "Antigravity",
+            connected: agyMCP,
+            detail: agyMCP ? "MCP" : "Not configured"
+        ),
+        ClientIntegrationStatus(
+            brandKey: "codex",
+            name: "Codex",
+            connected: codexMCP,
+            detail: codexMCP ? "MCP" : "Not configured"
+        ),
+        ClientIntegrationStatus(
+            brandKey: "terminal",
+            name: "LaunchAgent Autostart",
+            connected: daemonPlist && radarPlist,
+            detail: daemonPlist && radarPlist ? "Active" : "Not installed"
+        )
+    ]
+}
+
+func formatCompactBytes(_ bytes: Int64) -> String {
+    if bytes <= 0 { return "0 KB" }
+    if bytes < 1024 * 1024 { return "\(max(1, bytes / 1024)) KB" }
+    return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+}
+
+func formatActivityEvent(_ ev: [String: Any]) -> (title: String, subtitle: String, symbol: String) {
+    let kind = ev["eventType"] as? String ?? "event"
+    let repoName = ev["repoName"] as? String ?? ""
+    let payload = ev["payload"] as? [String: Any] ?? [:]
+    let ts = (ev["timestamp"] as? NSNumber)?.int64Value ?? 0
+    let age = radarRelativeTime(epochMs: ts)
+
+    let (label, sym, detail): (String, String, String) = {
+        switch kind {
+        case "lock_conflict":
+            let fp = payload["filePath"] as? String ?? "file"
+            return ("Conflict blocked", "exclamationmark.triangle", URL(fileURLWithPath: fp).lastPathComponent)
+        case "lock_released":
+            let pat = payload["pattern"] as? String ?? "file"
+            return ("Lock released", "lock.open", URL(fileURLWithPath: pat).lastPathComponent)
+        case "session_joined":
+            let c = radarAgentDisplayName(ev["sessionId"] as? String ?? "", client: payload["client"] as? String)
+            return ("\(c) joined", "person.badge.plus", "")
+        case "session_completed", "session_cleared", "session_dead":
+            let c = radarAgentDisplayName(ev["sessionId"] as? String ?? "", client: payload["client"] as? String)
+            let verb = kind == "session_cleared" ? "released" : (kind == "session_dead" ? "exited" : "finished")
+            return ("\(c) \(verb)", "person.badge.minus", "")
+        case "handoff_written":
+            let sum = (payload["summary"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
+            return ("Handoff saved", "note.text", String(sum.prefix(40)))
+        case "worktree_created":
+            let br = payload["branch"] as? String ?? "worktree"
+            return ("Worktree created", "arrow.triangle.branch", br)
+        case "integration_succeeded":
+            let br = payload["sourceBranch"] as? String ?? "branch"
+            return ("Branch merged", "checkmark.circle", br)
+        case "integration_failed":
+            let br = payload["sourceBranch"] as? String ?? "branch"
+            return ("Merge failed", "xmark.circle", br)
+        case "commit":
+            let msg = payload["message"] as? String ?? ""
+            return ("Scoped commit", "checkmark.seal", String(msg.prefix(38)))
+        default:
+            return (kind.replacingOccurrences(of: "_", with: " ").capitalized, "clock", "")
+        }
+    }()
+
+    let title = repoName.isEmpty ? label : "\(label) · \(repoName)"
+    let subParts = [detail, age].filter { !$0.isEmpty }
+    return (title, subParts.joined(separator: " · "), sym)
 }
 
 /// Formats a crisp markdown coordination brief suitable for pasting into any AI session.

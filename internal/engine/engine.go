@@ -73,9 +73,11 @@ type Engine struct {
 	tasks       map[string]*store.TaskRecord      // by task ID
 	mutexes     map[string]*MutexLease            // repoCommonDir + "\x00" + name
 	ports       map[string]*PortLease             // repoCommonDir + "\x00" + service
-	commitLocks    map[string]*sync.Mutex            // per-repo commit serializer
-	legacyChecked  map[string]bool                   // per-repo O(1) guard for one-time legacy import
-	ignoreMu       sync.RWMutex
+	commitLocks     map[string]*sync.Mutex            // per-repo commit serializer
+	legacyChecked   map[string]bool                   // per-repo O(1) guard for one-time legacy import
+	enforcementMode string                            // global default: block | warn | off
+	startedAt       int64
+	ignoreMu        sync.RWMutex
 	ignoreCache map[string]ignoreEntry
 	subsMu      sync.Mutex
 	subs        map[chan UpdateEvent]struct{}
@@ -92,9 +94,11 @@ func New(st *store.Store) (*Engine, error) {
 		tasks:       make(map[string]*store.TaskRecord),
 		mutexes:     make(map[string]*MutexLease),
 		ports:       make(map[string]*PortLease),
-		commitLocks:   make(map[string]*sync.Mutex),
-		legacyChecked: make(map[string]bool),
-		ignoreCache:   make(map[string]ignoreEntry),
+		commitLocks:     make(map[string]*sync.Mutex),
+		legacyChecked:   make(map[string]bool),
+		enforcementMode: "block",
+		startedAt:       time.Now().UnixMilli(),
+		ignoreCache:     make(map[string]ignoreEntry),
 		subs:        make(map[chan UpdateEvent]struct{}),
 	}
 	if err := e.hydrate(); err != nil {
@@ -142,8 +146,65 @@ func (e *Engine) hydrate() error {
 		t := tasks[i]
 		e.tasks[t.ID] = &t
 	}
+	if mode, ok := e.store.GetMeta("enforcement_mode"); ok {
+		switch strings.ToLower(strings.TrimSpace(mode)) {
+		case "block", "warn", "off":
+			e.enforcementMode = strings.ToLower(strings.TrimSpace(mode))
+		}
+	}
 	e.ReapExpired()
 	return nil
+}
+
+// GetEnforcementMode returns the active global hook enforcement mode ("block", "warn", or "off").
+func (e *Engine) GetEnforcementMode() string {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	if e.enforcementMode == "" {
+		return "block"
+	}
+	return e.enforcementMode
+}
+
+// SetEnforcementMode updates and persists global hook enforcement ("block", "warn", or "off").
+func (e *Engine) SetEnforcementMode(mode string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(mode))
+	if m != "block" && m != "warn" && m != "off" {
+		return "", fmt.Errorf("enforcement must be 'block', 'warn', or 'off' (got %q)", mode)
+	}
+	e.mu.Lock()
+	e.enforcementMode = m
+	err := e.store.SetMeta("enforcement_mode", m)
+	e.mu.Unlock()
+	if err != nil {
+		return "", err
+	}
+	e.broadcast("enforcement_changed", "")
+	return m, nil
+}
+
+// ForceReleaseLock releases a single active file/glob lock by ID without clearing the owning session.
+func (e *Engine) ForceReleaseLock(repoDir, lockID string) bool {
+	e.mu.Lock()
+	l, ok := e.locks[lockID]
+	if !ok {
+		e.mu.Unlock()
+		return false
+	}
+	commonDir := l.RepoCommonDir
+	pat := l.Pattern
+	owner := l.OwnerSessionID
+	delete(e.locks, lockID)
+	_ = e.store.DeleteLock(lockID)
+	if r, ok := e.repos[commonDir]; ok {
+		_, _ = e.store.AppendEvent(commonDir, r.RepoID, owner, "lock_released", map[string]any{
+			"lockId":  lockID,
+			"pattern": pat,
+		})
+	}
+	e.mu.Unlock()
+	e.broadcast("locks_released", commonDir)
+	return true
 }
 
 // Subscribe registers a non-blocking push channel for live UI updates.
@@ -470,9 +531,9 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 	if key == "" {
 		return PreHookResponse{Allowed: true, ExitCode: 0}
 	}
-	enforcement := req.Enforcement
+	enforcement := strings.ToLower(strings.TrimSpace(req.Enforcement))
 	if enforcement == "" {
-		enforcement = "block"
+		enforcement = e.GetEnforcementMode()
 	}
 	if enforcement == "off" {
 		return PreHookResponse{Allowed: true, ExitCode: 0}
@@ -1349,12 +1410,35 @@ type RepoStatus struct {
 	ObservedAt   int64                     `json:"observedAt"`
 }
 
+// DaemonInfo describes the live kithd process for native control-plane views.
+type DaemonInfo struct {
+	Version   string `json:"version"`
+	PID       int    `json:"pid"`
+	StartedAt int64  `json:"startedAt"`
+	DBBytes   int64  `json:"dbBytes"`
+}
+
+// ActivityEvent is a workspace-scoped event entry enriched with its repo name.
+type ActivityEvent struct {
+	ID        int64          `json:"id"`
+	RepoName  string         `json:"repoName"`
+	RepoRoot  string         `json:"repoRoot"`
+	SessionID string         `json:"sessionId,omitempty"`
+	EventType string         `json:"eventType"`
+	Payload   map[string]any `json:"payload,omitempty"`
+	Timestamp int64          `json:"timestamp"`
+}
+
 // WorkspaceStatus aggregates one or more repositories (supports parent directories like /Users/user/Briefed).
 type WorkspaceStatus struct {
-	TargetDir  string       `json:"targetDir"`
-	MultiRepo  bool         `json:"multiRepo"`
-	Repos      []RepoStatus `json:"repos"`
-	ObservedAt int64        `json:"observedAt"`
+	TargetDir       string          `json:"targetDir"`
+	MultiRepo       bool            `json:"multiRepo"`
+	EnforcementMode string          `json:"enforcementMode,omitempty"`
+	Daemon          *DaemonInfo     `json:"daemon,omitempty"`
+	KnownWorkspaces []string        `json:"knownWorkspaces,omitempty"`
+	RecentEvents    []ActivityEvent `json:"recentEvents,omitempty"`
+	Repos           []RepoStatus    `json:"repos"`
+	ObservedAt      int64           `json:"observedAt"`
 }
 
 // GetStatus returns the live in-memory status for a repository or multi-repo workspace directory.

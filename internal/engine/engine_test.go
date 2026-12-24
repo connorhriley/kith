@@ -230,3 +230,78 @@ func Test15ConcurrentBuildersNoRaceOrDuplicateLockStorm(t *testing.T) {
 		t.Fatalf("lock_acquired events = %d, want %d (no redundant re-locking)", len(events), builders)
 	}
 }
+
+func TestEnforcementModeAndForceReleaseLock(t *testing.T) {
+	eng, st, repoDir := setupEngineAndRepo(t)
+	pid := os.Getpid()
+	fileA := filepath.Join(repoDir, "src", "a.ts")
+
+	// Session 1 acquires lock on src/a.ts.
+	r1 := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "s1", PID: pid, ToolName: "Edit", FilePath: fileA,
+	})
+	if !r1.Allowed {
+		t.Fatalf("expected s1 allowed, got %+v", r1)
+	}
+
+	// Default enforcement = block: Session 2 is blocked.
+	r2 := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "s2", PID: pid, ToolName: "Edit", FilePath: fileA,
+	})
+	if r2.Allowed || r2.ExitCode != 2 {
+		t.Fatalf("expected s2 blocked under default enforcement, got %+v", r2)
+	}
+
+	// Switch global enforcement to warn: Session 2 is allowed with warning.
+	if m, err := eng.SetEnforcementMode("warn"); err != nil || m != "warn" {
+		t.Fatalf("SetEnforcementMode(warn) = %q, %v", m, err)
+	}
+	rWarn := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "s2", PID: pid, ToolName: "Edit", FilePath: fileA,
+	})
+	if !rWarn.Allowed || !strings.Contains(rWarn.Message, "KITH WARNING") {
+		t.Fatalf("expected warn pass-through, got %+v", rWarn)
+	}
+
+	// Switch global enforcement to off: Session 2 passes through silently.
+	if _, err := eng.SetEnforcementMode("off"); err != nil {
+		t.Fatal(err)
+	}
+	rOff := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "s2", PID: pid, ToolName: "Edit", FilePath: fileA,
+	})
+	if !rOff.Allowed || rOff.Message != "" {
+		t.Fatalf("expected silent off pass-through, got %+v", rOff)
+	}
+
+	// Reload fresh engine from same store: enforcement persists across restarts.
+	eng2, err := New(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if eng2.GetEnforcementMode() != "off" {
+		t.Fatalf("rehydrated enforcement = %q, want off", eng2.GetEnforcementMode())
+	}
+	if _, err := eng.SetEnforcementMode("block"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force-release single lock by ID without clearing Session 1.
+	ws := eng.GetAllStatus(repoDir)
+	if len(ws.Repos) != 1 || len(ws.Repos[0].Locks) != 1 {
+		t.Fatalf("expected 1 repo with 1 lock, got %+v", ws)
+	}
+	if ws.Daemon == nil || ws.Daemon.PID <= 0 || ws.EnforcementMode != "block" {
+		t.Fatalf("expected daemon info & enforcementMode in GetAllStatus, got %+v", ws)
+	}
+	lockID := ws.Repos[0].Locks[0].ID
+	if !eng.ForceReleaseLock(repoDir, lockID) {
+		t.Fatalf("ForceReleaseLock(%s) returned false", lockID)
+	}
+	r3 := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "s2", PID: pid, ToolName: "Edit", FilePath: fileA,
+	})
+	if !r3.Allowed {
+		t.Fatalf("expected s2 allowed after force-unlock, got %+v", r3)
+	}
+}

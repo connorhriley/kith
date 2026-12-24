@@ -748,6 +748,19 @@ FROM integrations WHERE repo_common_dir = ? ORDER BY updated_at DESC LIMIT ?`, r
 	return out, rows.Err()
 }
 
+func (s *Store) GetMeta(key string) (string, bool) {
+	var val string
+	if err := s.db.QueryRow(`SELECT value FROM meta WHERE key = ?`, key).Scan(&val); err != nil {
+		return "", false
+	}
+	return val, true
+}
+
+func (s *Store) SetMeta(key, value string) error {
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO meta(key, value) VALUES(?, ?)`, key, value)
+	return err
+}
+
 func nonNilSlice(in []string) []string {
 	if in == nil {
 		return []string{}

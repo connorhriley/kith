@@ -443,6 +443,30 @@ func (s *Server) dispatch(req Request) Response {
 		n := s.engine.ClearSession(p.RepoDir, p.Target)
 		return okResp(map[string]int{"cleared": n})
 
+	case "lock.release":
+		var p struct {
+			RepoDir string `json:"repoDir"`
+			LockID  string `json:"lockId"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		ok := s.engine.ForceReleaseLock(p.RepoDir, p.LockID)
+		return okResp(map[string]bool{"released": ok})
+
+	case "config.set":
+		var p struct {
+			Enforcement string `json:"enforcement"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		m, err := s.engine.SetEnforcementMode(p.Enforcement)
+		if err != nil {
+			return errResp(err)
+		}
+		return okResp(map[string]string{"enforcementMode": m})
+
 	case "events":
 		var p struct {
 			RepoDir string `json:"repoDir"`

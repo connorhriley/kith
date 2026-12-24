@@ -37,6 +37,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var contractWarnings: [String] = []
     var scanErrors: [[String: Any]] = []
     var recentWorkspaces: [String] = []
+    var lastNotifiedConflictEventId: Int64 = 0
+    var conflictNotificationsEnabled: Bool = true
     var instance: RadarInstance?
 
     private lazy var statusBarIcon: NSImage = makeKithMarkImage(size: 16, template: true)
@@ -93,6 +95,9 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         kithCliPath = args[2]
         kithScriptPath = args[3]
         recentWorkspaces = UserDefaults.standard.stringArray(forKey: "KithRecentWorkspaces") ?? []
+        if UserDefaults.standard.object(forKey: "KithConflictNotifications") != nil {
+            conflictNotificationsEnabled = UserDefaults.standard.bool(forKey: "KithConflictNotifications")
+        }
         registerWorkspace(watchDir)
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -207,6 +212,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         self.lastPollError = nil
                     }
 
+                    self.maybeNotifyConflict(from: nextCoordination)
+
                     if self.menuIsOpen {
                         self.pendingPollError = nil
                         self.pendingPollResult = (
@@ -253,6 +260,33 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
         }
+    }
+
+    private func maybeNotifyConflict(from nextCoord: [String: Any]) {
+        let events = nextCoord["recentEvents"] as? [[String: Any]] ?? []
+        let latestConflict = events.first(where: { ($0["eventType"] as? String) == "lock_conflict" })
+        guard let ev = latestConflict, let evId = (ev["id"] as? NSNumber)?.int64Value else { return }
+        if lastNotifiedConflictEventId == 0 {
+            // Baseline existing history on startup without spamming old conflicts.
+            lastNotifiedConflictEventId = evId
+            return
+        }
+        guard evId > lastNotifiedConflictEventId else { return }
+        lastNotifiedConflictEventId = evId
+        guard conflictNotificationsEnabled else { return }
+        let payload = ev["payload"] as? [String: Any] ?? [:]
+        let fp = URL(fileURLWithPath: payload["filePath"] as? String ?? "file").lastPathComponent
+        let repoName = ev["repoName"] as? String ?? "workspace"
+        postMacNotification(title: "Kith blocked a conflict", body: "\(fp) in \(repoName) is locked by another agent.")
+    }
+
+    private func postMacNotification(title: String, body: String) {
+        let escTitle = title.replacingOccurrences(of: "\"", with: "\\\"")
+        let escBody = body.replacingOccurrences(of: "\"", with: "\\\"")
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        proc.arguments = ["-e", "display notification \"\(escBody)\" with title \"\(escTitle)\""]
+        try? proc.run()
     }
 
     private func applyPollSuccess(
@@ -333,11 +367,13 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let workingSessions = sessionItems.filter { $0.state == .working }.count
         let hasWarning = !available || !attention.isEmpty || !collisions.isEmpty || blockedSessions > 0
         let activeCount = max(workingSessions + readySessions, sessions)
+        let enforcement = coordination["enforcementMode"] as? String ?? "block"
         let tooltip: String? = {
             if !available { return "Kith: status unavailable" }
             if blockedSessions > 0 { return "Kith: \(blockedSessions) blocked" }
             if !collisions.isEmpty { return "Kith: \(collisions.count) overlap\(collisions.count == 1 ? "" : "s")" }
             if !attention.isEmpty { return "Kith: needs attention" }
+            if enforcement == "off" { return "Kith: enforcement paused" }
             if workingSessions > 0 { return "Kith: \(workingSessions) working" }
             if readySessions > 0 { return "Kith: \(readySessions) ready for review" }
             if sessions > 0 { return "Kith: \(sessions) active" }
@@ -457,13 +493,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         func addOpenPathActions(_ targetPath: String, includeFocus: Bool = false, in target: NSMenu) {
             if installedEditors.isEmpty {
-                _ = actionItem(
-                    "Open in Cursor",
-                    action: #selector(openInCursorClicked(_:)),
-                    icon: ClientIconLibrary.shared.icon(for: .cursor, size: 16),
-                    object: targetPath,
-                    in: target
-                )
+                _ = actionItem("Open in Cursor", action: #selector(openInCursorClicked(_:)), icon: ClientIconLibrary.shared.icon(for: .cursor, size: 16), object: targetPath, in: target)
             } else {
                 for ed in installedEditors.prefix(3) {
                     _ = actionItem(
@@ -484,7 +514,6 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        /// Adds a clean 2-line clickable file item; holding Option (⌥) switches it in-place to the secondary editor (e.g. Antigravity).
         func addClickableFileItem(relPath: String, fullPath: String, statusTag: String?, isLocked: Bool, in target: NSMenu) {
             let trimmed = relPath.hasSuffix("/") ? String(relPath.dropLast()) : relPath
             let fileName = URL(fileURLWithPath: trimmed).lastPathComponent + (relPath.hasSuffix("/") ? "/" : "")
@@ -497,9 +526,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let sel = primaryEditor != nil ? #selector(openInEditorClicked(_:)) : #selector(openInCursorClicked(_:))
             let item = actionItem(fileName, subtitle: cleanDir, action: sel, icon: icon, object: obj, in: target)
             var tip = "\(relPath)\nClick to open in \(primaryEditor?.name ?? "Cursor")"
-            if let sec = secondaryEditor {
-                tip += " (hold ⌥ for \(sec.name))"
-            }
+            if let sec = secondaryEditor { tip += " (hold ⌥ for \(sec.name))" }
             item.toolTip = tip
 
             if let sec = secondaryEditor {
@@ -520,6 +547,53 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
+        func addHandoffMenuItems(_ list: [[String: Any]], repoTarget: String?, in target: NSMenu) {
+            if isDaemonMode {
+                _ = actionItem(
+                    "Write Handoff Note...",
+                    action: #selector(writeHandoffClicked(_:)),
+                    icon: makeSymbolIcon("square.and.pencil"),
+                    object: repoTarget ?? "",
+                    in: target
+                )
+                if !list.isEmpty { target.addItem(NSMenuItem.separator()) }
+            }
+            if list.isEmpty {
+                infoRow("No handoffs recorded yet.", in: target)
+                return
+            }
+            sectionHeading("Click to Copy", in: target)
+            for ho in list.prefix(8) {
+                let rawSummary = ho["summary"] as? String ?? ""
+                let cleanSummary: String = {
+                    let single = rawSummary.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
+                    if let r = single.range(of: " The agent wrote no handoff note;") {
+                        return String(single[..<r.lowerBound])
+                    }
+                    return single
+                }()
+                let repoName = ho["repoName"] as? String ?? ""
+                let client = ho["client"] as? String
+                let sessionId = ho["sessionId"] as? String
+                let createdMs = (ho["createdAt"] as? NSNumber)?.int64Value ?? 0
+                let age = radarRelativeTime(epochMs: createdMs)
+                let brand = KithClientBrand.resolve(client: client, agentId: sessionId)
+
+                let baseTitle = (repoTarget != nil || repoName.isEmpty) ? brand.displayName : "\(brand.displayName) · \(repoName)"
+                let title = age.isEmpty ? baseTitle : "\(baseTitle) · \(age)"
+                let snippet = String(cleanSummary.prefix(62)) + (cleanSummary.count > 62 ? "..." : "")
+                let item = actionItem(
+                    title,
+                    subtitle: snippet,
+                    action: #selector(copyTextClicked(_:)),
+                    icon: ClientIconLibrary.shared.icon(for: brand, size: 16),
+                    object: rawSummary,
+                    in: target
+                )
+                item.toolTip = rawSummary
+            }
+        }
+
         let workspaceName = URL(fileURLWithPath: watchDir).lastPathComponent
         let available = scanAvailable && ownershipAvailable && coordination["available"] as? Bool == true
         let sessions = coordination["sessions"] as? Int ?? 0
@@ -527,6 +601,10 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let working = coordination["working"] as? [[String: Any]] ?? []
         let repoSummaries = coordination["repoSummaries"] as? [[String: Any]] ?? []
         let handoffs = coordination["handoffs"] as? [[String: Any]] ?? []
+        let recentEvents = coordination["recentEvents"] as? [[String: Any]] ?? []
+        let knownWorkspaces = coordination["knownWorkspaces"] as? [String] ?? []
+        let enforcement = coordination["enforcementMode"] as? String ?? "block"
+        let daemonInfo = coordination["daemon"] as? [String: Any] ?? [:]
         let dirtyTotal = coordination["dirtyCount"] as? Int ?? 0
 
         let sessionItems = available
@@ -546,7 +624,11 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if !available { return ("Offline", .systemOrange) }
             if blockedCount > 0 { return ("\(blockedCount) blocked", .systemRed) }
             if !attention.isEmpty { return ("Attention", .systemOrange) }
+            if enforcement == "off" { return ("Paused", .systemOrange) }
             let active = max(working.count, sessions)
+            if enforcement == "warn" {
+                return active > 0 ? ("\(active) active · warn", .secondaryLabelColor) : ("Warn only", .secondaryLabelColor)
+            }
             if active > 0 { return ("\(active) active", .secondaryLabelColor) }
             if dirtyTotal > 0 { return ("\(dirtyTotal) changed", .secondaryLabelColor) }
             return ("Protected", .secondaryLabelColor)
@@ -565,8 +647,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 ?? "Status unavailable for this workspace."
             infoRow(errText, color: .labelColor)
             menu.addItem(NSMenuItem.separator())
+            _ = actionItem("Restart Daemon", action: #selector(restartDaemonClicked), icon: makeSymbolIcon("arrow.clockwise"))
             _ = actionItem("Run Doctor in Terminal", action: #selector(runDoctorInTerminalClicked), icon: makeSymbolIcon("stethoscope", color: .systemOrange))
-            _ = actionItem("Run Repair in Terminal", action: #selector(runRepairInTerminalClicked), icon: makeSymbolIcon("wrench.and.screwdriver", color: .systemOrange))
         } else {
             var addedTopSection = false
 
@@ -608,26 +690,26 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 addedTopSection = true
             }
 
-            // 2. Active Sessions: crisp single-line rows matching native macOS menu rhythm; full depth inside submenu.
+            // 2. Active Sessions: crisp single-line top-level rows, deep control plane inside submenu.
             if !working.isEmpty {
                 if addedTopSection { menu.addItem(NSMenuItem.separator()) }
                 for row in working.prefix(8) {
                     let agentId = row["agentId"] as? String ?? "agent"
                     let clientRaw = row["client"] as? String ?? ""
+                    let pid = (row["pid"] as? NSNumber)?.intValue ?? 0
                     let brand = KithClientBrand.resolve(client: clientRaw, agentId: agentId)
                     let repoName = row["repoName"] as? String ?? ""
                     let branch = row["branch"] as? String ?? ""
                     let checkout = row["checkout"] as? String ?? (row["repoRoot"] as? String ?? watchDir)
                     let taskTitle = row["taskTitle"] as? String ?? ""
                     let lockedFiles = row["lockedFiles"] as? [String] ?? []
+                    let lockRecords = row["lockRecords"] as? [[String: Any]] ?? []
                     let recentFiles = row["recentFiles"] as? [String] ?? []
                     let lastSeenMs = (row["lastSeenAt"] as? NSNumber)?.int64Value ?? 0
                     let relTime = radarRelativeTime(epochMs: lastSeenMs)
 
                     let baseLabel = repoName.isEmpty ? brand.displayName : "\(brand.displayName) · \(repoName)"
-                    let title = lockedFiles.isEmpty
-                        ? baseLabel
-                        : "\(baseLabel) (\(lockedFiles.count))"
+                    let title = lockedFiles.isEmpty ? baseLabel : "\(baseLabel) (\(lockedFiles.count))"
 
                     let icon = ClientIconLibrary.shared.icon(for: brand, size: 16)
                     let detail = submenuItem(title, icon: icon)
@@ -635,6 +717,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     var metaParts: [String] = []
                     if !branch.isEmpty { metaParts.append(branch) }
                     if !relTime.isEmpty { metaParts.append("active \(relTime)") }
+                    if pid > 0 { metaParts.append("PID \(pid)") }
                     if !metaParts.isEmpty {
                         infoRow(metaParts.joined(separator: " · "), color: .labelColor, in: detail)
                     }
@@ -658,9 +741,38 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         }
                     }
 
+                    if isDaemonMode && !lockRecords.isEmpty {
+                        detail.addItem(NSMenuItem.separator())
+                        let unlockSub = submenuItem("Unlock Files", icon: makeSymbolIcon("lock.open"), in: detail)
+                        _ = actionItem(
+                            "Unlock All (\(lockRecords.count))",
+                            action: #selector(releaseAllSessionLocksClicked(_:)),
+                            icon: makeSymbolIcon("lock.open"),
+                            object: [checkout, agentId],
+                            in: unlockSub
+                        )
+                        unlockSub.addItem(NSMenuItem.separator())
+                        for lr in lockRecords.prefix(15) {
+                            let lid = lr["id"] as? String ?? ""
+                            let pat = lr["pattern"] as? String ?? ""
+                            guard !lid.isEmpty && !pat.isEmpty else { continue }
+                            let fname = URL(fileURLWithPath: pat).lastPathComponent
+                            let dir = (pat as NSString).deletingLastPathComponent
+                            _ = actionItem(
+                                fname,
+                                subtitle: (dir.isEmpty || dir == ".") ? nil : dir,
+                                action: #selector(forceReleaseLockClicked(_:)),
+                                icon: makeSymbolIcon("lock.slash"),
+                                object: [checkout, lid],
+                                in: unlockSub
+                            )
+                        }
+                    }
+
                     if !checkout.isEmpty {
                         detail.addItem(NSMenuItem.separator())
                         addOpenPathActions(checkout, in: detail)
+                        _ = actionItem("Copy Session ID", action: #selector(copyTextClicked(_:)), icon: makeSymbolIcon("number"), object: agentId, in: detail)
                         if isDaemonMode {
                             detail.addItem(NSMenuItem.separator())
                             _ = actionItem(
@@ -679,7 +791,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 addedTopSection = true
             }
 
-            // 3. Clean native navigation block: Repositories, Recent Handoffs, Workspaces.
+            // 3. Clean native navigation & control-plane submenus.
             let queued = coordination["queued"] as? [[String: Any]] ?? []
             let using = coordination["using"] as? [[String: Any]] ?? []
 
@@ -699,6 +811,9 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let sessionClients = r["sessionClients"] as? [String] ?? []
                     let dirtyFiles = r["dirtyFiles"] as? [[String: Any]] ?? []
                     let lockedSet = Set(r["lockedFiles"] as? [String] ?? [])
+                    let repoLockRecords = r["lockRecords"] as? [[String: Any]] ?? []
+                    let managedWTs = r["managedWorktrees"] as? [[String: Any]] ?? []
+                    let repoHandoffs = r["handoffs"] as? [[String: Any]] ?? []
 
                     var subParts: [String] = [branch]
                     if locksCount > 0 { subParts.append("\(locksCount) locked") }
@@ -733,38 +848,80 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         }
                     }
 
-                    // Linked worktrees for this repo (if any exist beyond primary checkout).
-                    let repoWorktrees = worktrees.filter {
-                        ($0["activity"] as? String) == "retained" &&
-                        (($0["label"] as? String)?.hasPrefix("\(name) ·") == true)
-                    }
-                    if !repoWorktrees.isEmpty {
-                        sub.addItem(NSMenuItem.separator())
-                        let wtSub = submenuItem("Worktrees (\(repoWorktrees.count))", icon: makeSymbolIcon("arrow.triangle.branch"), in: sub)
-                        for wt in repoWorktrees {
-                            let wtLabel = wt["label"] as? String ?? "Worktree"
-                            let wtPath = wt["path"] as? String ?? ""
-                            let wtDetail = submenuItem(wtLabel, icon: makeSymbolIcon("folder"), in: wtSub)
-                            infoRow(wtPath, in: wtDetail)
-                            if !wtPath.isEmpty {
-                                wtDetail.addItem(NSMenuItem.separator())
-                                addOpenPathActions(wtPath, in: wtDetail)
-                            }
-                        }
-                    }
-
-                    sub.addItem(NSMenuItem.separator())
-                    addOpenPathActions(repoPath, includeFocus: true, in: sub)
-
                     if isDaemonMode {
                         sub.addItem(NSMenuItem.separator())
+                        if !repoLockRecords.isEmpty {
+                            let locksSub = submenuItem("Active Locks (\(repoLockRecords.count))", icon: makeSymbolIcon("lock"), in: sub)
+                            sectionHeading("Click to Force Unlock", in: locksSub)
+                            for lr in repoLockRecords.prefix(15) {
+                                let lid = lr["id"] as? String ?? ""
+                                let pat = lr["pattern"] as? String ?? ""
+                                let ownerC = lr["ownerClient"] as? String ?? ""
+                                guard !lid.isEmpty && !pat.isEmpty else { continue }
+                                let brand = KithClientBrand.resolve(client: ownerC)
+                                let fname = URL(fileURLWithPath: pat).lastPathComponent
+                                _ = actionItem(
+                                    fname,
+                                    subtitle: "\(brand.displayName) · \(pat)",
+                                    action: #selector(forceReleaseLockClicked(_:)),
+                                    icon: ClientIconLibrary.shared.icon(for: brand, size: 16),
+                                    object: [repoPath, lid],
+                                    in: locksSub
+                                )
+                            }
+                        }
+
+                        // Worktrees management (create, open, integrate, remove).
+                        let wtTitle = managedWTs.isEmpty ? "Worktrees" : "Worktrees (\(managedWTs.count))"
+                        let wtSub = submenuItem(wtTitle, icon: makeSymbolIcon("arrow.triangle.branch"), in: sub)
+                        _ = actionItem(
+                            "New Isolated Worktree",
+                            action: #selector(createWorktreeClicked(_:)),
+                            icon: makeSymbolIcon("plus.circle"),
+                            object: repoPath,
+                            in: wtSub
+                        )
+                        if !managedWTs.isEmpty {
+                            wtSub.addItem(NSMenuItem.separator())
+                            for wt in managedWTs {
+                                let wtBranch = wt["branch"] as? String ?? "worktree"
+                                let wtPath = wt["path"] as? String ?? ""
+                                guard !wtPath.isEmpty else { continue }
+                                let wtDetail = submenuItem(wtBranch, subtitle: wtPath, icon: makeSymbolIcon("folder"), in: wtSub)
+                                addOpenPathActions(wtPath, in: wtDetail)
+                                wtDetail.addItem(NSMenuItem.separator())
+                                _ = actionItem(
+                                    "Integrate into \(branch)",
+                                    action: #selector(integrateBranchClicked(_:)),
+                                    icon: makeSymbolIcon("arrow.triangle.merge"),
+                                    object: [repoPath, wtBranch],
+                                    in: wtDetail
+                                )
+                                _ = actionItem(
+                                    "Remove Worktree",
+                                    action: #selector(removeWorktreeClicked(_:)),
+                                    icon: makeSymbolIcon("trash", color: .systemOrange),
+                                    object: [repoPath, wtPath],
+                                    in: wtDetail
+                                )
+                            }
+                        }
+
+                        let hoTitle = repoHandoffs.isEmpty ? "Handoffs" : "Handoffs (\(repoHandoffs.count))"
+                        let repoHoSub = submenuItem(hoTitle, icon: makeSymbolIcon("note.text"), in: sub)
+                        addHandoffMenuItems(repoHandoffs, repoTarget: repoPath, in: repoHoSub)
+
                         let modeSub = submenuItem("Workflow Mode", subtitle: mode == "worktrees" ? "Isolated Worktrees" : "Shared Main", icon: makeSymbolIcon("slider.horizontal.3"), in: sub)
                         let mainItem = actionItem("Shared Main Checkout (main)", action: #selector(setWorkflowModeClicked(_:)), object: [repoPath, "main"], in: modeSub)
                         mainItem.state = (mode == "main") ? .on : .off
                         let wtItem = actionItem("Isolated Worktrees (worktrees)", action: #selector(setWorkflowModeClicked(_:)), object: [repoPath, "worktrees"], in: modeSub)
                         wtItem.state = (mode == "worktrees") ? .on : .off
-                        _ = actionItem("Run Audit", action: #selector(runAuditClicked(_:)), icon: makeSymbolIcon("chart.bar.doc.horizontal"), object: repoPath, in: sub)
+
+                        _ = actionItem("Run Collision Audit", action: #selector(runAuditClicked(_:)), icon: makeSymbolIcon("chart.bar.doc.horizontal"), object: repoPath, in: sub)
                     }
+
+                    sub.addItem(NSMenuItem.separator())
+                    addOpenPathActions(repoPath, includeFocus: true, in: sub)
                 }
             } else if !worktrees.isEmpty {
                 let sub = submenuItem("Checkouts (\(worktrees.count))", icon: makeSymbolIcon("arrow.triangle.branch"))
@@ -780,38 +937,33 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
             }
 
-            if !handoffs.isEmpty {
-                let hoMenu = submenuItem("Recent Handoffs (\(handoffs.count))", icon: makeSymbolIcon("note.text"))
-                sectionHeading("Click to Copy", in: hoMenu)
-                for ho in handoffs.prefix(8) {
-                    let rawSummary = ho["summary"] as? String ?? ""
-                    let cleanSummary: String = {
-                        let single = rawSummary.replacingOccurrences(of: "\n", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-                        if let r = single.range(of: " The agent wrote no handoff note;") {
-                            return String(single[..<r.lowerBound])
-                        }
-                        return single
-                    }()
-                    let repoName = ho["repoName"] as? String ?? ""
-                    let client = ho["client"] as? String
-                    let sessionId = ho["sessionId"] as? String
-                    let createdMs = (ho["createdAt"] as? NSNumber)?.int64Value ?? 0
-                    let age = radarRelativeTime(epochMs: createdMs)
-                    let brand = KithClientBrand.resolve(client: client, agentId: sessionId)
+            if !handoffs.isEmpty || isDaemonMode {
+                let hoTitle = handoffs.isEmpty ? "Handoffs" : "Handoffs (\(handoffs.count))"
+                let hoMenu = submenuItem(hoTitle, icon: makeSymbolIcon("note.text"))
+                addHandoffMenuItems(handoffs, repoTarget: nil, in: hoMenu)
+            }
 
-                    let baseTitle = repoName.isEmpty ? brand.displayName : "\(brand.displayName) · \(repoName)"
-                    let title = age.isEmpty ? baseTitle : "\(baseTitle) · \(age)"
-                    let snippet = String(cleanSummary.prefix(62)) + (cleanSummary.count > 62 ? "..." : "")
-                    let item = actionItem(
-                        title,
-                        subtitle: snippet,
-                        action: #selector(copyTextClicked(_:)),
-                        icon: ClientIconLibrary.shared.icon(for: brand, size: 16),
-                        object: rawSummary,
-                        in: hoMenu
-                    )
-                    item.toolTip = rawSummary
+            if isDaemonMode {
+                let actTitle = recentEvents.isEmpty ? "Activity" : "Activity (\(recentEvents.count))"
+                let actMenu = submenuItem(actTitle, icon: makeSymbolIcon("clock"))
+                if recentEvents.isEmpty {
+                    infoRow("No recent coordination events.", in: actMenu)
+                } else {
+                    for ev in recentEvents.prefix(14) {
+                        let fmt = formatActivityEvent(ev)
+                        let copyLine = fmt.subtitle.isEmpty ? fmt.title : "\(fmt.title) (\(fmt.subtitle))"
+                        _ = actionItem(
+                            fmt.title,
+                            subtitle: fmt.subtitle.isEmpty ? nil : fmt.subtitle,
+                            action: #selector(copyTextClicked(_:)),
+                            icon: makeSymbolIcon(fmt.symbol),
+                            object: copyLine,
+                            in: actMenu
+                        )
+                    }
                 }
+                actMenu.addItem(NSMenuItem.separator())
+                _ = actionItem("Open Event Stream in Terminal", action: #selector(openEventsInTerminalClicked), icon: makeSymbolIcon("terminal"), in: actMenu)
             }
 
             if !queued.isEmpty {
@@ -829,14 +981,13 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
 
-        // Keep Workspaces cleanly grouped with Repositories & Handoffs (no orphan separator).
         if !available {
             menu.addItem(NSMenuItem.separator())
         }
 
         let wsMenu = submenuItem("Workspaces", icon: makeSymbolIcon("folder.badge.gearshape"))
         var seenWS = Set<String>()
-        for ws in (recentWorkspaces + repos) where FileManager.default.fileExists(atPath: ws) {
+        for ws in (recentWorkspaces + repos + knownWorkspaces) where FileManager.default.fileExists(atPath: ws) {
             let std = radarCanonicalPath(ws)
             if !seenWS.insert(std).inserted { continue }
             let name = URL(fileURLWithPath: std).lastPathComponent
@@ -861,14 +1012,70 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
         }
         _ = actionItem("Live Fleet", action: #selector(openLiveFleetClicked), icon: makeSymbolIcon("terminal"))
+
+        // Complete Kith Control Plane inside "Settings" submenu.
+        let settings = submenuItem("Settings", icon: makeSymbolIcon("slider.horizontal.3"))
+        if available && isDaemonMode {
+            let enfLabel: String = {
+                switch enforcement {
+                case "warn": return "Warn Only"
+                case "off": return "Paused"
+                default: return "Block Conflicts"
+                }
+            }()
+            let enfSub = submenuItem("Enforcement", subtitle: enfLabel, icon: makeSymbolIcon("shield"), in: settings)
+            let blockItem = actionItem("Block Conflicts (Default)", action: #selector(setEnforcementClicked(_:)), object: "block", in: enfSub)
+            blockItem.state = (enforcement == "block") ? .on : .off
+            let warnItem = actionItem("Warn Only", action: #selector(setEnforcementClicked(_:)), object: "warn", in: enfSub)
+            warnItem.state = (enforcement == "warn") ? .on : .off
+            let offItem = actionItem("Paused (Off)", action: #selector(setEnforcementClicked(_:)), object: "off", in: enfSub)
+            offItem.state = (enforcement == "off") ? .on : .off
+        }
+
+        let clientsSub = submenuItem("Clients & Hooks", icon: makeSymbolIcon("puzzlepiece.extension"), in: settings)
+        for st in inspectClientIntegrations() {
+            let item = NSMenuItem(title: st.name, action: nil, keyEquivalent: "")
+            item.image = ClientIconLibrary.shared.icon(client: st.brandKey, size: 16)
+            item.state = st.connected ? .on : .off
+            if #available(macOS 14.4, *) {
+                item.subtitle = st.detail
+            } else {
+                item.title = "\(st.name) (\(st.detail))"
+            }
+            item.isEnabled = false
+            clientsSub.addItem(item)
+        }
+        clientsSub.addItem(NSMenuItem.separator())
+        _ = actionItem("Sync / Repair Integrations", action: #selector(reinstallIntegrationsClicked), icon: makeSymbolIcon("arrow.triangle.2.circlepath"), in: clientsSub)
+        _ = actionItem("Run Doctor", action: #selector(runDoctorInTerminalClicked), icon: makeSymbolIcon("stethoscope"), in: clientsSub)
+
+        let notifyItem = actionItem("Alert on Conflicts", action: #selector(toggleConflictNotificationsClicked), icon: makeSymbolIcon("bell"), in: settings)
+        notifyItem.state = conflictNotificationsEnabled ? .on : .off
+
+        if isDaemonMode {
+            let daemonSub = submenuItem("Daemon", icon: makeSymbolIcon("server.rack"), in: settings)
+            let ver = daemonInfo["version"] as? String ?? "kithd"
+            let dpid = (daemonInfo["pid"] as? NSNumber)?.intValue ?? 0
+            let dbBytes = (daemonInfo["dbBytes"] as? NSNumber)?.int64Value ?? 0
+            let startedMs = (daemonInfo["startedAt"] as? NSNumber)?.int64Value ?? 0
+            let upStr = startedMs > 0 ? radarRelativeTime(epochMs: startedMs).replacingOccurrences(of: " ago", with: "") : ""
+            if dpid > 0 {
+                infoRow("kithd \(ver) · PID \(dpid)", color: .labelColor, in: daemonSub)
+                var statsParts: [String] = ["DB \(formatCompactBytes(dbBytes))"]
+                if !upStr.isEmpty { statsParts.append("up \(upStr)") }
+                infoRow(statsParts.joined(separator: " · "), in: daemonSub)
+                daemonSub.addItem(NSMenuItem.separator())
+            }
+            _ = actionItem("Compact State (GC)", action: #selector(runGCClicked), icon: makeSymbolIcon("arrow.triangle.2.circlepath"), in: daemonSub)
+            _ = actionItem("Restart Daemon", action: #selector(restartDaemonClicked), icon: makeSymbolIcon("power"), in: daemonSub)
+            _ = actionItem("Copy Socket Path", action: #selector(copyTextClicked(_:)), icon: makeSymbolIcon("doc.on.doc"), object: defaultDaemonSocketPath(), in: daemonSub)
+        }
+
         if available {
-            let tools = submenuItem("More", icon: makeSymbolIcon("ellipsis.circle"))
-            _ = actionItem("Copy Workspace Brief", action: #selector(copyBriefClicked), icon: makeSymbolIcon("doc.on.clipboard"), in: tools)
-            _ = actionItem("Open Status in Terminal", action: #selector(openStatusInTerminalClicked), icon: makeSymbolIcon("terminal"), in: tools)
-            _ = actionItem("Run Audit", action: #selector(runAuditClicked(_:)), icon: makeSymbolIcon("chart.bar.doc.horizontal"), object: watchDir, in: tools)
-            tools.addItem(NSMenuItem.separator())
-            _ = actionItem("Run Doctor", action: #selector(runDoctorInTerminalClicked), icon: makeSymbolIcon("stethoscope"), in: tools)
-            _ = actionItem("Compact State", action: #selector(runGCClicked), icon: makeSymbolIcon("arrow.triangle.2.circlepath"), in: tools)
+            settings.addItem(NSMenuItem.separator())
+            _ = actionItem("Copy Workspace Brief", action: #selector(copyBriefClicked), icon: makeSymbolIcon("doc.on.clipboard"), in: settings)
+            _ = actionItem("Open Status in Terminal", action: #selector(openStatusInTerminalClicked), icon: makeSymbolIcon("terminal"), in: settings)
+            _ = actionItem("Run Workspace Audit", action: #selector(runAuditClicked(_:)), icon: makeSymbolIcon("chart.bar.doc.horizontal"), object: watchDir, in: settings)
         }
 
         menu.addItem(NSMenuItem.separator())
@@ -877,6 +1084,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         statusItem.menu = menu
     }
+
+    // MARK: - Actions
 
     private func runInTerminal(_ command: String) {
         let escaped = command.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
@@ -901,14 +1110,188 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return "\(shellQuote(kithCliPath)) \(shellQuote(kithScriptPath))"
     }
 
+    private func showNotice(title: String, message: String) {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "OK")
+        alert.runModal()
+    }
+
+    @objc func setEnforcementClicked(_ sender: NSMenuItem) {
+        guard let mode = sender.representedObject as? String else { return }
+        let sockPath = defaultDaemonSocketPath()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            setDaemonEnforcement(socketPath: sockPath, mode: mode)
+            DispatchQueue.main.async { self?.pollRadar(force: true) }
+        }
+    }
+
+    @objc func toggleConflictNotificationsClicked() {
+        conflictNotificationsEnabled.toggle()
+        UserDefaults.standard.set(conflictNotificationsEnabled, forKey: "KithConflictNotifications")
+        pollRadar(force: true)
+    }
+
+    @objc func forceReleaseLockClicked(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        let repoPath = pair[0], lockId = pair[1]
+        let sockPath = defaultDaemonSocketPath()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            forceReleaseDaemonLock(socketPath: sockPath, repoDir: repoPath, lockId: lockId)
+            DispatchQueue.main.async { self?.pollRadar(force: true) }
+        }
+    }
+
+    @objc func releaseAllSessionLocksClicked(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        let repoPath = pair[0], sessId = pair[1]
+        let sockPath = defaultDaemonSocketPath()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            releaseAllSessionLocks(socketPath: sockPath, repoDir: repoPath, sessionId: sessId)
+            DispatchQueue.main.async { self?.pollRadar(force: true) }
+        }
+    }
+
+    @objc func writeHandoffClicked(_ sender: NSMenuItem) {
+        let fixedRepo = (sender.representedObject as? String) ?? ""
+        let repoSummaries = coordination["repoSummaries"] as? [[String: Any]] ?? []
+        let repoPaths: [(name: String, path: String)] = repoSummaries.compactMap {
+            guard let p = $0["path"] as? String, !p.isEmpty else { return nil }
+            return ($0["name"] as? String ?? URL(fileURLWithPath: p).lastPathComponent, p)
+        }
+        let targetDefault = !fixedRepo.isEmpty ? fixedRepo : (repoPaths.first?.path ?? watchDir)
+
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Write Handoff Note"
+        alert.informativeText = "Saved directly to Kith so the next agent sees it on session start."
+        alert.addButton(withTitle: "Save")
+        alert.addButton(withTitle: "Cancel")
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: fixedRepo.isEmpty && repoPaths.count > 1 ? 104 : 74))
+        var repoPicker: NSPopUpButton? = nil
+        var fieldY: CGFloat = 0
+
+        if fixedRepo.isEmpty && repoPaths.count > 1 {
+            let picker = NSPopUpButton(frame: NSRect(x: 0, y: 78, width: 320, height: 24), pullsDown: false)
+            for rp in repoPaths { picker.addItem(withTitle: rp.name) }
+            container.addSubview(picker)
+            repoPicker = picker
+            fieldY = 0
+        }
+
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: fieldY, width: 320, height: 70))
+        scroll.borderType = .bezelBorder
+        scroll.hasVerticalScroller = true
+        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 316, height: 68))
+        textView.font = NSFont.systemFont(ofSize: 12.5)
+        textView.isRichText = false
+        scroll.documentView = textView
+        container.addSubview(scroll)
+
+        alert.accessoryView = container
+        alert.window.initialFirstResponder = textView
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+
+        let note = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !note.isEmpty else { return }
+        let chosenRepo: String = {
+            if let picker = repoPicker, picker.indexOfSelectedItem >= 0 && picker.indexOfSelectedItem < repoPaths.count {
+                return repoPaths[picker.indexOfSelectedItem].path
+            }
+            return targetDefault
+        }()
+        let sockPath = defaultDaemonSocketPath()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            _ = writeDaemonHandoff(socketPath: sockPath, repoDir: chosenRepo, kind: "note", summary: note)
+            DispatchQueue.main.async { self?.pollRadar(force: true) }
+        }
+    }
+
+    @objc func createWorktreeClicked(_ sender: NSMenuItem) {
+        guard let repoPath = sender.representedObject as? String, !repoPath.isEmpty else { return }
+        let sockPath = defaultDaemonSocketPath()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = createDaemonWorktree(socketPath: sockPath, repoDir: repoPath)
+            DispatchQueue.main.async {
+                self?.pollRadar(force: true)
+                if let wtPath = res.path {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(wtPath, forType: .string)
+                    self?.postMacNotification(title: "Worktree created", body: "\(URL(fileURLWithPath: wtPath).lastPathComponent) (path copied)")
+                } else if let err = res.error {
+                    self?.showNotice(title: "Could not create worktree", message: err)
+                }
+            }
+        }
+    }
+
+    @objc func removeWorktreeClicked(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        let repoPath = pair[0], wtPath = pair[1]
+        let sockPath = defaultDaemonSocketPath()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let err = removeDaemonWorktree(socketPath: sockPath, repoDir: repoPath, path: wtPath)
+            DispatchQueue.main.async {
+                self?.pollRadar(force: true)
+                if let err = err {
+                    self?.showNotice(title: "Could not remove worktree", message: err)
+                }
+            }
+        }
+    }
+
+    @objc func integrateBranchClicked(_ sender: NSMenuItem) {
+        guard let pair = sender.representedObject as? [String], pair.count == 2 else { return }
+        let repoPath = pair[0], branch = pair[1]
+        let sockPath = defaultDaemonSocketPath()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = integrateDaemonBranch(socketPath: sockPath, repoDir: repoPath, sourceBranch: branch)
+            DispatchQueue.main.async {
+                self?.pollRadar(force: true)
+                if res.ok {
+                    self?.postMacNotification(title: "Branch integrated", body: res.detail)
+                } else {
+                    self?.showNotice(title: "Integration failed", message: res.detail)
+                }
+            }
+        }
+    }
+
+    @objc func reinstallIntegrationsClicked() {
+        let target = watchDir
+        runInTerminal("\(cliInvocationPrefix()) install \(shellQuote(target))")
+    }
+
+    @objc func restartDaemonClicked() {
+        let uid = getuid()
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+            proc.arguments = ["kickstart", "-k", "gui/\(uid)/dev.kith.daemon"]
+            try? proc.run()
+            proc.waitUntilExit()
+            Thread.sleep(forTimeInterval: 0.6)
+            DispatchQueue.main.async { self?.pollRadar(force: true) }
+        }
+    }
+
     @objc func copyBriefClicked() {
         let brief = formatWorkspaceBriefMarkdown(watchDir: watchDir, coordination: coordination)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(brief, forType: .string)
+        postMacNotification(title: "Kith brief copied", body: "Ready to paste into your next session.")
     }
 
     @objc func openStatusInTerminalClicked() {
         runInTerminal("cd \(shellQuote(watchDir)) && \(cliInvocationPrefix()) status --human")
+    }
+
+    @objc func openEventsInTerminalClicked() {
+        runInTerminal("cd \(shellQuote(watchDir)) && \(cliInvocationPrefix()) events --limit 30")
     }
 
     @objc func openLiveFleetClicked() {
@@ -928,6 +1311,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 runDaemonGC(socketPath: sockPath, repoDir: target)
                 DispatchQueue.main.async {
                     self?.pollRadar(force: true)
+                    self?.postMacNotification(title: "Kith state compacted", body: "Expired leases pruned and database vacuumed.")
                 }
             }
         } else {
@@ -941,9 +1325,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sockPath = defaultDaemonSocketPath()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             setDaemonWorkflowMode(socketPath: sockPath, repoDir: repoPath, mode: mode)
-            DispatchQueue.main.async {
-                self?.pollRadar(force: true)
-            }
+            DispatchQueue.main.async { self?.pollRadar(force: true) }
         }
     }
 
@@ -953,22 +1335,12 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let sockPath = defaultDaemonSocketPath()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             clearDaemonSession(socketPath: sockPath, repoDir: repoPath, sessionId: sessId)
-            DispatchQueue.main.async {
-                self?.pollRadar(force: true)
-            }
+            DispatchQueue.main.async { self?.pollRadar(force: true) }
         }
     }
 
     @objc func runDoctorInTerminalClicked() {
         runInTerminal("cd \(shellQuote(watchDir)) && \(cliInvocationPrefix()) doctor --human")
-    }
-
-    @objc func runRepairInTerminalClicked() {
-        if isDaemonMode {
-            runInTerminal("cd \(shellQuote(watchDir)) && \(cliInvocationPrefix()) doctor")
-        } else {
-            runInTerminal("cd \(shellQuote(watchDir)) && \(cliInvocationPrefix()) repair --dry-run --human")
-        }
     }
 
     @objc func openInTerminalClicked(_ sender: NSMenuItem) {
