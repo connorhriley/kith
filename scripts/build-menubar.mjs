@@ -14,7 +14,6 @@ try {
   const swiftSources = [
     path.join(root, 'src/menubar/RadarProcess.swift'),
     path.join(root, 'src/menubar/ClientIcons.swift'),
-    path.join(root, 'src/menubar/PopoverUI.swift'),
     path.join(root, 'src/menubar/main.swift'),
   ];
   for (const arch of ['arm64', 'x86_64']) execFileSync('xcrun', ['swiftc', '-O', '-target', `${arch}-apple-macosx12.0`, '-module-cache-path', path.join(temp, 'cache'),
