@@ -85,6 +85,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var watchDir: String { selection.path }
     var kithCliPath = ""
     var kithScriptPath = ""
+    var daemonSubscriber: DaemonSubscriber?
+    var isDaemonMode: Bool { kithScriptPath == "--daemon" }
     var pollInFlight = false
     var menuIsOpen = false
     var pendingPollResult: (
@@ -179,10 +181,25 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildMenu(collisions: [], recentEdits: [], repos: [])
         acknowledge("KITH_RADAR_STARTED")
 
-        timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
-            self?.pollRadar(force: false)
+        if isDaemonMode {
+            let sub = DaemonSubscriber(socketPath: defaultDaemonSocketPath()) { [weak self] in
+                DispatchQueue.main.async {
+                    self?.pollRadar(force: true)
+                }
+            }
+            daemonSubscriber = sub
+            sub.start()
+            // Gentle 60s safety refresh only; real updates arrive instantly via socket push.
+            timer = Timer.scheduledTimer(withTimeInterval: 60.0, repeats: true) { [weak self] _ in
+                self?.pollRadar(force: true)
+            }
+            pollRadar(force: true)
+        } else {
+            timer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+                self?.pollRadar(force: false)
+            }
+            pollRadar(force: true)
         }
-        pollRadar(force: true)
     }
 
     private func statStamp(_ filePath: String) -> String {
@@ -223,30 +240,39 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     func pollRadar(force: Bool = true) {
         guard !pollInFlight else { return }
         let revision = selection.revision, directory = watchDir
-        let fingerprint = computeStateFingerprint(for: directory)
-        let healthy = hasPolled && scanAvailable && ownershipAvailable && (coordination["available"] as? Bool == true)
-        if !force && healthy && !menuIsOpen {
-            let elapsed = Date().timeIntervalSince(lastFullPollAt)
-            // When nothing changed on disk, back off to a 30s safety refresh.
-            // Even when writers are active, pace cold Node spawns to at least 6s apart.
-            if fingerprint == lastStateFingerprint && elapsed < 30.0 {
-                return
+        if !isDaemonMode {
+            let fingerprint = computeStateFingerprint(for: directory)
+            let healthy = hasPolled && scanAvailable && ownershipAvailable && (coordination["available"] as? Bool == true)
+            if !force && healthy && !menuIsOpen {
+                let elapsed = Date().timeIntervalSince(lastFullPollAt)
+                // When nothing changed on disk, back off to a 30s safety refresh.
+                // Even when writers are active, pace cold Node spawns to at least 6s apart.
+                if fingerprint == lastStateFingerprint && elapsed < 30.0 {
+                    return
+                }
+                if elapsed < 6.0 {
+                    return
+                }
             }
-            if elapsed < 6.0 {
-                return
-            }
+            lastStateFingerprint = fingerprint
         }
         pollInFlight = true
-        lastStateFingerprint = fingerprint
         lastFullPollAt = Date()
+        let daemonMode = isDaemonMode
+        let sockPath = defaultDaemonSocketPath()
         DispatchQueue.global(qos: .background).async { [weak self] in
             guard let self = self else { return }
             do {
-                let json = try runRadar(
-                    executable: self.kithCliPath,
-                    arguments: [self.kithScriptPath, "watch", directory, "--once", "--raw", "--include-presence"],
-                    timeout: 20
-                )
+                let json: [String: Any]
+                if daemonMode {
+                    json = try fetchDaemonRadarStatus(socketPath: sockPath, directory: directory, kithBinary: self.kithCliPath)
+                } else {
+                    json = try runRadar(
+                        executable: self.kithCliPath,
+                        arguments: [self.kithScriptPath, "watch", directory, "--once", "--raw", "--include-presence"],
+                        timeout: 20
+                    )
+                }
                 DispatchQueue.main.async {
                     self.pollInFlight = false
                     guard self.selection.accepts(revision) else { self.pollRadar(force: true); return }
@@ -782,16 +808,27 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         return "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
+    private func cliInvocationPrefix() -> String {
+        if isDaemonMode {
+            return shellQuote(kithCliPath)
+        }
+        return "\(shellQuote(kithCliPath)) \(shellQuote(kithScriptPath))"
+    }
+
     @objc func openStatusInTerminalClicked() {
-        runInTerminal("cd \(shellQuote(watchDir)) && \(shellQuote(kithCliPath)) \(shellQuote(kithScriptPath)) status --human")
+        runInTerminal("cd \(shellQuote(watchDir)) && \(cliInvocationPrefix()) status --human")
     }
 
     @objc func runDoctorInTerminalClicked() {
-        runInTerminal("cd \(shellQuote(watchDir)) && \(shellQuote(kithCliPath)) \(shellQuote(kithScriptPath)) doctor --human")
+        runInTerminal("cd \(shellQuote(watchDir)) && \(cliInvocationPrefix()) doctor --human")
     }
 
     @objc func runRepairInTerminalClicked() {
-        runInTerminal("cd \(shellQuote(watchDir)) && \(shellQuote(kithCliPath)) \(shellQuote(kithScriptPath)) repair --dry-run --human")
+        if isDaemonMode {
+            runInTerminal("cd \(shellQuote(watchDir)) && \(cliInvocationPrefix()) doctor")
+        } else {
+            runInTerminal("cd \(shellQuote(watchDir)) && \(cliInvocationPrefix()) repair --dry-run --human")
+        }
     }
 
     @objc func openInTerminalClicked(_ sender: NSMenuItem) {
@@ -874,6 +911,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        daemonSubscriber?.stop()
         terminateActiveRadarChildren()
     }
 }

@@ -1,0 +1,232 @@
+package engine
+
+import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+
+	"github.com/connorhriley/kith/internal/gitops"
+	"github.com/connorhriley/kith/internal/store"
+)
+
+func setupEngineAndRepo(t *testing.T) (*Engine, *store.Store, string) {
+	t.Helper()
+	dbPath := filepath.Join(t.TempDir(), "state.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = st.Close() })
+
+	eng, err := New(st)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	repoDir := t.TempDir()
+	run := func(args ...string) {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test", "GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test", "GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, string(out))
+		}
+	}
+	run("init", "-b", "main")
+	if err := os.MkdirAll(filepath.Join(repoDir, "src"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "src", "a.ts"), []byte("export const a = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "src", "b.ts"), []byte("export const b = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	run("add", ".")
+	run("commit", "-m", "init")
+	return eng, st, repoDir
+}
+
+func TestHookLocksConflictsAndStopRelease(t *testing.T) {
+	eng, _, repoDir := setupEngineAndRepo(t)
+	pid := os.Getpid()
+
+	// Session 1 edits src/a.ts -> allowed and acquires lock.
+	r1 := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "sess-1", PID: pid,
+		ToolName: "Edit", FilePath: filepath.Join(repoDir, "src/a.ts"),
+	})
+	if !r1.Allowed || r1.ExitCode != 0 {
+		t.Fatalf("sess-1 pre edit denied: %+v", r1)
+	}
+
+	// Session 2 (even sharing the SAME PID, like Claude Desktop!) editing src/a.ts -> blocked!
+	r2 := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "sess-2", PID: pid,
+		ToolName: "Edit", FilePath: "src/a.ts",
+	})
+	if r2.Allowed || r2.ExitCode != 2 || !strings.Contains(r2.Message, "KITH LOCK GUARD") {
+		t.Fatalf("expected sess-2 to be blocked on src/a.ts, got %+v", r2)
+	}
+
+	// Session 2 editing src/b.ts -> allowed!
+	r2b := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "sess-2", PID: pid,
+		ToolName: "Edit", FilePath: "src/b.ts",
+	})
+	if !r2b.Allowed {
+		t.Fatalf("expected sess-2 to edit src/b.ts freely, got %+v", r2b)
+	}
+
+	// Session 1 stops its turn (no active task) -> ad-hoc lock released, session stays alive.
+	eng.HandleStopHook(StopHookRequest{RepoDir: repoDir, Client: "claude", SessionID: "sess-1", PID: pid})
+	r2After := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "sess-2", PID: pid,
+		ToolName: "Edit", FilePath: "src/a.ts",
+	})
+	if !r2After.Allowed {
+		t.Fatalf("expected sess-2 to acquire src/a.ts after sess-1 Stop, got %+v", r2After)
+	}
+}
+
+func TestScopedSubagentIsolationAndInjectionSafety(t *testing.T) {
+	// Ensure `s::x` unscoped never collides with session `s` + scope `x`.
+	k1, eph1 := BuildSessionKey("claude", "s::x", "")
+	k2, eph2 := BuildSessionKey("claude", "s", "x")
+	if k1 == k2 {
+		t.Fatalf("session key collision between unscoped %q and scoped %q", k1, k2)
+	}
+	if eph1 || !eph2 {
+		t.Fatalf("ephemeral flags wrong: unscoped=%v scoped=%v", eph1, eph2)
+	}
+
+	eng, _, repoDir := setupEngineAndRepo(t)
+	pid := os.Getpid()
+	// Parent claims src/a.ts; scoped child is distinct and blocked on src/a.ts.
+	pRes := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "parent-1", PID: pid,
+		ToolName: "Edit", FilePath: "src/a.ts",
+	})
+	if !pRes.Allowed {
+		t.Fatalf("parent pre failed: %+v", pRes)
+	}
+	cRes := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "parent-1", Scope: "child-worker", PID: pid,
+		ToolName: "Edit", FilePath: "src/a.ts",
+	})
+	if cRes.Allowed || cRes.ExitCode != 2 {
+		t.Fatalf("expected scoped child to conflict with parent lock, got %+v", cRes)
+	}
+
+	// Scoped child claims src/b.ts, then finishes via Stop -> retired immediately.
+	cResB := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "parent-1", Scope: "child-worker", PID: pid,
+		ToolName: "Edit", FilePath: "src/b.ts",
+	})
+	if !cResB.Allowed {
+		t.Fatalf("child pre on b.ts failed: %+v", cResB)
+	}
+	eng.HandleStopHook(StopHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "parent-1", Scope: "child-worker", PID: pid,
+	})
+	ws, _ := eng.GetStatus(repoDir)
+	if len(ws.Repos[0].Sessions) != 1 {
+		t.Fatalf("expected ephemeral child to retire on Stop leaving only parent, got %d sessions", len(ws.Repos[0].Sessions))
+	}
+}
+
+func TestHeadDriftOneShotNotice(t *testing.T) {
+	eng, _, repoDir := setupEngineAndRepo(t)
+	pid := os.Getpid()
+	// Session 1 touches src/a.ts at initial HEAD.
+	eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "s1", PID: pid,
+		ToolName: "Edit", FilePath: "src/a.ts",
+	})
+	eng.HandleStopHook(StopHookRequest{RepoDir: repoDir, Client: "claude", SessionID: "s1", PID: pid})
+
+	// Another commit updates src/a.ts on HEAD.
+	if err := os.WriteFile(filepath.Join(repoDir, "src/a.ts"), []byte("export const a = 2;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cRes := gitops.CommitScopedFiles(gitops.CommitParams{
+		RepoRoot: repoDir, Message: "peer change", Files: []string{"src/a.ts"},
+	})
+	if !cRes.OK {
+		t.Fatalf("commit failed: %s", cRes.Error)
+	}
+
+	// Next PreToolUse by s1 gets the one-shot HEAD moved notice.
+	r1 := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "s1", PID: pid,
+		ToolName: "Edit", FilePath: "src/a.ts",
+	})
+	if !strings.Contains(r1.Message, "HEAD moved") || !strings.Contains(r1.Message, "src/a.ts") {
+		t.Fatalf("expected HEAD moved notice, got %q", r1.Message)
+	}
+	// Second PreToolUse on same HEAD does NOT repeat it.
+	r2 := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "s1", PID: pid,
+		ToolName: "Edit", FilePath: "src/a.ts",
+	})
+	if strings.Contains(r2.Message, "HEAD moved") {
+		t.Fatalf("expected one-shot HEAD notice not to repeat, got %q", r2.Message)
+	}
+}
+
+func Test15ConcurrentBuildersNoRaceOrDuplicateLockStorm(t *testing.T) {
+	eng, _, repoDir := setupEngineAndRepo(t)
+	pid := os.Getpid()
+	const builders = 15
+
+	var wg sync.WaitGroup
+	wg.Add(builders)
+	for i := 0; i < builders; i++ {
+		i := i
+		go func() {
+			defer wg.Done()
+			file := fmt.Sprintf("src/worker_%d.ts", i)
+			sess := fmt.Sprintf("builder-%d", i)
+			for step := 0; step < 10; step++ {
+				res := eng.HandlePreHook(PreHookRequest{
+					RepoDir: repoDir, Client: "claude", SessionID: sess, PID: pid,
+					ToolName: "Edit", FilePath: file,
+				})
+				if !res.Allowed {
+					t.Errorf("builder %d unexpectedly denied on own file %s: %+v", i, file, res)
+				}
+				eng.HandlePostHook(PostHookRequest{
+					RepoDir: repoDir, Client: "claude", SessionID: sess, PID: pid,
+					ToolName: "Edit", FilePath: file,
+				})
+			}
+		}()
+	}
+	wg.Wait()
+
+	ws, err := eng.GetStatus(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ws.Repos[0].Sessions) != builders {
+		t.Fatalf("active sessions = %d, want %d", len(ws.Repos[0].Sessions), builders)
+	}
+	if len(ws.Repos[0].Locks) != builders {
+		t.Fatalf("active locks = %d, want %d", len(ws.Repos[0].Locks), builders)
+	}
+	// Verify zero duplicate lock_acquired events: exactly 15 (1 per builder), not 150!
+	events, err := eng.QueryEvents(repoDir, 0, "lock_acquired", 500)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != builders {
+		t.Fatalf("lock_acquired events = %d, want %d (no redundant re-locking)", len(events), builders)
+	}
+}

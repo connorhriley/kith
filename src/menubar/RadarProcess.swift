@@ -185,6 +185,271 @@ func runRadar(executable: String, arguments: [String], timeout: TimeInterval = 1
     return json
 }
 
+func defaultDaemonSocketPath() -> String {
+    if let override = ProcessInfo.processInfo.environment["KITH_SOCKET"], !override.isEmpty {
+        return override
+    }
+    if let stateDir = ProcessInfo.processInfo.environment["KITH_STATE_DIR"], !stateDir.isEmpty {
+        return (stateDir as NSString).appendingPathComponent("kithd.sock")
+    }
+    let home = ProcessInfo.processInfo.environment["KITH_HOME"]
+        ?? ProcessInfo.processInfo.environment["HOME"]
+        ?? FileManager.default.homeDirectoryForCurrentUser.path
+    return (home as NSString).appendingPathComponent(".local/share/kith/kithd.sock")
+}
+
+private func connectUnixSocket(path: String, timeoutSec: Int = 3) -> Int32? {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    if timeoutSec > 0 {
+        var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(path.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+    guard pathBytes.count <= maxLen else { close(fd); return nil }
+    withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+        for (i, byte) in pathBytes.enumerated() {
+            rawBuf[i] = byte
+        }
+        rawBuf[pathBytes.count] = 0
+    }
+    let addrLen = socklen_t(MemoryLayout.size(ofValue: addr))
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            connect(fd, sockPtr, addrLen)
+        }
+    }
+    guard rc == 0 else { close(fd); return nil }
+    return fd
+}
+
+private func writeAll(fd: Int32, data: Data) -> Bool {
+    return data.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return true }
+        var sent = 0
+        while sent < data.count {
+            let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+            if n <= 0 { return false }
+            sent += n
+        }
+        return true
+    }
+}
+
+private func readLineData(fd: Int32, maxBytes: Int = 4 * 1024 * 1024) -> Data? {
+    var out = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while out.count < maxBytes {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n <= 0 { break }
+        if let nl = buf[0..<n].firstIndex(of: 0x0A) {
+            out.append(contentsOf: buf[0..<nl])
+            return out
+        }
+        out.append(contentsOf: buf[0..<n])
+    }
+    return out.isEmpty ? nil : out
+}
+
+/// Calls kithd over its Unix domain socket directly (<1 ms, zero child processes).
+func fetchDaemonRadarStatus(socketPath: String, directory: String, kithBinary: String) throws -> [String: Any] {
+    func rpcOnce() -> [String: Any]? {
+        guard let fd = connectUnixSocket(path: socketPath, timeoutSec: 3) else { return nil }
+        defer { close(fd) }
+        let reqObj: [String: Any] = ["method": "status", "params": ["targetDir": directory]]
+        guard var payload = try? JSONSerialization.data(withJSONObject: reqObj) else { return nil }
+        payload.append(0x0A)
+        guard writeAll(fd: fd, data: payload),
+              let line = readLineData(fd: fd),
+              let resp = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              resp["ok"] as? Bool == true,
+              let result = resp["result"] as? [String: Any] else { return nil }
+        return adaptDaemonWorkspaceStatus(result)
+    }
+
+    if let direct = rpcOnce() {
+        return direct
+    }
+    // Auto-start daemon once via Go binary if not yet listening, then retry socket RPC.
+    if !kithBinary.isEmpty {
+        _ = try? runOutput(executable: kithBinary, arguments: ["doctor", "--json"], timeout: 6)
+        if let retried = rpcOnce() {
+            return retried
+        }
+    }
+    throw RadarError.commandFailed("Kith daemon is not reachable at \(socketPath).")
+}
+
+/// Adapts the Go daemon WorkspaceStatus JSON into the Radar presentation payload shape.
+func adaptDaemonWorkspaceStatus(_ ws: [String: Any]) -> [String: Any] {
+    let rawRepos = ws["repos"] as? [[String: Any]] ?? []
+    var repoPaths: [String] = []
+    var worktrees: [[String: Any]] = []
+    var working: [[String: Any]] = []
+    var queued: [[String: Any]] = []
+    var sessionKeys: [String] = []
+    var totalSessions = 0
+
+    for repo in rawRepos {
+        let root = repo["checkoutRoot"] as? String ?? ""
+        if !root.isEmpty { repoPaths.append(root) }
+        let repoLabel = URL(fileURLWithPath: root).lastPathComponent
+        let sessions = repo["sessions"] as? [[String: Any]] ?? []
+        let locks = repo["locks"] as? [[String: Any]] ?? []
+        let tasks = repo["tasks"] as? [[String: Any]] ?? []
+
+        var locksBySession: [String: [String]] = [:]
+        for lock in locks {
+            if let owner = lock["ownerSessionId"] as? String, let pat = lock["pattern"] as? String {
+                locksBySession[owner, default: []].append(pat)
+            }
+        }
+        var taskBySession: [String: String] = [:]
+        for task in tasks {
+            let status = task["status"] as? String ?? ""
+            let title = task["title"] as? String ?? "Task"
+            if status == "active", let owner = task["ownerSessionId"] as? String, !owner.isEmpty {
+                taskBySession[owner] = title
+            } else if status == "queued" {
+                queued.append(["title": title, "id": task["id"] as? String ?? ""])
+            }
+        }
+
+        var agentIds: [String] = []
+        for sess in sessions {
+            let id = sess["id"] as? String ?? "agent"
+            let client = sess["client"] as? String ?? "agent"
+            let wtPath = (sess["worktreePath"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? root
+            let scopes = locksBySession[id] ?? (sess["recentFiles"] as? [String] ?? [])
+            let title = taskBySession[id] ?? (scopes.first.map { "Editing \($0)" } ?? "Active session")
+            agentIds.append(id)
+            sessionKeys.append(id)
+            totalSessions += 1
+            working.append([
+                "agentId": id,
+                "client": client,
+                "title": title,
+                "checkout": wtPath,
+                "scopes": scopes
+            ])
+        }
+
+        worktrees.append([
+            "path": root,
+            "label": "\(repoLabel) / primary",
+            "activity": sessions.isEmpty ? "unregistered" : "active",
+            "agentIds": agentIds,
+            "detail": sessions.isEmpty ? "Daemon watching; no active sessions." : "\(sessions.count) active session(s).",
+            "dirtyFiles": locks.count,
+            "sharedDirtyPaths": 0
+        ])
+    }
+
+    let coordination: [String: Any] = [
+        "available": true,
+        "sessions": totalSessions,
+        "sessionKeys": sessionKeys,
+        "working": working,
+        "queued": queued,
+        "waiting": [[String: Any]](),
+        "using": [[String: Any]](),
+        "attention": [[String: Any]]()
+    ]
+    return [
+        "complete": true,
+        "ownershipComplete": true,
+        "errors": [[String: Any]](),
+        "repos": repoPaths,
+        "worktrees": worktrees,
+        "coordination": coordination,
+        "linkedContracts": [[String: Any]](),
+        "contractWarnings": [String](),
+        "collisions": [[String: Any]](),
+        "recentEdits": [[String: Any]]()
+    ]
+}
+
+/// Blocks on a background thread subscribed to kithd push updates (0% idle CPU).
+final class DaemonSubscriber {
+    private let socketPath: String
+    private let onUpdate: () -> Void
+    private let lock = NSLock()
+    private var stopped = false
+    private var activeFd: Int32 = -1
+
+    init(socketPath: String, onUpdate: @escaping () -> Void) {
+        self.socketPath = socketPath
+        self.onUpdate = onUpdate
+    }
+
+    func start() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.runLoop()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        let fd = activeFd
+        activeFd = -1
+        lock.unlock()
+        if fd >= 0 {
+            _ = shutdown(fd, SHUT_RDWR)
+            close(fd)
+        }
+    }
+
+    private func isStopped() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    private func runLoop() {
+        while !isStopped() {
+            guard let fd = connectUnixSocket(path: socketPath, timeoutSec: 0) else {
+                Thread.sleep(forTimeInterval: 1.5)
+                continue
+            }
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                close(fd)
+                return
+            }
+            activeFd = fd
+            lock.unlock()
+
+            let subMsg = Data("{\"method\":\"subscribe\"}\n".utf8)
+            if writeAll(fd: fd, data: subMsg) {
+                var buf = [UInt8](repeating: 0, count: 1024)
+                while !isStopped() {
+                    let n = Darwin.read(fd, &buf, buf.count)
+                    if n <= 0 { break }
+                    if buf[0..<n].contains(0x0A) {
+                        onUpdate()
+                    }
+                }
+            }
+
+            lock.lock()
+            if activeFd == fd { activeFd = -1 }
+            lock.unlock()
+            close(fd)
+            if !isStopped() {
+                Thread.sleep(forTimeInterval: 1.0)
+            }
+        }
+    }
+}
+
 // Shared with the native presentation checks; counts describe paths, never urgency.
 func radarTitle(paths: Int, ownershipAvailable: Bool) -> String {
     return "Kith" + (paths > 0 ? " (\(paths) paths)" : "") + (ownershipAvailable ? "" : " (?)")
