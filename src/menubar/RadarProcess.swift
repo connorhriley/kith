@@ -529,16 +529,78 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [
 
 /// Releases a session and its locks directly via kithd.sock (<1 ms).
 func clearDaemonSession(socketPath: String, repoDir: String, sessionId: String) {
-    guard let fd = connectUnixSocket(path: socketPath, timeoutSec: 2) else { return }
+    _ = callDaemonRPC(socketPath: socketPath, method: "session.clear", params: ["repoDir": repoDir, "target": sessionId])
+}
+
+/// Switches a repository's workflow mode ("main" or "worktrees") directly via kithd.sock (<1 ms).
+func setDaemonWorkflowMode(socketPath: String, repoDir: String, mode: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "mode.set", params: ["repoDir": repoDir, "mode": mode])
+}
+
+/// Runs state compaction / GC silently via kithd.sock (<5 ms, no Terminal window required).
+func runDaemonGC(socketPath: String, repoDir: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "gc", params: ["repoDir": repoDir, "staleDays": 30])
+}
+
+private func callDaemonRPC(socketPath: String, method: String, params: [String: Any]) -> [String: Any]? {
+    guard let fd = connectUnixSocket(path: socketPath, timeoutSec: 3) else { return nil }
     defer { close(fd) }
-    let reqObj: [String: Any] = [
-        "method": "session.clear",
-        "params": ["repoDir": repoDir, "target": sessionId]
-    ]
-    guard var payload = try? JSONSerialization.data(withJSONObject: reqObj) else { return }
+    let reqObj: [String: Any] = ["method": method, "params": params]
+    guard var payload = try? JSONSerialization.data(withJSONObject: reqObj) else { return nil }
     payload.append(0x0A)
-    _ = writeAll(fd: fd, data: payload)
-    _ = readLineData(fd: fd)
+    guard writeAll(fd: fd, data: payload),
+          let line = readLineData(fd: fd),
+          let resp = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
+    return resp
+}
+
+/// Formats a crisp markdown coordination brief suitable for pasting into any AI session.
+func formatWorkspaceBriefMarkdown(watchDir: String, coordination: [String: Any]) -> String {
+    let wsName = URL(fileURLWithPath: watchDir).lastPathComponent
+    var lines: [String] = ["# Kith Brief: \(wsName)"]
+    let working = coordination["working"] as? [[String: Any]] ?? []
+    let repos = coordination["repoSummaries"] as? [[String: Any]] ?? []
+    let handoffs = coordination["handoffs"] as? [[String: Any]] ?? []
+
+    if !working.isEmpty {
+        lines.append("\n## Active Agents (\(working.count))")
+        for row in working {
+            let client = radarAgentDisplayName(row["agentId"] as? String ?? "agent", client: row["client"] as? String)
+            let repo = row["repoName"] as? String ?? ""
+            let locks = row["lockedFiles"] as? [String] ?? []
+            let task = row["taskTitle"] as? String ?? ""
+            var desc = "- **\(client)**" + (repo.isEmpty ? "" : " (`\(repo)`)")
+            if !task.isEmpty { desc += ": \(task)" }
+            if !locks.isEmpty {
+                let sample = locks.prefix(4).joined(separator: ", ")
+                desc += " (\(locks.count) lock(s): \(sample)\(locks.count > 4 ? ", ..." : ""))"
+            }
+            lines.append(desc)
+        }
+    }
+
+    if !repos.isEmpty {
+        lines.append("\n## Repositories (\(repos.count))")
+        for r in repos {
+            let name = r["name"] as? String ?? "repo"
+            let branch = r["branch"] as? String ?? "main"
+            let mode = r["workflowMode"] as? String ?? "main"
+            let dirty = r["dirtyCount"] as? Int ?? 0
+            let locks = r["locksCount"] as? Int ?? 0
+            lines.append("- `\(name)` (`\(branch)`, mode: `\(mode)`): \(dirty) changed, \(locks) locked")
+        }
+    }
+
+    if !handoffs.isEmpty {
+        lines.append("\n## Recent Handoffs")
+        for ho in handoffs.prefix(5) {
+            let repo = ho["repoName"] as? String ?? ""
+            let kind = ho["kind"] as? String ?? "note"
+            let summary = (ho["summary"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
+            lines.append("- [\(repo.isEmpty ? kind : "\(repo) · \(kind)")] \(summary)")
+        }
+    }
+    return lines.joined(separator: "\n")
 }
 
 /// Blocks on a background thread subscribed to kithd push updates (0% idle CPU).
