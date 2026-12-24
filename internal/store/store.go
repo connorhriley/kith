@@ -98,6 +98,33 @@ type EventRecord struct {
 	Timestamp     int64          `json:"timestamp"`
 }
 
+// WorktreeRecord tracks Kith-created and adopted linked worktrees.
+type WorktreeRecord struct {
+	Path           string `json:"path"`
+	RepoCommonDir  string `json:"repoCommonDir"`
+	SessionID      string `json:"sessionId,omitempty"`
+	Branch         string `json:"branch,omitempty"`
+	Provenance     string `json:"provenance"` // created | adopted
+	BaseSHA        string `json:"baseSha,omitempty"`
+	CreatedAt      int64  `json:"createdAt"`
+}
+
+// IntegrationRecord stores a verified merge queue entry and its outcome.
+type IntegrationRecord struct {
+	ID            string   `json:"id"`
+	RepoCommonDir string   `json:"repoCommonDir"`
+	SessionID     string   `json:"sessionId,omitempty"`
+	SourceBranch  string   `json:"sourceBranch"`
+	TargetBranch  string   `json:"targetBranch"`
+	Status        string   `json:"status"` // queued | verifying | merged | failed
+	VerifyCmd     string   `json:"verifyCmd,omitempty"`
+	ResultCommit  string   `json:"resultCommit,omitempty"`
+	ChangedFiles  []string `json:"changedFiles,omitempty"`
+	Diagnostics   string   `json:"diagnostics,omitempty"`
+	CreatedAt     int64    `json:"createdAt"`
+	UpdatedAt     int64    `json:"updatedAt"`
+}
+
 // Store is the single-writer durable SQLite store owned exclusively by kithd.
 type Store struct {
 	db         *sql.DB
@@ -241,6 +268,31 @@ CREATE TABLE IF NOT EXISTS events (
 	timestamp INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_events_repo_id ON events(repo_common_dir, id);
+CREATE TABLE IF NOT EXISTS worktrees (
+	path TEXT PRIMARY KEY,
+	repo_common_dir TEXT NOT NULL,
+	session_id TEXT NOT NULL DEFAULT '',
+	branch TEXT NOT NULL DEFAULT '',
+	provenance TEXT NOT NULL,
+	base_sha TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_worktrees_repo ON worktrees(repo_common_dir);
+CREATE TABLE IF NOT EXISTS integrations (
+	id TEXT PRIMARY KEY,
+	repo_common_dir TEXT NOT NULL,
+	session_id TEXT NOT NULL DEFAULT '',
+	source_branch TEXT NOT NULL,
+	target_branch TEXT NOT NULL,
+	status TEXT NOT NULL,
+	verify_cmd TEXT NOT NULL DEFAULT '',
+	result_commit TEXT NOT NULL DEFAULT '',
+	changed_files_json TEXT NOT NULL DEFAULT '[]',
+	diagnostics TEXT NOT NULL DEFAULT '',
+	created_at INTEGER NOT NULL,
+	updated_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_integrations_repo ON integrations(repo_common_dir, updated_at DESC);
 INSERT OR REPLACE INTO meta(key, value) VALUES ('schema_version', '1');
 `
 	if _, err := s.db.Exec(ddl); err != nil {
@@ -614,6 +666,86 @@ type GCStats struct {
 	PrunedTasks    int64 `json:"prunedTasks"`
 	PrunedHandoffs int64 `json:"prunedHandoffs"`
 	PrunedEvents   int64 `json:"prunedEvents"`
+}
+
+func (s *Store) UpsertWorktree(w WorktreeRecord) error {
+	_, err := s.db.Exec(`
+INSERT INTO worktrees(path, repo_common_dir, session_id, branch, provenance, base_sha, created_at)
+VALUES(?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(path) DO UPDATE SET
+	session_id = excluded.session_id,
+	branch = excluded.branch,
+	provenance = excluded.provenance,
+	base_sha = excluded.base_sha
+`, w.Path, w.RepoCommonDir, w.SessionID, w.Branch, w.Provenance, w.BaseSHA, w.CreatedAt)
+	return err
+}
+
+func (s *Store) DeleteWorktree(wtPath string) error {
+	_, err := s.db.Exec(`DELETE FROM worktrees WHERE path = ?`, wtPath)
+	return err
+}
+
+func (s *Store) LoadWorktrees(repoCommonDir string) ([]WorktreeRecord, error) {
+	var rows *sql.Rows
+	var err error
+	if repoCommonDir != "" {
+		rows, err = s.db.Query(`SELECT path, repo_common_dir, session_id, branch, provenance, base_sha, created_at FROM worktrees WHERE repo_common_dir = ? ORDER BY created_at DESC`, repoCommonDir)
+	} else {
+		rows, err = s.db.Query(`SELECT path, repo_common_dir, session_id, branch, provenance, base_sha, created_at FROM worktrees ORDER BY created_at DESC`)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []WorktreeRecord
+	for rows.Next() {
+		var w WorktreeRecord
+		if err := rows.Scan(&w.Path, &w.RepoCommonDir, &w.SessionID, &w.Branch, &w.Provenance, &w.BaseSHA, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) UpsertIntegration(in IntegrationRecord) error {
+	files, _ := json.Marshal(nonNilSlice(in.ChangedFiles))
+	_, err := s.db.Exec(`
+INSERT INTO integrations(id, repo_common_dir, session_id, source_branch, target_branch, status, verify_cmd, result_commit, changed_files_json, diagnostics, created_at, updated_at)
+VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ON CONFLICT(id) DO UPDATE SET
+	status = excluded.status,
+	result_commit = excluded.result_commit,
+	changed_files_json = excluded.changed_files_json,
+	diagnostics = excluded.diagnostics,
+	updated_at = excluded.updated_at
+`, in.ID, in.RepoCommonDir, in.SessionID, in.SourceBranch, in.TargetBranch, in.Status, in.VerifyCmd, in.ResultCommit, string(files), in.Diagnostics, in.CreatedAt, in.UpdatedAt)
+	return err
+}
+
+func (s *Store) ListIntegrations(repoCommonDir string, limit int) ([]IntegrationRecord, error) {
+	if limit <= 0 || limit > 100 {
+		limit = 20
+	}
+	rows, err := s.db.Query(`
+SELECT id, repo_common_dir, session_id, source_branch, target_branch, status, verify_cmd, result_commit, changed_files_json, diagnostics, created_at, updated_at
+FROM integrations WHERE repo_common_dir = ? ORDER BY updated_at DESC LIMIT ?`, repoCommonDir, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []IntegrationRecord
+	for rows.Next() {
+		var r IntegrationRecord
+		var filesJSON string
+		if err := rows.Scan(&r.ID, &r.RepoCommonDir, &r.SessionID, &r.SourceBranch, &r.TargetBranch, &r.Status, &r.VerifyCmd, &r.ResultCommit, &filesJSON, &r.Diagnostics, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(filesJSON), &r.ChangedFiles)
+		out = append(out, r)
+	}
+	return out, rows.Err()
 }
 
 func nonNilSlice(in []string) []string {

@@ -173,13 +173,14 @@ func (s *Server) callTool(name string, args map[string]any) (any, bool) {
 
 	case "kith_work":
 		req := engine.BeginWorkRequest{
-			RepoDir:       repoDir,
-			SessionID:     sessID,
-			Client:        "mcp",
-			PID:           proc.ResolveOwnerPID(),
-			Title:         strArg(args, "title"),
-			IntentSummary: strArg(args, "intentSummary"),
-			ScopeGlobs:    strSliceArg(args, "scopeGlobs"),
+			RepoDir:         repoDir,
+			SessionID:       sessID,
+			Client:          "mcp",
+			PID:             proc.ResolveOwnerPID(),
+			Title:           strArg(args, "title"),
+			IntentSummary:   strArg(args, "intentSummary"),
+			ScopeGlobs:      strSliceArg(args, "scopeGlobs"),
+			IsolateWorktree: boolArg(args, "isolateWorktree"),
 		}
 		var res engine.BeginWorkResponse
 		if err := s.client.Call("work.begin", req, &res); err != nil {
@@ -287,11 +288,12 @@ func compactToolDefinitions() []map[string]any {
 				"type":     "object",
 				"required": []string{"title"},
 				"properties": map[string]any{
-					"repo":          map[string]any{"type": "string"},
-					"sessionId":     map[string]any{"type": "string"},
-					"title":         map[string]any{"type": "string"},
-					"intentSummary": map[string]any{"type": "string"},
-					"scopeGlobs":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"repo":            map[string]any{"type": "string"},
+					"sessionId":       map[string]any{"type": "string"},
+					"title":           map[string]any{"type": "string"},
+					"intentSummary":   map[string]any{"type": "string"},
+					"scopeGlobs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"isolateWorktree": map[string]any{"type": "boolean", "description": "Create an isolated Git worktree when repo is in worktrees mode."},
 				},
 			},
 		},

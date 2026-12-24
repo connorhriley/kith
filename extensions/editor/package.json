@@ -41,7 +41,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "Kith runs local Git and Node processes only in trusted workspaces."
+      "description": "Kith runs local Git and Kith daemon commands only in trusted workspaces."
     },
     "virtualWorkspaces": {
       "supported": false,
@@ -151,11 +151,17 @@
     "configuration": {
       "title": "Kith",
       "properties": {
+        "kith.binaryPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Optional absolute path to the Kith Go binary. Otherwise auto-detected from ~/.local/share/kith/bin/kith, Homebrew, or PATH."
+        },
         "kith.nodePath": {
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "Optional absolute path to Node.js 22.13+ (22.x) or 24+. Kith otherwise detects Node on this machine."
+          "description": "Deprecated alias for kith.binaryPath."
         },
         "kith.mcp.enabled": {
           "type": "boolean",

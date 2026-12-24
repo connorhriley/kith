@@ -344,6 +344,94 @@ func (s *Server) dispatch(req Request) Response {
 		}
 		return okResp(res)
 
+	case "status.all":
+		var p struct {
+			FocusDir string `json:"focusDir"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		return okResp(s.engine.GetAllStatus(p.FocusDir))
+
+	case "mode.set":
+		var p struct {
+			RepoDir string `json:"repoDir"`
+			Mode    string `json:"mode"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		m, err := s.engine.SetWorkflowMode(p.RepoDir, p.Mode)
+		if err != nil {
+			return errResp(err)
+		}
+		return okResp(map[string]string{"workflowMode": m})
+
+	case "worktree.create":
+		var p struct {
+			RepoDir   string `json:"repoDir"`
+			SessionID string `json:"sessionId"`
+			BaseRef   string `json:"baseRef"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		rec, err := s.engine.CreateWorktree(p.RepoDir, p.SessionID, p.BaseRef)
+		if err != nil {
+			return errResp(err)
+		}
+		return okResp(rec)
+
+	case "worktree.list":
+		var p struct {
+			RepoDir string `json:"repoDir"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		entries, recs, err := s.engine.ListWorktrees(p.RepoDir)
+		if err != nil {
+			return errResp(err)
+		}
+		return okResp(map[string]any{"worktrees": entries, "managed": recs})
+
+	case "worktree.remove":
+		var p struct {
+			RepoDir string `json:"repoDir"`
+			Path    string `json:"path"`
+			Force   bool   `json:"force"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		if err := s.engine.RemoveWorktree(p.RepoDir, p.Path, p.Force); err != nil {
+			return errResp(err)
+		}
+		return okResp(map[string]bool{"ok": true})
+
+	case "integrate":
+		var p engine.IntegrateRequest
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		res, err := s.engine.HandleIntegrate(p)
+		if err != nil {
+			return errResp(err)
+		}
+		return okResp(res)
+
+	case "audit":
+		var p struct {
+			RepoDir string `json:"repoDir"`
+			Days    int    `json:"days"`
+		}
+		if err := json.Unmarshal(req.Params, &p); err != nil {
+			return errResp(err)
+		}
+		rep, err := s.engine.HandleAudit(p.RepoDir, p.Days)
+		if err != nil {
+			return errResp(err)
+		}
+		return okResp(rep)
+
 	case "session.clear":
 		var p struct {
 			RepoDir string `json:"repoDir"`

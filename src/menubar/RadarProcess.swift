@@ -262,7 +262,7 @@ func fetchDaemonRadarStatus(socketPath: String, directory: String, kithBinary: S
     func rpcOnce() -> [String: Any]? {
         guard let fd = connectUnixSocket(path: socketPath, timeoutSec: 3) else { return nil }
         defer { close(fd) }
-        let reqObj: [String: Any] = ["method": "status", "params": ["targetDir": directory]]
+        let reqObj: [String: Any] = ["method": "status.all", "params": ["focusDir": directory]]
         guard var payload = try? JSONSerialization.data(withJSONObject: reqObj) else { return nil }
         payload.append(0x0A)
         guard writeAll(fd: fd, data: payload),
@@ -270,7 +270,7 @@ func fetchDaemonRadarStatus(socketPath: String, directory: String, kithBinary: S
               let resp = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               resp["ok"] as? Bool == true,
               let result = resp["result"] as? [String: Any] else { return nil }
-        return adaptDaemonWorkspaceStatus(result)
+        return adaptDaemonWorkspaceStatus(result, focusDir: directory)
     }
 
     if let direct = rpcOnce() {
@@ -287,22 +287,110 @@ func fetchDaemonRadarStatus(socketPath: String, directory: String, kithBinary: S
 }
 
 /// Adapts the Go daemon WorkspaceStatus JSON into the Radar presentation payload shape.
-func adaptDaemonWorkspaceStatus(_ ws: [String: Any]) -> [String: Any] {
+func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [String: Any] {
     let rawRepos = ws["repos"] as? [[String: Any]] ?? []
+    let canonicalFocus = radarCanonicalPath(focusDir)
     var repoPaths: [String] = []
     var worktrees: [[String: Any]] = []
+    var repoSummaries: [[String: Any]] = []
     var working: [[String: Any]] = []
     var queued: [[String: Any]] = []
+    var using: [[String: Any]] = []
+    var attention: [[String: Any]] = []
+    var collisions: [[String: Any]] = []
+    var recentEdits: [[String: Any]] = []
+    var handoffs: [[String: Any]] = []
     var sessionKeys: [String] = []
     var totalSessions = 0
+    var totalLocks = 0
+    var totalDirty = 0
+    var primaryBranch = ""
+    var primaryMode = "main"
 
     for repo in rawRepos {
         let root = repo["checkoutRoot"] as? String ?? ""
         if !root.isEmpty { repoPaths.append(root) }
         let repoLabel = URL(fileURLWithPath: root).lastPathComponent
+        let branch = repo["branch"] as? String ?? ""
+        let mode = repo["workflowMode"] as? String ?? "main"
+        if radarCanonicalPath(root) == canonicalFocus || primaryBranch.isEmpty {
+            if !branch.isEmpty { primaryBranch = branch }
+            primaryMode = mode
+        }
+
         let sessions = repo["sessions"] as? [[String: Any]] ?? []
         let locks = repo["locks"] as? [[String: Any]] ?? []
         let tasks = repo["tasks"] as? [[String: Any]] ?? []
+        let repoHandoffs = repo["handoffs"] as? [[String: Any]] ?? []
+        let integrations = repo["integrations"] as? [[String: Any]] ?? []
+        let mutexes = repo["mutexes"] as? [[String: Any]] ?? []
+        let ports = repo["ports"] as? [[String: Any]] ?? []
+        let managedWTs = repo["worktrees"] as? [[String: Any]] ?? []
+        let dirtyCount = repo["dirtyCount"] as? Int ?? 0
+        let dirtyFiles = repo["dirtyFiles"] as? [[String: Any]] ?? []
+        let overlaps = repo["overlaps"] as? [[String: Any]] ?? []
+        totalLocks += locks.count
+        totalDirty += dirtyCount
+
+        for ov in overlaps {
+            if let fp = ov["filePath"] as? String, let ovRepos = ov["repos"] as? [String] {
+                collisions.append([
+                    "filePath": fp,
+                    "repos": ovRepos,
+                    "severity": "collision"
+                ])
+            }
+        }
+
+        for df in dirtyFiles.prefix(8) {
+            if let p = df["path"] as? String {
+                recentEdits.append([
+                    "key": "\(root)/\(p)",
+                    "repo": root,
+                    "path": p,
+                    "status": df["status"] as? String ?? "M",
+                    "ageSec": 0
+                ])
+            }
+        }
+
+        for ho in repoHandoffs.prefix(4) {
+            var enriched = ho
+            enriched["repoName"] = repoLabel
+            enriched["repoRoot"] = root
+            if let details = ho["details"] as? [String: Any],
+               let c = details["client"] as? String, !c.isEmpty {
+                enriched["client"] = c
+            } else if let sid = ho["sessionId"] as? String {
+                enriched["client"] = inferClientFromIdentifier(sid)
+            }
+            handoffs.append(enriched)
+        }
+
+        for integ in integrations where (integ["status"] as? String) == "failed" {
+            let src = integ["sourceBranch"] as? String ?? "branch"
+            let diag = integ["diagnostics"] as? String ?? "Integration failed"
+            attention.append([
+                "message": "Integration failed (\(repoLabel): \(src))",
+                "nextStep": diag,
+                "checkout": root
+            ])
+        }
+
+        for mtx in mutexes {
+            using.append([
+                "agentId": mtx["ownerSessionId"] as? String ?? "agent",
+                "resource": "mutex:\(mtx["name"] as? String ?? "lock")",
+                "detail": repoLabel
+            ])
+        }
+        for port in ports {
+            using.append([
+                "agentId": port["ownerSessionId"] as? String ?? "agent",
+                "resource": "port:\(port["port"] as? Int ?? 0)",
+                "detail": port["serviceName"] as? String ?? repoLabel
+            ])
+        }
 
         var locksBySession: [String: [String]] = [:]
         for lock in locks {
@@ -322,44 +410,108 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any]) -> [String: Any] {
         }
 
         var agentIds: [String] = []
+        var sessionClients: [String] = []
+        var repoLockedFiles: [String] = []
+        for lock in locks {
+            if let pat = lock["pattern"] as? String, !pat.isEmpty {
+                repoLockedFiles.append(pat)
+            }
+        }
         for sess in sessions {
             let id = sess["id"] as? String ?? "agent"
-            let client = sess["client"] as? String ?? "agent"
+            let rawClient = sess["client"] as? String ?? ""
+            let client = rawClient.isEmpty ? inferClientFromIdentifier(id) : rawClient
             let wtPath = (sess["worktreePath"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? root
-            let scopes = locksBySession[id] ?? (sess["recentFiles"] as? [String] ?? [])
-            let title = taskBySession[id] ?? (scopes.first.map { "Editing \($0)" } ?? "Active session")
+            let lockedForSess = locksBySession[id] ?? []
+            let recentForSess = sess["recentFiles"] as? [String] ?? []
+            let scopes = lockedForSess.isEmpty ? recentForSess : lockedForSess
+            let firstFile = scopes.first.map { URL(fileURLWithPath: $0).lastPathComponent }
+            let taskTitle = taskBySession[id]
+            let title = taskTitle ?? (firstFile.map { "Editing \($0)" } ?? "Active in \(repoLabel)")
+            let lastSeenAt = (sess["lastSeenAt"] as? NSNumber)?.int64Value ?? 0
             agentIds.append(id)
+            sessionClients.append(client)
             sessionKeys.append(id)
             totalSessions += 1
-            working.append([
-                "agentId": id,
-                "client": client,
-                "title": title,
-                "checkout": wtPath,
-                "scopes": scopes
-            ])
+            let sessBranch: String = {
+                if let sb = sess["branch"] as? String, !sb.isEmpty { return sb }
+                return branch.isEmpty ? "HEAD" : branch
+            }()
+            var workingEntry: [String: Any] = [:]
+            workingEntry["agentId"] = id
+            workingEntry["client"] = client
+            workingEntry["title"] = title
+            workingEntry["taskTitle"] = taskTitle ?? ""
+            workingEntry["checkout"] = wtPath
+            workingEntry["repoRoot"] = root
+            workingEntry["repoName"] = repoLabel
+            workingEntry["branch"] = sessBranch
+            workingEntry["scopes"] = scopes
+            workingEntry["lockedFiles"] = lockedForSess
+            workingEntry["recentFiles"] = recentForSess
+            workingEntry["claimCount"] = lockedForSess.count
+            workingEntry["lastSeenAt"] = lastSeenAt
+            working.append(workingEntry)
         }
+
+        var summaryEntry: [String: Any] = [:]
+        summaryEntry["name"] = repoLabel
+        summaryEntry["path"] = root
+        summaryEntry["branch"] = branch.isEmpty ? "HEAD" : branch
+        summaryEntry["workflowMode"] = mode
+        summaryEntry["sessionsCount"] = sessions.count
+        summaryEntry["sessionClients"] = sessionClients
+        summaryEntry["locksCount"] = locks.count
+        summaryEntry["lockedFiles"] = repoLockedFiles
+        summaryEntry["dirtyCount"] = dirtyCount
+        summaryEntry["dirtyFiles"] = dirtyFiles
+        summaryEntry["overlapCount"] = overlaps.count
+        summaryEntry["worktreeCount"] = managedWTs.count
+        repoSummaries.append(summaryEntry)
 
         worktrees.append([
             "path": root,
-            "label": "\(repoLabel) / primary",
+            "label": "\(repoLabel) · \(branch.isEmpty ? "primary" : branch)",
             "activity": sessions.isEmpty ? "unregistered" : "active",
             "agentIds": agentIds,
             "detail": sessions.isEmpty ? "Daemon watching; no active sessions." : "\(sessions.count) active session(s).",
-            "dirtyFiles": locks.count,
-            "sharedDirtyPaths": 0
+            "dirtyFiles": dirtyCount,
+            "sharedDirtyPaths": overlaps.count
         ])
+        for wt in managedWTs {
+            if let wtPath = wt["path"] as? String, !wtPath.isEmpty, wtPath != root {
+                let wtBranch = wt["branch"] as? String ?? "worktree"
+                worktrees.append([
+                    "path": wtPath,
+                    "label": "\(repoLabel) · \(wtBranch)",
+                    "activity": "retained",
+                    "agentIds": (wt["sessionId"] as? String).map { [$0] } ?? [],
+                    "detail": "Isolated worktree (\(wt["provenance"] as? String ?? "created"))",
+                    "dirtyFiles": 0,
+                    "sharedDirtyPaths": 0
+                ])
+            }
+        }
     }
+
+    handoffs.sort { (($0["createdAt"] as? NSNumber)?.int64Value ?? 0) > (($1["createdAt"] as? NSNumber)?.int64Value ?? 0) }
 
     let coordination: [String: Any] = [
         "available": true,
         "sessions": totalSessions,
+        "locksCount": totalLocks,
+        "dirtyCount": totalDirty,
+        "branch": primaryBranch,
+        "workflowMode": primaryMode,
+        "reposCount": repoPaths.count,
+        "repoSummaries": repoSummaries,
         "sessionKeys": sessionKeys,
         "working": working,
         "queued": queued,
         "waiting": [[String: Any]](),
-        "using": [[String: Any]](),
-        "attention": [[String: Any]]()
+        "using": using,
+        "attention": attention,
+        "handoffs": Array(handoffs.prefix(5))
     ]
     return [
         "complete": true,
@@ -370,9 +522,23 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any]) -> [String: Any] {
         "coordination": coordination,
         "linkedContracts": [[String: Any]](),
         "contractWarnings": [String](),
-        "collisions": [[String: Any]](),
-        "recentEdits": [[String: Any]]()
+        "collisions": collisions,
+        "recentEdits": recentEdits
     ]
+}
+
+/// Releases a session and its locks directly via kithd.sock (<1 ms).
+func clearDaemonSession(socketPath: String, repoDir: String, sessionId: String) {
+    guard let fd = connectUnixSocket(path: socketPath, timeoutSec: 2) else { return }
+    defer { close(fd) }
+    let reqObj: [String: Any] = [
+        "method": "session.clear",
+        "params": ["repoDir": repoDir, "target": sessionId]
+    ]
+    guard var payload = try? JSONSerialization.data(withJSONObject: reqObj) else { return }
+    payload.append(0x0A)
+    _ = writeAll(fd: fd, data: payload)
+    _ = readLineData(fd: fd)
 }
 
 /// Blocks on a background thread subscribed to kithd push updates (0% idle CPU).
@@ -531,27 +697,64 @@ func radarCanonicalPath(_ raw: String) -> String {
     return URL(fileURLWithPath: raw).standardized.path
 }
 
+func inferClientFromIdentifier(_ raw: String) -> String {
+    let lower = raw.lowercased()
+    if lower.contains("claude") { return "claude" }
+    if lower.contains("antigravity") || lower.contains("agy") { return "antigravity" }
+    if lower.contains("gemini") { return "gemini" }
+    if lower.contains("cursor") { return "cursor" }
+    if lower.contains("codex") || lower.contains("openai") || lower.contains("chatgpt") { return "codex" }
+    if lower.contains("devin") { return "devin" }
+    if lower.contains("opencode") { return "opencode" }
+    if lower.contains("vscode") || lower.contains("copilot") { return "vscode" }
+    if lower.contains("grok") { return "grok" }
+    return "cli"
+}
+
+func radarRelativeTime(epochMs: Int64, now: Date = Date()) -> String {
+    guard epochMs > 0 else { return "" }
+    let elapsed = max(0, Int(now.timeIntervalSince1970 - Double(epochMs) / 1000.0))
+    if elapsed < 10 { return "just now" }
+    if elapsed < 60 { return "\(elapsed)s ago" }
+    let mins = elapsed / 60
+    if mins < 60 { return "\(mins)m ago" }
+    let hours = mins / 60
+    if hours < 24 { return "\(hours)h ago" }
+    let days = hours / 24
+    if days < 14 { return "\(days)d ago" }
+    return "\(days / 7)w ago"
+}
+
 func radarAgentDisplayName(_ agentId: String, client: String? = nil) -> String {
     func normalizeClient(_ raw: String) -> String {
         let lower = raw.lowercased()
         if lower.contains("claude") { return "Claude" }
-        if lower.contains("codex") { return "Codex" }
-        if lower.contains("cursor") { return "Cursor" }
-        if lower.contains("opencode") { return "OpenCode" }
+        if lower.contains("antigravity") || lower.contains("agy") { return "Antigravity" }
         if lower.contains("gemini") { return "Gemini" }
+        if lower.contains("cursor") { return "Cursor" }
+        if lower.contains("codex") || lower.contains("openai") || lower.contains("chatgpt") { return "Codex" }
+        if lower.contains("devin") { return "Devin" }
+        if lower.contains("opencode") { return "OpenCode" }
+        if lower.contains("vscode") { return "VS Code" }
+        if lower.contains("grok") { return "Grok" }
         if lower == "cli" { return "CLI" }
+        if lower == "mcp" { return "MCP" }
         return raw.prefix(1).uppercased() + raw.dropFirst()
     }
+    if let client = client, !client.isEmpty, client != "unknown", client != "auto" {
+        return normalizeClient(client)
+    }
     if agentId.lowercased().hasPrefix("auto-") {
-        if let client = client, !client.isEmpty, client != "unknown", client != "auto" {
-            return normalizeClient(client)
-        }
         let parts = agentId.split(separator: "-")
         if parts.count >= 3 {
             let middle = parts[1..<(parts.count - 1)].joined(separator: "-")
             if !middle.isEmpty { return normalizeClient(middle) }
         }
         return "Agent"
+    }
+    let inferred = inferClientFromIdentifier(agentId)
+    if inferred != "cli" {
+        return normalizeClient(inferred)
     }
     return agentId.isEmpty ? "Agent" : agentId
 }

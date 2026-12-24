@@ -1,0 +1,290 @@
+package worktree
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"syscall"
+
+	"github.com/connorhriley/kith/internal/repo"
+	"github.com/connorhriley/kith/internal/version"
+)
+
+const maxEnvCarryBytes = 256 * 1024
+
+var envCarryNames = []string{
+	".env",
+	".env.local",
+	".env.development",
+	".env.development.local",
+}
+
+// Entry describes one live Git worktree discovered from `git worktree list --porcelain -z`.
+type Entry struct {
+	Path      string `json:"path"`
+	HeadSHA   string `json:"headSha,omitempty"`
+	Branch    string `json:"branch,omitempty"`
+	Detached  bool   `json:"detached,omitempty"`
+	IsPrimary bool   `json:"isPrimary,omitempty"`
+}
+
+// Created describes a newly created Kith-managed isolated worktree.
+type Created struct {
+	Path         string   `json:"path"`
+	Branch       string   `json:"branch"`
+	BaseSHA      string   `json:"baseSha"`
+	CopiedEnv    []string `json:"copiedEnv,omitempty"`
+}
+
+var unsafeNameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
+
+// List returns all existing, non-prunable Git worktrees for layout.
+func List(layout *repo.Layout) ([]Entry, error) {
+	if layout == nil {
+		return nil, errors.New("nil repository layout")
+	}
+	cmd := exec.Command("git", "worktree", "list", "--porcelain", "-z")
+	cmd.Dir = layout.CheckoutRoot
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("git worktree list: %w", err)
+	}
+	parts := bytes.Split(out, []byte{0})
+	var entries []Entry
+	var cur *Entry
+	prunable := false
+	flush := func() {
+		if cur == nil {
+			return
+		}
+		if !prunable && cur.Path != "" {
+			if fi, err := os.Stat(cur.Path); err == nil && fi.IsDir() {
+				if real, err := filepath.EvalSymlinks(cur.Path); err == nil {
+					cur.Path = filepath.Clean(real)
+				}
+				entries = append(entries, *cur)
+			}
+		}
+		cur = nil
+		prunable = false
+	}
+
+	for _, raw := range parts {
+		line := string(raw)
+		if line == "" {
+			flush()
+			continue
+		}
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			flush()
+			cur = &Entry{Path: strings.TrimPrefix(line, "worktree "), IsPrimary: len(entries) == 0}
+		case cur == nil:
+			continue
+		case strings.HasPrefix(line, "HEAD "):
+			cur.HeadSHA = strings.TrimSpace(strings.TrimPrefix(line, "HEAD "))
+		case strings.HasPrefix(line, "branch "):
+			b := strings.TrimSpace(strings.TrimPrefix(line, "branch "))
+			cur.Branch = strings.TrimPrefix(b, "refs/heads/")
+		case line == "detached":
+			cur.Detached = true
+		case line == "prunable" || strings.HasPrefix(line, "prunable "):
+			prunable = true
+		}
+	}
+	flush()
+	return entries, nil
+}
+
+// Create creates an isolated Git worktree for sessionID under <StateDir>/worktrees/<repo>-<id>/<session>.
+// Copies regular non-symlink .env* files (<=256 KB) unless KITH_COPY_ENV=0.
+func Create(layout *repo.Layout, sessionID, baseRef string) (*Created, error) {
+	if layout == nil {
+		return nil, errors.New("nil repository layout")
+	}
+	headSHA, _, ok := repo.ReadHead(layout)
+	if !ok || headSHA == "" {
+		return nil, errors.New("cannot create worktree before initial commit")
+	}
+	safeSess := sanitizeToken(sessionID)
+	if safeSess == "" {
+		return nil, errors.New("invalid session id for worktree")
+	}
+	repoSlug := sanitizeToken(filepath.Base(layout.CheckoutRoot))
+	if repoSlug == "" {
+		repoSlug = "repo"
+	}
+	wtParent := filepath.Join(version.StateDir(), "worktrees", repoSlug+"-"+layout.RepoID)
+	if err := os.MkdirAll(wtParent, 0o700); err != nil {
+		return nil, fmt.Errorf("create worktrees parent: %w", err)
+	}
+
+	wtPath := filepath.Join(wtParent, safeSess)
+	branch := "kith/" + safeSess
+	if _, err := os.Stat(wtPath); err == nil {
+		return nil, fmt.Errorf("worktree path already exists: %s", wtPath)
+	}
+	if strings.TrimSpace(baseRef) == "" {
+		baseRef = headSHA
+	}
+
+	// Ensure branch name is unique if an old branch with the same name still exists.
+	if branchExists(layout.CheckoutRoot, branch) {
+		for i := 2; i <= 50; i++ {
+			cand := fmt.Sprintf("kith/%s-%d", safeSess, i)
+			if !branchExists(layout.CheckoutRoot, cand) {
+				branch = cand
+				break
+			}
+		}
+	}
+
+	cmd := exec.Command("git", "worktree", "add", "-b", branch, wtPath, baseRef)
+	cmd.Dir = layout.CheckoutRoot
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return nil, fmt.Errorf("git worktree add failed: %s", strings.TrimSpace(string(out)))
+	}
+	if real, err := filepath.EvalSymlinks(wtPath); err == nil {
+		wtPath = filepath.Clean(real)
+	}
+
+	copied := carryEnvFiles(layout.CheckoutRoot, wtPath)
+	return &Created{
+		Path:      wtPath,
+		Branch:    branch,
+		BaseSHA:   headSHA,
+		CopiedEnv: copied,
+	}, nil
+}
+
+// IsDirty reports whether wtPath has any modified, staged, or untracked files.
+func IsDirty(wtPath string) (bool, error) {
+	cmd := exec.Command("git", "status", "--porcelain")
+	cmd.Dir = wtPath
+	out, err := cmd.Output()
+	if err != nil {
+		return true, err
+	}
+	return len(bytes.TrimSpace(out)) > 0, nil
+}
+
+// IsMerged reports whether commitOrBranch is an ancestor of targetRef (typically HEAD of primary checkout).
+func IsMerged(repoRoot, commitOrBranch, targetRef string) bool {
+	if targetRef == "" {
+		targetRef = "HEAD"
+	}
+	cmd := exec.Command("git", "merge-base", "--is-ancestor", commitOrBranch, targetRef)
+	cmd.Dir = repoRoot
+	return cmd.Run() == nil
+}
+
+// Remove safely removes a Kith-managed worktree and optionally deletes its kith/* branch.
+// Refuses dirty worktrees unless force is true.
+func Remove(layout *repo.Layout, wtPath, branch string, force bool) error {
+	if layout == nil {
+		return errors.New("nil repository layout")
+	}
+	realWT := wtPath
+	if r, err := filepath.EvalSymlinks(wtPath); err == nil {
+		realWT = filepath.Clean(r)
+	}
+	if realWT == layout.CheckoutRoot {
+		return errors.New("refusing to remove primary repository checkout")
+	}
+	if !force {
+		dirty, err := IsDirty(realWT)
+		if err != nil {
+			return fmt.Errorf("cannot verify worktree cleanliness: %w", err)
+		}
+		if dirty {
+			return fmt.Errorf("refusing to remove dirty worktree %s (commit or pass --force)", realWT)
+		}
+	}
+
+	args := []string{"worktree", "remove"}
+	if force {
+		args = append(args, "--force")
+	}
+	args = append(args, realWT)
+	cmd := exec.Command("git", args...)
+	cmd.Dir = layout.CheckoutRoot
+	if out, err := cmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("git worktree remove failed: %s", strings.TrimSpace(string(out)))
+	}
+
+	if strings.HasPrefix(branch, "kith/") && (force || IsMerged(layout.CheckoutRoot, branch, "HEAD")) {
+		del := exec.Command("git", "branch", "-D", branch)
+		del.Dir = layout.CheckoutRoot
+		_ = del.Run()
+	}
+	return nil
+}
+
+func branchExists(repoRoot, branch string) bool {
+	cmd := exec.Command("git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+	cmd.Dir = repoRoot
+	return cmd.Run() == nil
+}
+
+// carryEnvFiles safely copies small regular .env* files into a newly created Kith worktree
+// without following symlinks or overwriting existing files.
+func carryEnvFiles(srcRoot, dstRoot string) []string {
+	if strings.TrimSpace(os.Getenv("KITH_COPY_ENV")) == "0" {
+		return nil
+	}
+	var copied []string
+	for _, name := range envCarryNames {
+		src := filepath.Join(srcRoot, name)
+		fi, err := os.Lstat(src)
+		if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxEnvCarryBytes {
+			continue
+		}
+		dst := filepath.Join(dstRoot, name)
+		if copyFileNoFollowExcl(src, dst) == nil {
+			copied = append(copied, name)
+		}
+	}
+	return copied
+}
+
+func copyFileNoFollowExcl(src, dst string) error {
+	srcFile, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	if err != nil {
+		return err
+	}
+	defer srcFile.Close()
+	fi, err := srcFile.Stat()
+	if err != nil || !fi.Mode().IsRegular() || fi.Size() > maxEnvCarryBytes {
+		return errors.New("not a small regular file")
+	}
+	dstFile, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	_, copyErr := io.Copy(dstFile, io.LimitReader(srcFile, maxEnvCarryBytes+1))
+	closeErr := dstFile.Close()
+	if copyErr != nil || closeErr != nil {
+		_ = os.Remove(dst)
+		if copyErr != nil {
+			return copyErr
+		}
+		return closeErr
+	}
+	return nil
+}
+
+func sanitizeToken(raw string) string {
+	s := strings.TrimSpace(raw)
+	s = unsafeNameRe.ReplaceAllString(s, "-")
+	s = strings.Trim(s, "-.")
+	if len(s) > 48 {
+		s = s[:48]
+	}
+	return s
+}

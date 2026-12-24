@@ -73,8 +73,9 @@ type Engine struct {
 	tasks       map[string]*store.TaskRecord      // by task ID
 	mutexes     map[string]*MutexLease            // repoCommonDir + "\x00" + name
 	ports       map[string]*PortLease             // repoCommonDir + "\x00" + service
-	commitLocks map[string]*sync.Mutex            // per-repo commit serializer
-	ignoreMu    sync.RWMutex
+	commitLocks    map[string]*sync.Mutex            // per-repo commit serializer
+	legacyChecked  map[string]bool                   // per-repo O(1) guard for one-time legacy import
+	ignoreMu       sync.RWMutex
 	ignoreCache map[string]ignoreEntry
 	subsMu      sync.Mutex
 	subs        map[chan UpdateEvent]struct{}
@@ -91,8 +92,9 @@ func New(st *store.Store) (*Engine, error) {
 		tasks:       make(map[string]*store.TaskRecord),
 		mutexes:     make(map[string]*MutexLease),
 		ports:       make(map[string]*PortLease),
-		commitLocks: make(map[string]*sync.Mutex),
-		ignoreCache: make(map[string]ignoreEntry),
+		commitLocks:   make(map[string]*sync.Mutex),
+		legacyChecked: make(map[string]bool),
+		ignoreCache:   make(map[string]ignoreEntry),
 		subs:        make(map[chan UpdateEvent]struct{}),
 	}
 	if err := e.hydrate(); err != nil {
@@ -229,18 +231,34 @@ func shortID(prefix string) string {
 func (e *Engine) ensureRepoLocked(layout *repo.Layout) *store.RepoRecord {
 	now := time.Now().UnixMilli()
 	if existing, ok := e.repos[layout.CommonGitDir]; ok {
+		changed := false
 		if existing.CheckoutRoot != layout.CheckoutRoot && !layout.IsLinkedWorktree {
 			existing.CheckoutRoot = layout.CheckoutRoot
+			changed = true
+		}
+		if !e.legacyChecked[layout.CommonGitDir] {
+			e.legacyChecked[layout.CommonGitDir] = true
+			if importedMode, _ := e.store.ImportLegacyCoordState(layout.CommonGitDir, existing.CheckoutRoot); importedMode != "" && existing.WorkflowMode == "main" && importedMode != existing.WorkflowMode {
+				existing.WorkflowMode = importedMode
+				changed = true
+			}
+		}
+		if changed {
 			existing.UpdatedAt = now
 			_ = e.store.UpsertRepo(*existing)
 		}
 		return existing
 	}
+	mode := "main"
+	e.legacyChecked[layout.CommonGitDir] = true
+	if importedMode, _ := e.store.ImportLegacyCoordState(layout.CommonGitDir, layout.CheckoutRoot); importedMode != "" {
+		mode = importedMode
+	}
 	rec := &store.RepoRecord{
 		CommonGitDir: layout.CommonGitDir,
 		RepoID:       layout.RepoID,
 		CheckoutRoot: layout.CheckoutRoot,
-		WorkflowMode: "main",
+		WorkflowMode: mode,
 		UpdatedAt:    now,
 	}
 	e.repos[layout.CommonGitDir] = rec
@@ -759,22 +777,24 @@ func (e *Engine) HandleClaim(req ClaimRequest) (ClaimResponse, error) {
 
 // BeginWorkRequest declares a task + optional explicit scope globs (`kith_work`).
 type BeginWorkRequest struct {
-	RepoDir       string   `json:"repoDir"`
-	SessionID     string   `json:"sessionId,omitempty"`
-	Client        string   `json:"client,omitempty"`
-	PID           int      `json:"pid,omitempty"`
-	Title         string   `json:"title"`
-	IntentSummary string   `json:"intentSummary,omitempty"`
-	ScopeGlobs    []string `json:"scopeGlobs,omitempty"`
+	RepoDir         string   `json:"repoDir"`
+	SessionID       string   `json:"sessionId,omitempty"`
+	Client          string   `json:"client,omitempty"`
+	PID             int      `json:"pid,omitempty"`
+	Title           string   `json:"title"`
+	IntentSummary   string   `json:"intentSummary,omitempty"`
+	ScopeGlobs      []string `json:"scopeGlobs,omitempty"`
+	IsolateWorktree bool     `json:"isolateWorktree,omitempty"`
 }
 
-// BeginWorkResponse returns session, task, and any claim conflicts.
+// BeginWorkResponse returns session, task, optional worktree, and any claim conflicts.
 type BeginWorkResponse struct {
-	OK        bool            `json:"ok"`
-	SessionID string          `json:"sessionId"`
-	Task      *store.TaskRecord `json:"task,omitempty"`
-	Conflicts []ClaimConflict `json:"conflicts,omitempty"`
-	Brief     RepoStatus      `json:"brief"`
+	OK        bool                  `json:"ok"`
+	SessionID string                `json:"sessionId"`
+	Task      *store.TaskRecord     `json:"task,omitempty"`
+	Worktree  *store.WorktreeRecord `json:"worktree,omitempty"`
+	Conflicts []ClaimConflict       `json:"conflicts,omitempty"`
+	Brief     RepoStatus            `json:"brief"`
 }
 
 // HandleBeginWork registers a session, opens a task, and claims only explicitly provided scopeGlobs (never `**` by default).
@@ -838,10 +858,22 @@ func (e *Engine) HandleBeginWork(req BeginWorkRequest) (BeginWorkResponse, error
 		"title":  task.Title,
 		"scopes": cleanScopes,
 	})
+	wantWT := req.IsolateWorktree && e.repos[layout.CommonGitDir].WorkflowMode == "worktrees" && sess.WorktreePath == ""
+	sessID := sess.ID
 	status := e.repoStatusLocked(layout)
 	e.mu.Unlock()
+
+	var wtRec *store.WorktreeRecord
+	if wantWT {
+		if created, wtErr := e.CreateWorktree(layout.CheckoutRoot, sessID, ""); wtErr == nil {
+			wtRec = created
+			e.mu.RLock()
+			status = e.repoStatusLocked(layout)
+			e.mu.RUnlock()
+		}
+	}
 	e.broadcast("task_started", layout.CommonGitDir)
-	return BeginWorkResponse{OK: true, SessionID: sess.ID, Task: task, Brief: status}, nil
+	return BeginWorkResponse{OK: true, SessionID: sessID, Task: task, Worktree: wtRec, Brief: status}, nil
 }
 
 // HandoffRequest records a structured handoff note.
@@ -1297,19 +1329,24 @@ func (e *Engine) HandleResource(req ResourceRequest) (ResourceResponse, error) {
 
 // RepoStatus is the canonical snapshot returned by status, brief, and live UI subscribers.
 type RepoStatus struct {
-	CheckoutRoot string                `json:"checkoutRoot"`
-	CommonGitDir string                `json:"commonGitDir"`
-	RepoID       string                `json:"repoId"`
-	WorkflowMode string                `json:"workflowMode"`
-	Branch       string                `json:"branch,omitempty"`
-	HeadSHA      string                `json:"headSha,omitempty"`
-	Sessions     []store.SessionRecord `json:"sessions"`
-	Locks        []store.LockRecord    `json:"locks"`
-	Tasks        []store.TaskRecord    `json:"tasks"`
-	Handoffs     []store.HandoffRecord `json:"handoffs"`
-	Mutexes      []MutexLease          `json:"mutexes,omitempty"`
-	Ports        []PortLease           `json:"ports,omitempty"`
-	ObservedAt   int64                 `json:"observedAt"`
+	CheckoutRoot string                    `json:"checkoutRoot"`
+	CommonGitDir string                    `json:"commonGitDir"`
+	RepoID       string                    `json:"repoId"`
+	WorkflowMode string                    `json:"workflowMode"`
+	Branch       string                    `json:"branch,omitempty"`
+	HeadSHA      string                    `json:"headSha,omitempty"`
+	DirtyCount   int                       `json:"dirtyCount"`
+	DirtyFiles   []repo.DirtyFile          `json:"dirtyFiles,omitempty"`
+	Overlaps     []repo.WorktreeOverlap    `json:"overlaps,omitempty"`
+	Sessions     []store.SessionRecord     `json:"sessions"`
+	Locks        []store.LockRecord        `json:"locks"`
+	Tasks        []store.TaskRecord        `json:"tasks"`
+	Handoffs     []store.HandoffRecord     `json:"handoffs"`
+	Worktrees    []store.WorktreeRecord    `json:"worktrees,omitempty"`
+	Integrations []store.IntegrationRecord `json:"integrations,omitempty"`
+	Mutexes      []MutexLease              `json:"mutexes,omitempty"`
+	Ports        []PortLease               `json:"ports,omitempty"`
+	ObservedAt   int64                     `json:"observedAt"`
 }
 
 // WorkspaceStatus aggregates one or more repositories (supports parent directories like /Users/user/Briefed).
@@ -1457,6 +1494,8 @@ func (e *Engine) repoStatusLocked(layout *repo.Layout) RepoStatus {
 	if handoffs == nil {
 		handoffs = []store.HandoffRecord{}
 	}
+	worktrees, _ := e.store.LoadWorktrees(layout.CommonGitDir)
+	integrations, _ := e.store.ListIntegrations(layout.CommonGitDir, 10)
 
 	var mutexes []MutexLease
 	for _, m := range e.mutexes {
@@ -1492,6 +1531,8 @@ func (e *Engine) repoStatusLocked(layout *repo.Layout) RepoStatus {
 		Locks:        locks,
 		Tasks:        tasks,
 		Handoffs:     handoffs,
+		Worktrees:    worktrees,
+		Integrations: integrations,
 		Mutexes:      mutexes,
 		Ports:        ports,
 		ObservedAt:   now,

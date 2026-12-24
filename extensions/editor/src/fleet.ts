@@ -630,6 +630,83 @@ export async function fetchFleetStatus(
     signal
   ) as Record<string, any>;
   const observedAt = typeof result.observedAt === 'number' ? result.observedAt : Date.now();
+  if (Array.isArray(result.repos)) {
+    const first = result.repos[0] as Record<string, any> | undefined;
+    if (!first) {
+      return {
+        root: folder,
+        state: 'missing',
+        workflowMode: 'main',
+        observedAt,
+        agents: [],
+        locks: [],
+        conflicts: [],
+        mergeQueue: [],
+        resources: [],
+        tasks: [],
+      };
+    }
+    const sessions = Array.isArray(first.sessions) ? first.sessions : [];
+    const ephemeralAgentIds = sessions.filter((s: any) => s?.ephemeral).map((s: any) => String(s.id));
+    const agents: FleetAgent[] = sessions.map((s: any) => ({
+      id: String(s.id),
+      client: typeof s.client === 'string' ? s.client : undefined,
+      status: String(s.status ?? 'active'),
+      pid: typeof s.pid === 'number' ? s.pid : undefined,
+      worktree_path: typeof s.worktreePath === 'string' && s.worktreePath ? s.worktreePath : undefined,
+      branch: typeof s.branch === 'string' && s.branch ? s.branch : undefined,
+      lease_expires_at: typeof s.leaseExpiresAt === 'number' ? s.leaseExpiresAt : undefined,
+      last_heartbeat_at: typeof s.lastSeenAt === 'number' ? s.lastSeenAt : undefined,
+    }));
+    const locks: FleetLock[] = (Array.isArray(first.locks) ? first.locks : []).map((l: any) => ({
+      owner_agent_id: String(l.ownerSessionId ?? ''),
+      pattern: String(l.pattern ?? ''),
+      mode: 'exclusive',
+      expires_at: typeof l.expiresAt === 'number' ? l.expiresAt : undefined,
+    }));
+    const tasks: FleetTask[] = (Array.isArray(first.tasks) ? first.tasks : []).map((t: any) => ({
+      id: String(t.id ?? ''),
+      title: String(t.title ?? ''),
+      status: String(t.status ?? 'active'),
+      owner_agent_id: t.ownerSessionId ? String(t.ownerSessionId) : null,
+    }));
+    const mergeQueue: FleetMerge[] = (Array.isArray(first.integrations) ? first.integrations : []).map((m: any) => ({
+      agent_id: m.sessionId ? String(m.sessionId) : undefined,
+      branch: m.sourceBranch ? String(m.sourceBranch) : undefined,
+      status: m.status ? String(m.status) : undefined,
+      diagnostics_output: m.diagnostics ? String(m.diagnostics) : undefined,
+    }));
+    const resources: FleetResource[] = [
+      ...(Array.isArray(first.mutexes) ? first.mutexes : []).map((m: any) => ({
+        type: 'mutex',
+        name: String(m.name ?? ''),
+        value: 'locked',
+        owner_agent_id: String(m.ownerSessionId ?? ''),
+      })),
+      ...(Array.isArray(first.ports) ? first.ports : []).map((p: any) => ({
+        type: 'port',
+        name: String(p.serviceName ?? ''),
+        value: String(p.port ?? ''),
+        owner_agent_id: String(p.ownerSessionId ?? ''),
+      })),
+    ];
+    return {
+      root: String(first.checkoutRoot ?? folder),
+      state: 'ready',
+      workflowMode: first.workflowMode === 'worktrees' ? 'worktrees' : 'main',
+      workflowModeConfigured: true,
+      observedAt,
+      agents,
+      ephemeralAgentIds,
+      presencePeers: [],
+      locks,
+      conflicts: [],
+      mergeQueue,
+      resources,
+      tasks,
+      healthAdvisories: [],
+    };
+  }
   const ephemeralAgentIds = Array.isArray(result.ephemeralAgentIds)
     ? result.ephemeralAgentIds.filter((id: unknown): id is string => typeof id === 'string')
     : [];

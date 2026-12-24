@@ -30,9 +30,31 @@ func main() {
 }
 
 func run(args []string) int {
-	if len(args) == 0 {
-		return cmdStatus(nil)
+	// Allow global leading flags like `kith --repo /path session clear ...` or `kith --socket /sock status`.
+	var leadingFlags []string
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		switch args[0] {
+		case "-v", "--version", "-h", "--help":
+			break
+		case "--repo", "--socket":
+			if len(args) >= 2 {
+				leadingFlags = append(leadingFlags, args[0], args[1])
+				args = args[2:]
+				continue
+			}
+		default:
+			if strings.HasPrefix(args[0], "--repo=") || strings.HasPrefix(args[0], "--socket=") {
+				leadingFlags = append(leadingFlags, args[0])
+				args = args[1:]
+				continue
+			}
+		}
+		break
 	}
+	if len(args) == 0 {
+		return cmdStatus(leadingFlags)
+	}
+	subArgs := append(append([]string(nil), args[1:]...), leadingFlags...)
 	switch args[0] {
 	case "-v", "--version", "version":
 		fmt.Println(version.Version)
@@ -41,35 +63,49 @@ func run(args []string) int {
 		printHelp()
 		return 0
 	case "daemon":
-		return cmdDaemon(args[1:])
+		return cmdDaemon(subArgs)
 	case "hook":
-		return cmdHook(args[1:])
+		return cmdHook(subArgs)
 	case "mcp":
-		return cmdMCP(args[1:])
+		return cmdMCP(subArgs)
 	case "status":
-		return cmdStatus(args[1:])
+		return cmdStatus(subArgs)
 	case "top":
-		return cmdStatus(append([]string{"--watch"}, args[1:]...))
+		return cmdStatus(append([]string{"--watch"}, subArgs...))
 	case "brief":
-		return cmdBrief(args[1:])
+		return cmdBrief(subArgs)
 	case "commit":
-		return cmdCommit(args[1:])
+		return cmdCommit(subArgs)
 	case "claim":
-		return cmdClaim(args[1:])
+		return cmdClaim(subArgs)
 	case "handoff":
-		return cmdHandoff(args[1:])
+		return cmdHandoff(subArgs)
+	case "mode":
+		return cmdMode(subArgs)
+	case "worktree":
+		return cmdWorktree(subArgs)
+	case "integrate":
+		return cmdIntegrate(subArgs)
+	case "audit":
+		return cmdAudit(subArgs)
+	case "watch":
+		return cmdWatch(subArgs)
+	case "mutex":
+		return cmdMutex(subArgs)
+	case "run":
+		return cmdRun(subArgs)
 	case "session":
-		return cmdSession(args[1:])
+		return cmdSession(subArgs)
 	case "events":
-		return cmdEvents(args[1:])
+		return cmdEvents(subArgs)
 	case "gc":
-		return cmdGC(args[1:])
+		return cmdGC(subArgs)
 	case "doctor":
-		return cmdDoctor(args[1:])
+		return cmdDoctor(subArgs)
 	case "install", "setup":
-		return cmdInstall(args[1:])
+		return cmdInstall(subArgs)
 	case "uninstall":
-		return cmdUninstall(args[1:])
+		return cmdUninstall(subArgs)
 	default:
 		fmt.Fprintf(os.Stderr, "Unknown command: %s\nRun `kith help` for usage.\n", args[0])
 		return 1
@@ -160,12 +196,18 @@ func cmdStatus(args []string) int {
 	asJSON := fs.Bool("json", false, "Output JSON")
 	watch := fs.Bool("watch", false, "Stream live push updates from daemon")
 	watchShort := fs.Bool("w", false, "Alias for --watch")
+	repoFlag := fs.String("repo", "", "Repository path")
 	sock := fs.String("socket", "", "Daemon socket path")
 	_ = fs.Bool("human", false, "Human-readable output (default)")
+	_ = fs.Bool("offline", false, "Accepted for compatibility (daemon reads are non-mutating)")
+	_ = fs.Bool("coordination-only", false, "Accepted for compatibility")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
-	target := firstPositionalOrCWD(fs.Args())
+	target := *repoFlag
+	if target == "" {
+		target = firstPositionalOrCWD(fs.Args())
+	}
 	dc := daemon.NewClient(*sock)
 
 	render := func() error {
@@ -508,13 +550,15 @@ func cmdEvents(args []string) int {
 func cmdGC(args []string) int {
 	fs := flag.NewFlagSet("gc", flag.ContinueOnError)
 	days := fs.Int("days", 14, "Retention window in days")
+	repoFlag := fs.String("repo", "", "Repository path")
 	asJSON := fs.Bool("json", false, "Output JSON")
+	_ = fs.Bool("dry-run", false, "Accepted for compatibility")
 	sock := fs.String("socket", "", "Daemon socket path")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
-	target := ""
-	if fs.NArg() > 0 {
+	target := *repoFlag
+	if target == "" && fs.NArg() > 0 {
 		target = fs.Arg(0)
 	}
 	dc := daemon.NewClient(*sock)
@@ -540,13 +584,17 @@ func cmdGC(args []string) int {
 
 func cmdDoctor(args []string) int {
 	fs := flag.NewFlagSet("doctor", flag.ContinueOnError)
+	repoFlag := fs.String("repo", "", "Repository path")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	sock := fs.String("socket", "", "Daemon socket path")
 	_ = fs.Bool("human", false, "Human-readable output")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
-	target := firstPositionalOrCWD(fs.Args())
+	target := *repoFlag
+	if target == "" {
+		target = firstPositionalOrCWD(fs.Args())
+	}
 	rep := install.Doctor(target, *sock)
 	if *asJSON {
 		printJSON(rep)
@@ -653,6 +701,12 @@ Usage:
   kith brief [dir] [--quiet]      Concise summary for agents
   kith commit -m <msg> [files...] Safe scoped Git commit in a shared checkout
   kith claim [--release] <pats>   Acquire or release file/glob/symbol claims
+  kith worktree list|create|rm    Manage isolated Git worktrees
+  kith integrate <branch>         Verified staged merge queue into primary branch
+  kith mode [main|worktrees]      Get or set repository workflow mode
+  kith mutex <name> -- <cmd>      Run a command under a renewable exclusive mutex
+  kith run [--worktree] -- <cmd>  Wrap a headless agent/command with Kith session
+  kith audit [dir] [--days N]     Scan lock conflicts, cross-branch overlap, churn
   kith handoff list|write         Read or record structured handoff notes
   kith events [dir] [--since N]   Tail durable coordination events
   kith session clear [target]     Release a session and its locks

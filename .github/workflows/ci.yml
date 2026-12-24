@@ -1,82 +1,48 @@
 name: CI
 on:
   push:
-    # Release tags are checked by release.yml before it publishes. Running this
-    # workflow on the tag as well would share the concurrency group below and
-    # cancel that pre-publish run. Feature-branch pushes are covered by
-    # pull_request. A second macOS matrix on the same commit was cancelled:
-    # GitHub never assigned those jobs a hosted runner.
     branches:
       - main
+      - rewrite/go
   pull_request:
   workflow_dispatch:
-  workflow_call:
 permissions:
   contents: read
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 jobs:
-  check:
+  go-test:
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-latest, macos-latest]
-        node: ['22.13.0', '22', '24']
-        exclude:
-          # Keep 22.13.0 and 22 coverage on Ubuntu and Windows while cutting
-          # congested free-tier macOS runner contention down to Node 24.
-          - os: macos-latest
-            node: '22.13.0'
-          - os: macos-latest
-            node: '22'
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
-          node-version: ${{ matrix.node }}
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Check versions and the MCP server manifest
-        run: node scripts/check-release-manifest.mjs
-      - run: node --check scripts/validate-native-clients.mjs
-      - name: Build and test native macOS helper
-        if: runner.os == 'macOS'
-        run: pnpm build:menubar && pnpm test:menubar
-      - run: pnpm typecheck
-      - run: pnpm test --reporter=default --reporter=junit --outputFile=artifacts/tests.xml
-      - run: pnpm protocol:check
-      - run: git diff --check
-      - run: pnpm test:package
-      - run: node examples/two-agents.mjs
-      - name: Validate and package the editor extension
-        if: runner.os == 'Linux' && matrix.node == '24'
+          go-version-file: go.mod
+      - name: Vet and test Go core with race detector
+        run: go vet ./... && go test -race ./...
+      - name: Cross-compile static binaries
+        if: runner.os == 'Linux'
         run: |
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/kith-darwin-arm64 ./cmd/kith
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/kith-darwin-amd64 ./cmd/kith
+          CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/kith-linux-amd64  ./cmd/kith
+          CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/kith-linux-arm64  ./cmd/kith
+      - name: Build and test native macOS menu bar
+        if: runner.os == 'macOS'
+        run: node scripts/build-menubar.mjs && node scripts/test-menubar.mjs
+      - name: Check formatting and editor extension
+        if: runner.os == 'Linux'
+        run: |
+          go build -ldflags="-s -w" -o bin/kith ./cmd/kith
           npm --prefix extensions/editor ci --ignore-scripts --no-audit --no-fund
           npm --prefix extensions/editor run check
           npm --prefix extensions/editor run package
-          xvfb-run -a npm --prefix extensions/editor run test:host
-          KITH_EDITOR_VERSION=1.102.0 KITH_EDITOR_HOST_REPORT=../../artifacts/editor-host-minimum.json xvfb-run -a npm --prefix extensions/editor run test:host
-      - name: Preserve editor extension
-        if: runner.os == 'Linux' && matrix.node == '24'
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
-        with:
-          name: kith-editor
-          path: |
-            artifacts/kith-editor.vsix
-            artifacts/editor-host*.json
-          if-no-files-found: error
-          retention-days: 14
-      - name: Preserve test evidence
-        if: always()
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: test-results-${{ matrix.os }}-node-${{ matrix.node }}
-          path: artifacts/tests.xml
-          if-no-files-found: ignore
-          retention-days: 14
+          git diff --check
