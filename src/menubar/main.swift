@@ -426,16 +426,13 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             target.addItem(item)
         }
 
-        func submenuItem(_ title: String, subtitle: String? = nil, badge: String? = nil, icon: NSImage? = nil, in target: NSMenu = menu) -> NSMenu {
+        func submenuItem(_ title: String, subtitle: String? = nil, icon: NSImage? = nil, in target: NSMenu = menu) -> NSMenu {
             let item = NSMenuItem(title: radarLabel(title), action: nil, keyEquivalent: "")
             item.image = icon
             if #available(macOS 14.4, *), let sub = subtitle, !sub.isEmpty {
                 item.subtitle = radarLabel(sub)
             } else if let sub = subtitle, !sub.isEmpty {
                 item.title = radarLabel("\(title)  (\(sub))")
-            }
-            if #available(macOS 14.0, *), let b = badge, !b.isEmpty {
-                item.badge = NSMenuItemBadge(string: b)
             }
             let subMenu = NSMenu()
             subMenu.autoenablesItems = false
@@ -444,7 +441,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             return subMenu
         }
 
-        func actionItem(_ title: String, subtitle: String? = nil, badge: String? = nil, action: Selector, key: String = "", icon: NSImage? = nil, object: Any? = nil, in target: NSMenu = menu) -> NSMenuItem {
+        func actionItem(_ title: String, subtitle: String? = nil, action: Selector, key: String = "", icon: NSImage? = nil, object: Any? = nil, in target: NSMenu = menu) -> NSMenuItem {
             let item = NSMenuItem(title: radarLabel(title), action: action, keyEquivalent: key)
             item.target = self
             item.image = icon
@@ -453,9 +450,6 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 item.subtitle = radarLabel(sub)
             } else if let sub = subtitle, !sub.isEmpty {
                 item.title = radarLabel("\(title)  (\(sub))")
-            }
-            if #available(macOS 14.0, *), let b = badge, !b.isEmpty {
-                item.badge = NSMenuItemBadge(string: b)
             }
             target.addItem(item)
             return item
@@ -496,17 +490,12 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             let fileName = URL(fileURLWithPath: trimmed).lastPathComponent + (relPath.hasSuffix("/") ? "/" : "")
             let dirPart = (trimmed as NSString).deletingLastPathComponent
             let cleanDir = (dirPart.isEmpty || dirPart == ".") ? nil : dirPart
-            let badge: String? = {
-                if isLocked { return nil }
-                guard let tag = statusTag else { return nil }
-                return tag == "??" ? "New" : tag
-            }()
             let icon = isLocked ? makeSymbolIcon("lock.fill", size: 11.5) : makeSymbolIcon("doc.text", size: 12)
             let obj: Any = primaryEditor != nil
                 ? [primaryEditor!.appPath, primaryEditor!.cliPath ?? "", fullPath]
                 : fullPath
             let sel = primaryEditor != nil ? #selector(openInEditorClicked(_:)) : #selector(openInCursorClicked(_:))
-            let item = actionItem(fileName, subtitle: cleanDir, badge: badge, action: sel, icon: icon, object: obj, in: target)
+            let item = actionItem(fileName, subtitle: cleanDir, action: sel, icon: icon, object: obj, in: target)
             var tip = "\(relPath)\nClick to open in \(primaryEditor?.name ?? "Cursor")"
             if let sec = secondaryEditor {
                 tip += " (hold ⌥ for \(sec.name))"
@@ -538,7 +527,6 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let working = coordination["working"] as? [[String: Any]] ?? []
         let repoSummaries = coordination["repoSummaries"] as? [[String: Any]] ?? []
         let handoffs = coordination["handoffs"] as? [[String: Any]] ?? []
-        let locksCount = coordination["locksCount"] as? Int ?? 0
         let dirtyTotal = coordination["dirtyCount"] as? Int ?? 0
 
         let sessionItems = available
@@ -559,12 +547,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             if blockedCount > 0 { return ("\(blockedCount) blocked", .systemRed) }
             if !attention.isEmpty { return ("Attention", .systemOrange) }
             let active = max(working.count, sessions)
-            if active > 0 {
-                if locksCount > 0 {
-                    return ("\(active) active · \(locksCount) locks", .secondaryLabelColor)
-                }
-                return ("\(active) active", .secondaryLabelColor)
-            }
+            if active > 0 { return ("\(active) active", .secondaryLabelColor) }
             if dirtyTotal > 0 { return ("\(dirtyTotal) changed", .secondaryLabelColor) }
             return ("Protected", .secondaryLabelColor)
         }()
@@ -595,9 +578,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let filePath = row["filePath"] as? String ?? "Path unavailable"
                     let peers = row["repos"] as? [String] ?? []
                     let detail = submenuItem(
-                        filePath,
+                        "\(filePath) · Overlap",
                         subtitle: "Divergent copies across \(max(peers.count, 2)) worktrees",
-                        badge: "Overlap",
                         icon: makeSymbolIcon("exclamationmark.circle.fill", color: .systemRed)
                     )
                     for (idx, peer) in peers.enumerated() {
@@ -646,22 +628,22 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let title = repoName.isEmpty ? brand.displayName : "\(brand.displayName) · \(repoName)"
                     let subtitle: String = {
                         var parts: [String] = []
+                        if !lockedFiles.isEmpty {
+                            parts.append("\(lockedFiles.count) lock\(lockedFiles.count == 1 ? "" : "s")")
+                        }
                         if !taskTitle.isEmpty {
-                            parts.append(String(taskTitle.prefix(34)))
+                            parts.append(String(taskTitle.prefix(30)))
                         } else if !lockedFiles.isEmpty {
-                            let first = URL(fileURLWithPath: lockedFiles[0]).lastPathComponent
-                            let extra = lockedFiles.count > 1 ? " +\(lockedFiles.count - 1)" : ""
-                            parts.append("\(first)\(extra)")
+                            parts.append(URL(fileURLWithPath: lockedFiles[0]).lastPathComponent)
                         } else if !recentFiles.isEmpty {
                             parts.append(URL(fileURLWithPath: recentFiles[0]).lastPathComponent)
                         }
                         if !relTime.isEmpty { parts.append(relTime) }
                         return parts.joined(separator: " · ")
                     }()
-                    let badge = lockedFiles.isEmpty ? nil : "\(lockedFiles.count) lock\(lockedFiles.count == 1 ? "" : "s")"
 
                     let icon = ClientIconLibrary.shared.icon(for: brand, size: 16)
-                    let detail = submenuItem(title, subtitle: subtitle, badge: badge, icon: icon)
+                    let detail = submenuItem(title, subtitle: subtitle, icon: icon)
 
                     var metaParts: [String] = []
                     if !branch.isEmpty { metaParts.append(branch) }
@@ -710,17 +692,16 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 addedTopSection = true
             }
 
-            // 3. Clean native submenus with real depth: Repositories, Recent Handoffs, Shared Resources, Queued Tasks.
+            // 3. Clean native navigation block: Repositories, Recent Handoffs, Workspaces.
             let queued = coordination["queued"] as? [[String: Any]] ?? []
             let using = coordination["using"] as? [[String: Any]] ?? []
-            let hasSubmenus = !repoSummaries.isEmpty || !handoffs.isEmpty || !queued.isEmpty || !using.isEmpty || !worktrees.isEmpty
 
-            if addedTopSection && hasSubmenus {
+            if addedTopSection {
                 menu.addItem(NSMenuItem.separator())
             }
 
             if !repoSummaries.isEmpty {
-                let repoMenu = submenuItem("Repositories", badge: "\(repoSummaries.count)", icon: makeSymbolIcon("arrow.triangle.branch"))
+                let repoMenu = submenuItem("Repositories (\(repoSummaries.count))", icon: makeSymbolIcon("arrow.triangle.branch"))
                 for r in repoSummaries.prefix(15) {
                     let name = r["name"] as? String ?? "repo"
                     let repoPath = r["path"] as? String ?? ""
@@ -739,7 +720,6 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     } else if sessionClients.isEmpty {
                         subParts.append("clean")
                     }
-                    let repoBadge = dirtyCount > 0 ? "\(dirtyCount)" : nil
 
                     let repoIcon: NSImage? = {
                         if let firstClient = sessionClients.first {
@@ -748,7 +728,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         return makeSymbolIcon(dirtyCount > 0 ? "folder.fill" : "folder", color: .secondaryLabelColor)
                     }()
 
-                    let sub = submenuItem(name, subtitle: subParts.joined(separator: " · "), badge: repoBadge, icon: repoIcon, in: repoMenu)
+                    let sub = submenuItem(name, subtitle: subParts.joined(separator: " · "), icon: repoIcon, in: repoMenu)
                     infoRow("\(name) · \(branch) (\(mode) mode)", color: .labelColor, in: sub)
                     infoRow(repoPath, in: sub)
 
@@ -773,7 +753,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                     if !repoWorktrees.isEmpty {
                         sub.addItem(NSMenuItem.separator())
-                        let wtSub = submenuItem("Worktrees", badge: "\(repoWorktrees.count)", icon: makeSymbolIcon("arrow.triangle.branch"), in: sub)
+                        let wtSub = submenuItem("Worktrees (\(repoWorktrees.count))", icon: makeSymbolIcon("arrow.triangle.branch"), in: sub)
                         for wt in repoWorktrees {
                             let wtLabel = wt["label"] as? String ?? "Worktree"
                             let wtPath = wt["path"] as? String ?? ""
@@ -800,7 +780,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     }
                 }
             } else if !worktrees.isEmpty {
-                let sub = submenuItem("Checkouts", badge: "\(worktrees.count)", icon: makeSymbolIcon("arrow.triangle.branch"))
+                let sub = submenuItem("Checkouts (\(worktrees.count))", icon: makeSymbolIcon("arrow.triangle.branch"))
                 for row in worktrees.prefix(20) {
                     let name = row["label"] as? String ?? "Checkout"
                     let p = row["path"] as? String ?? ""
@@ -814,7 +794,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             if !handoffs.isEmpty {
-                let hoMenu = submenuItem("Recent Handoffs", badge: "\(handoffs.count)", icon: makeSymbolIcon("note.text"))
+                let hoMenu = submenuItem("Recent Handoffs (\(handoffs.count))", icon: makeSymbolIcon("note.text"))
                 sectionHeading("Click to Copy", in: hoMenu)
                 for ho in handoffs.prefix(8) {
                     let rawSummary = ho["summary"] as? String ?? ""
@@ -832,12 +812,12 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let age = radarRelativeTime(epochMs: createdMs)
                     let brand = KithClientBrand.resolve(client: client, agentId: sessionId)
 
-                    let title = repoName.isEmpty ? brand.displayName : "\(brand.displayName) · \(repoName)"
-                    let snippet = String(cleanSummary.prefix(58)) + (cleanSummary.count > 58 ? "..." : "")
+                    let baseTitle = repoName.isEmpty ? brand.displayName : "\(brand.displayName) · \(repoName)"
+                    let title = age.isEmpty ? baseTitle : "\(baseTitle) · \(age)"
+                    let snippet = String(cleanSummary.prefix(62)) + (cleanSummary.count > 62 ? "..." : "")
                     let item = actionItem(
                         title,
                         subtitle: snippet,
-                        badge: age.isEmpty ? nil : age,
                         action: #selector(copyTextClicked(_:)),
                         icon: ClientIconLibrary.shared.icon(for: brand, size: 16),
                         object: rawSummary,
@@ -848,21 +828,24 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
 
             if !queued.isEmpty {
-                let sub = submenuItem("Queued Tasks", badge: "\(queued.count)", icon: makeSymbolIcon("checklist"))
+                let sub = submenuItem("Queued Tasks (\(queued.count))", icon: makeSymbolIcon("checklist"))
                 for row in queued.prefix(12) {
                     infoRow(row["title"] as? String ?? "Task", in: sub)
                 }
             }
 
             if !using.isEmpty {
-                let sub = submenuItem("Shared Resources", badge: "\(using.count)", icon: makeSymbolIcon("network"))
+                let sub = submenuItem("Shared Resources (\(using.count))", icon: makeSymbolIcon("network"))
                 for row in using.prefix(12) {
                     infoRow("\(row["agentId"] ?? "Agent"): \(row["resource"] ?? "resource") (\(row["detail"] ?? "Reserved"))", in: sub)
                 }
             }
         }
 
-        menu.addItem(NSMenuItem.separator())
+        // Keep Workspaces cleanly grouped with Repositories & Handoffs (no orphan separator).
+        if !available {
+            menu.addItem(NSMenuItem.separator())
+        }
 
         let wsMenu = submenuItem("Workspaces", icon: makeSymbolIcon("folder.badge.gearshape"))
         var seenWS = Set<String>()
@@ -890,7 +873,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 )
             }
         }
-        _ = actionItem("Live Fleet (kith top)", action: #selector(openLiveFleetClicked), icon: makeSymbolIcon("waveform.path.ecg"))
+        _ = actionItem("Live Fleet", action: #selector(openLiveFleetClicked), icon: makeSymbolIcon("waveform.path.ecg"))
         if available {
             let tools = submenuItem("Tools", icon: makeSymbolIcon("wrench.and.screwdriver"))
             _ = actionItem("Copy Workspace Brief", action: #selector(copyBriefClicked), icon: makeSymbolIcon("doc.on.clipboard"), in: tools)

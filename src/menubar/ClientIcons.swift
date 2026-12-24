@@ -272,7 +272,15 @@ final class ClientIconLibrary {
 
     /// Pure floating transparent-background vector brand glyphs with zero opaque container boxes.
     private func drawTransparentVector(_ brand: KithClientBrand, size: CGFloat) -> NSImage {
-        var isTemplate = false
+        // Must determine template flag BEFORE NSImage's lazy drawingHandler closure runs.
+        let templateMode: Bool = {
+            switch brand {
+            case .cursor, .codex, .opencode, .grok, .terminal, .finder, .generic:
+                return true
+            case .claude, .gemini, .antigravity, .devin, .vscode:
+                return false
+            }
+        }()
         let image = NSImage(size: NSSize(width: size, height: size), flipped: false) { rect in
             let cx = rect.midX
             let cy = rect.midY
@@ -316,8 +324,7 @@ final class ClientIconLibrary {
                 grad?.draw(in: star, angle: -45)
 
             case .cursor:
-                // Pure transparent faceted 3D isometric Cursor cube (adapts natively to light/dark/hover).
-                isTemplate = true
+                // Pure transparent faceted 3D isometric Cursor cube (template: crisp white in dark mode, black in light mode).
                 let dx = r * 0.866
                 let dy = r * 0.50
                 let top = NSPoint(x: cx, y: cy + r)
@@ -328,25 +335,21 @@ final class ClientIconLibrary {
                 let topL = NSPoint(x: cx - dx, y: cy + dy)
                 let center = NSPoint(x: cx, y: cy)
 
-                // Top facet (lightest)
                 let fTop = NSBezierPath()
                 fTop.move(to: top); fTop.line(to: topR); fTop.line(to: center); fTop.line(to: topL); fTop.close()
-                NSColor.black.withAlphaComponent(0.32).setFill()
+                NSColor.black.withAlphaComponent(0.35).setFill()
                 fTop.fill()
 
-                // Right facet (medium)
                 let fRight = NSBezierPath()
                 fRight.move(to: topR); fRight.line(to: botR); fRight.line(to: bot); fRight.line(to: center); fRight.close()
-                NSColor.black.withAlphaComponent(0.62).setFill()
+                NSColor.black.withAlphaComponent(0.68).setFill()
                 fRight.fill()
 
-                // Left facet (solid)
                 let fLeft = NSBezierPath()
                 fLeft.move(to: topL); fLeft.line(to: center); fLeft.line(to: bot); fLeft.line(to: botL); fLeft.close()
                 NSColor.black.withAlphaComponent(0.95).setFill()
                 fLeft.fill()
 
-                // Crisp outer silhouette
                 let outline = NSBezierPath()
                 outline.move(to: top); outline.line(to: topR); outline.line(to: botR); outline.line(to: bot); outline.line(to: botL); outline.line(to: topL); outline.close()
                 outline.lineWidth = max(0.9, size * 0.055)
@@ -355,7 +358,7 @@ final class ClientIconLibrary {
                 outline.stroke()
 
             case .antigravity:
-                // Pure floating curved Antigravity arch with signature Google multi-color gradient.
+                // Pure floating curved Antigravity arch with signature multi-color gradient.
                 let arch = NSBezierPath()
                 arch.move(to: NSPoint(x: cx - r * 0.88, y: cy - r * 0.82))
                 arch.curve(to: NSPoint(x: cx, y: cy + r * 0.92), controlPoint1: NSPoint(x: cx - r * 0.42, y: cy - r * 0.15), controlPoint2: NSPoint(x: cx - r * 0.32, y: cy + r * 0.92))
@@ -373,7 +376,6 @@ final class ClientIconLibrary {
 
             case .codex:
                 // Pure floating OpenAI/Codex 6-petal rosette knot (template monochrome).
-                isTemplate = true
                 NSColor.black.setStroke()
                 let petalR = r * 0.44
                 for i in 0..<6 {
@@ -417,7 +419,6 @@ final class ClientIconLibrary {
                 ribbon.stroke()
 
             case .opencode:
-                isTemplate = true
                 NSColor.black.setStroke()
                 let w = r * 0.75, h = r * 0.62
                 let b = NSBezierPath()
@@ -433,7 +434,6 @@ final class ClientIconLibrary {
                 b.stroke()
 
             case .grok:
-                isTemplate = true
                 NSColor.black.setStroke()
                 let ring = NSBezierPath(ovalIn: NSRect(x: cx - r * 0.78, y: cy - r * 0.78, width: r * 1.56, height: r * 1.56))
                 ring.lineWidth = max(1.2, size * 0.085)
@@ -446,7 +446,6 @@ final class ClientIconLibrary {
                 slash.stroke()
 
             case .terminal, .finder, .generic:
-                isTemplate = true
                 let symName = brand == .finder ? "folder" : "terminal"
                 if let sym = makeSymbolIcon(symName, size: size * 0.78) {
                     let sr = NSRect(x: (rect.width - sym.size.width) / 2, y: (rect.height - sym.size.height) / 2, width: sym.size.width, height: sym.size.height)
@@ -455,7 +454,7 @@ final class ClientIconLibrary {
             }
             return true
         }
-        image.isTemplate = isTemplate
+        image.isTemplate = templateMode
         return image
     }
 }
