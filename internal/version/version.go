@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	Version         = "0.5.0-dev"
+	Version         = "0.5.0"
 	ProtocolVersion = "1.6.0"
 	DaemonProtocol  = 1
 )

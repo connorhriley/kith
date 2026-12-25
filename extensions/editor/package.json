@@ -2,7 +2,7 @@
   "name": "kith",
   "displayName": "Kith",
   "description": "Live coordination sidebar, explorer ownership badges, diagnostics, and native MCP setup for parallel coding agents in VS Code and Cursor.",
-  "version": "0.3.1",
+  "version": "0.5.0",
   "publisher": "kith-coord",
   "license": "MIT",
   "icon": "icon.png",

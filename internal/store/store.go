@@ -761,6 +761,19 @@ func (s *Store) SetMeta(key, value string) error {
 	return err
 }
 
+// CheckpointPassive runs a non-blocking WAL checkpoint and light incremental vacuum so
+// long-lived daemons keep state.db-wal small without stalling active hook writers.
+func (s *Store) CheckpointPassive() error {
+	if s.db == nil {
+		return nil
+	}
+	if _, err := s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)"); err != nil {
+		return err
+	}
+	_, _ = s.db.Exec("PRAGMA incremental_vacuum(64)")
+	return nil
+}
+
 func nonNilSlice(in []string) []string {
 	if in == nil {
 		return []string{}

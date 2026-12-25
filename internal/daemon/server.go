@@ -106,18 +106,22 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 		cancel:    cancel,
 	}
 
-	// Periodic background reaper (zero work on hot hook path).
+	// Periodic background reaper and passive WAL checkpointer (zero work on hot hook path).
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		ticker := time.NewTicker(15 * time.Second)
-		defer ticker.Stop()
+		reapTicker := time.NewTicker(15 * time.Second)
+		walTicker := time.NewTicker(5 * time.Minute)
+		defer reapTicker.Stop()
+		defer walTicker.Stop()
 		for {
 			select {
 			case <-runCtx.Done():
 				return
-			case <-ticker.C:
+			case <-reapTicker.C:
 				s.engine.ReapExpired()
+			case <-walTicker.C:
+				s.engine.CheckpointWAL()
 			}
 		}
 	}()

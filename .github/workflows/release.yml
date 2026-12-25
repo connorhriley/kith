@@ -14,16 +14,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Check tag, versions, changelog, and server.json
+      - name: Check tag, Go/npm/editor versions, changelog, and server.json
         env:
           KITH_REQUIRE_RELEASE_TAG: '1'
         run: node scripts/check-release-manifest.mjs
@@ -35,47 +32,96 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
 
-  windows-archive:
-    name: Windows package
-    needs: verify
+  build-artifacts:
+    name: Build release binaries and VSIX
+    needs: ci
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - name: Cross-compile Go static binaries
+        run: |
+          mkdir -p artifacts
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/kith-darwin-arm64 ./cmd/kith
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/kith-darwin-amd64 ./cmd/kith
+          CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/kith-linux-amd64  ./cmd/kith
+          CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/kith-linux-arm64  ./cmd/kith
+      - name: Build universal macOS menu bar helper
+        run: |
+          node scripts/build-menubar.mjs
+          cp bin/kith-menubar artifacts/kith-menubar
+      - name: Package editor extension VSIX
+        run: |
+          npm --prefix extensions/editor ci --ignore-scripts --no-audit --no-fund
+          npm --prefix extensions/editor run package
+      - name: Generate SHA256SUMS.txt
+        run: |
+          cd artifacts
+          shasum -a 256 kith-darwin-arm64 kith-darwin-amd64 kith-linux-amd64 kith-linux-arm64 kith-menubar kith-editor.vsix > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kith-release-artifacts
+          path: artifacts/
+          retention-days: 7
+
+  github-release:
+    name: GitHub release
+    needs: build-artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    environment: release
     permissions:
-      contents: read
-    uses: ./.github/workflows/windows.yml
-    with:
-      package_source: archive
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: kith-release-artifacts
+          path: artifacts
+      - name: Create or update GitHub release with binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+          KITH_REQUIRE_RELEASE_TAG: '1'
+        run: |
+          set -euo pipefail
+          node scripts/check-release-manifest.mjs --print-notes > "$RUNNER_TEMP/release-notes.md"
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" artifacts/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" \
+              --title "Kith ${GITHUB_REF_NAME#v}" \
+              --notes-file "$RUNNER_TEMP/release-notes.md" \
+              artifacts/*
+          fi
 
   publish-npm:
-    name: Publish npm package
-    # A skipped publish step still succeeds this job. The GitHub release, MCP
-    # Registry, and Windows registry jobs depend on the job, so they still run
-    # when kith-coord@<version> was published manually before the tag.
-    needs: [ci, windows-archive]
-    # macOS so `prepack` can build the universal bin/kith-menubar helper; the
-    # committed-binary era is over and Linux runners cannot compile Swift.
-    runs-on: macos-latest
-    timeout-minutes: 20
+    name: Publish thin npm launcher
+    needs: github-release
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
     environment: release
     permissions:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
-      # Do not set registry-url. setup-node would write an _authToken line, and
-      # an empty token takes precedence over trusted publishing. publishConfig
-      # already selects the public registry.
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile
-      - name: Check tag, versions, changelog, and server.json
-        env:
-          KITH_REQUIRE_RELEASE_TAG: '1'
-        run: node scripts/check-release-manifest.mjs
-      - name: See whether this version is already on npm
+      - name: Check whether this version is already on npm
         id: npm-registry
         run: |
           set -euo pipefail
@@ -88,69 +134,31 @@ jobs:
           fi
           if [ "$published" = "$version" ]; then
             echo "skip_publish=true" >> "$GITHUB_OUTPUT"
-            echo "kith-coord@${version} is already on the registry. Skipping npm publish."
           else
             echo "skip_publish=false" >> "$GITHUB_OUTPUT"
-            echo "kith-coord@${version} is not on the registry. The next step publishes it."
           fi
-      - name: Publish with trusted publishing
+      - name: Publish with OIDC trusted publishing
         if: steps.npm-registry.outputs.skip_publish != 'true'
         run: |
           set -euo pipefail
           unset NPM_TOKEN NODE_AUTH_TOKEN
-          if [ -f .npmrc ] && grep -q '_authToken' .npmrc; then
-            echo "Refusing to publish: .npmrc contains an npm token. Trusted publishing uses GitHub OIDC."
-            exit 1
-          fi
-          node -e 'const [major, minor] = process.versions.node.split(".").map(Number); if (major < 22 || (major === 22 && minor < 14)) { console.error("npm trusted publishing requires Node >= 22.14.0, got " + process.versions.node); process.exit(1); }'
           npm install -g npm@11.21.2
-          node -e 'const [major, minor, patch] = process.argv[1].split(".").map(Number); const ok = major > 11 || (major === 11 && (minor > 5 || (minor === 5 && patch >= 1))); if (!ok) { console.error("npm " + process.argv[1] + " is below 11.5.1"); process.exit(1); } console.log("Using npm " + process.argv[1]);' "$(npm --version)"
           npm publish --provenance --access public
-
-  github-release:
-    name: GitHub release
-    needs: publish-npm
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    environment: release
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Create the GitHub release
-        env:
-          GH_TOKEN: ${{ github.token }}
-          KITH_REQUIRE_RELEASE_TAG: '1'
-        run: |
-          set -euo pipefail
-          # A release created by hand, or a rerun of this job, must succeed
-          # without creating a second release for the same tag.
-          if gh release view "$GITHUB_REF_NAME"; then
-            echo "GitHub release ${GITHUB_REF_NAME} already exists. Skipping creation."
-            exit 0
-          fi
-          node scripts/check-release-manifest.mjs --print-notes > "$RUNNER_TEMP/release-notes.md"
-          gh release create "$GITHUB_REF_NAME" \
-            --title "Kith ${GITHUB_REF_NAME#v}" \
-            --notes-file "$RUNNER_TEMP/release-notes.md"
 
   mcp-registry:
     name: Publish MCP Registry
     needs: publish-npm
     runs-on: ubuntu-latest
-    # The wait below is 10 minutes, and publish still retries after that.
     timeout-minutes: 30
     environment: release
     permissions:
       id-token: write
       contents: read
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
       - name: Install mcp-publisher
@@ -162,76 +170,44 @@ jobs:
           echo "4d527ca8f1ced0394c962dc925c2a4a4addef441cbefd62501c875e9481823a8  $archive" | sha256sum -c -
           tar -xzf "$archive" mcp-publisher
           chmod +x mcp-publisher
-      # 0.2.1 and 0.2.2 failed this job because the registry still returned 404
-      # for the version npm had just published. Wait until that version exists,
-      # then keep the publish retries below.
-      - name: Wait for the published npm version
+      - name: Wait for published npm version
         run: |
           set -euo pipefail
           version="$(node -p "require('./package.json').version")"
-          echo "Waiting until kith-coord@${version} is visible (npm view, or https://registry.npmjs.org/kith-coord/${version})."
           deadline=$((SECONDS + 600))
           while true; do
             cache="$(mktemp -d)"
-            if published="$(npm view "kith-coord@${version}" version --registry https://registry.npmjs.org --prefer-online --cache "$cache" 2>/dev/null)"; then
-              published="$(printf '%s' "$published" | tr -d '[:space:]')"
-            else
-              published=""
-            fi
+            published="$(npm view "kith-coord@${version}" version --registry https://registry.npmjs.org --prefer-online --cache "$cache" 2>/dev/null | tr -d '[:space:]' || true)"
             rm -rf "$cache"
-            if [ "$published" = "$version" ]; then
-              echo "kith-coord@${version} is on the npm registry."
-              exit 0
-            fi
-            remaining=$((deadline - SECONDS))
-            if [ "$remaining" -le 0 ]; then
-              echo "kith-coord@${version} was not visible on the npm registry after 10 minutes."
-              echo "Last check: npm view kith-coord@${version} version --registry https://registry.npmjs.org"
-              echo "Registry URL: https://registry.npmjs.org/kith-coord/${version}"
-              exit 1
-            fi
-            pause=15
-            if [ "$remaining" -lt "$pause" ]; then
-              pause="$remaining"
-            fi
-            echo "kith-coord@${version} is not on the registry yet. Waiting ${pause}s."
-            sleep "$pause"
+            if [ "$published" = "$version" ]; then exit 0; fi
+            if [ "$SECONDS" -ge "$deadline" ]; then exit 1; fi
+            sleep 15
           done
       - name: Publish server.json
         run: |
           set -euo pipefail
           ./mcp-publisher login github-oidc
           for attempt in 1 2 3 4 5 6 7 8; do
-            if ./mcp-publisher publish; then
-              exit 0
-            fi
-            echo "MCP Registry publish attempt ${attempt} failed. The registry checks the npm package that was just published."
-            if [ "$attempt" -eq 8 ]; then
-              exit 1
-            fi
+            if ./mcp-publisher publish; then exit 0; fi
+            if [ "$attempt" -eq 8 ]; then exit 1; fi
             sleep 15
           done
 
-  windows-registry:
-    name: Windows registry package
-    needs: publish-npm
-    permissions:
-      contents: read
-    uses: ./.github/workflows/windows.yml
-    with:
-      package_source: registry
-
   editor:
     name: Editor marketplaces
-    needs: [ci, windows-archive]
+    needs: build-artifacts
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     environment: release
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: kith-release-artifacts
+          path: artifacts
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
       - name: Detect marketplace tokens
@@ -242,17 +218,12 @@ jobs:
         run: |
           if [ -n "$VSCE_PAT" ]; then echo "vsce=true" >> "$GITHUB_OUTPUT"; else echo "vsce=false" >> "$GITHUB_OUTPUT"; fi
           if [ -n "$OVSX_PAT" ]; then echo "ovsx=true" >> "$GITHUB_OUTPUT"; else echo "ovsx=false" >> "$GITHUB_OUTPUT"; fi
-      - name: Package the editor extension
-        if: steps.tokens.outputs.vsce == 'true' || steps.tokens.outputs.ovsx == 'true'
-        run: |
-          npm --prefix extensions/editor ci --ignore-scripts --no-audit --no-fund
-          npm --prefix extensions/editor run package
-      - name: Publish to the VS Code Marketplace
+      - name: Publish to VS Code Marketplace
         if: steps.tokens.outputs.vsce == 'true'
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         working-directory: extensions/editor
-        run: npx vsce publish --no-dependencies --packagePath ../../artifacts/kith-editor.vsix
+        run: npx --yes @vscode/vsce publish --no-dependencies --packagePath ../../artifacts/kith-editor.vsix
       - name: Publish to Open VSX
         if: steps.tokens.outputs.ovsx == 'true'
         env:

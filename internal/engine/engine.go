@@ -1540,6 +1540,13 @@ func (e *Engine) RunGC(repoDir string, staleDays int) (store.GCStats, int, error
 // StorePath returns the SQLite database path.
 func (e *Engine) StorePath() string { return e.store.Path() }
 
+// CheckpointWAL performs a periodic passive WAL checkpoint under the engine lock.
+func (e *Engine) CheckpointWAL() {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	_ = e.store.CheckpointPassive()
+}
+
 // --- Internal locked helpers ---
 
 func (e *Engine) repoStatusLocked(layout *repo.Layout) RepoStatus {

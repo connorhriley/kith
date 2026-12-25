@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.connorhriley/kith",
   "title": "Kith",
-  "description": "Local coordination for coding agents at scale: claims, worktrees, locks, checked merges.",
-  "version": "0.3.1",
+  "description": "Local coordination for coding agents at scale: Go daemon, file claims, worktrees, checked merges.",
+  "version": "0.5.0",
   "repository": {
     "url": "https://github.com/connorhriley/kith",
     "source": "github"
@@ -23,7 +23,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "kith-coord",
-      "version": "0.3.1",
+      "version": "0.5.0",
       "runtimeHint": "npx",
       "runtimeArguments": [
         {

@@ -6,6 +6,7 @@ on:
       - rewrite/go
   pull_request:
   workflow_dispatch:
+  workflow_call:
 permissions:
   contents: read
 concurrency:
@@ -28,13 +29,16 @@ jobs:
           go-version-file: go.mod
       - name: Vet and test Go core with race detector
         run: go vet ./... && go test -race ./...
-      - name: Cross-compile static binaries
+      - name: Cross-compile static binaries and check scripts
         if: runner.os == 'Linux'
         run: |
           CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/kith-darwin-arm64 ./cmd/kith
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/kith-darwin-amd64 ./cmd/kith
           CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/kith-linux-amd64  ./cmd/kith
           CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/kith-linux-arm64  ./cmd/kith
+          node --check bin/kith-npm.mjs
+          bash -n install.sh
+          node scripts/check-release-manifest.mjs
       - name: Build and test native macOS menu bar
         if: runner.os == 'macOS'
         run: node scripts/build-menubar.mjs && node scripts/test-menubar.mjs
