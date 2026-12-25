@@ -103,15 +103,17 @@ export class ResourceBroker {
     throw new Error(`No free port available in range ${basePort}-${limit - 1}`);
   }
 
-  public static isTcpPortFree(port: number): Promise<boolean> {
-    return new Promise((resolve) => {
-      const server = net.createServer();
-      server.unref();
-      server.on('error', () => resolve(false));
-      server.listen(port, '127.0.0.1', () => {
-        server.close(() => resolve(true));
-      });
-    });
+  public static async isTcpPortFree(port: number): Promise<boolean> {
+    // Binding 127.0.0.1 can succeed while another local address holds the port:
+    // macOS allows that beside ::, ::1, or 0.0.0.0; Linux beside ::1; Windows
+    // beside any non-identical address. Probe each address a local server may
+    // use. Skip IPv6 only when that family is unavailable.
+    for (const host of TCP_PORT_PROBE_HOSTS) {
+      const result = await bindTcpPort(port, host);
+      if (result === 'busy') return false;
+      if (result === 'unavailable' && (host === '127.0.0.1' || host === '0.0.0.0')) return false;
+    }
+    return true;
   }
 
   /** FIFO order survives releases; queued requests belong to a specific session epoch. */
@@ -545,3 +547,22 @@ function signalGroup(pgid: number, signal: NodeJS.Signals, expectedStart?: strin
   }
 }
 function delay(ms: number): Promise<void> { return new Promise((resolve) => setTimeout(resolve, ms)); }
+
+const TCP_PORT_PROBE_HOSTS = ['127.0.0.1', '0.0.0.0', '::1', '::'] as const;
+
+function bindTcpPort(port: number, host: string): Promise<'free' | 'busy' | 'unavailable'> {
+  return new Promise((resolve) => {
+    const server = net.createServer();
+    server.unref();
+    server.once('error', (err: NodeJS.ErrnoException) => {
+      if (err.code === 'EADDRNOTAVAIL' || err.code === 'EAFNOSUPPORT' || err.code === 'EPROTONOSUPPORT') {
+        resolve('unavailable');
+        return;
+      }
+      resolve('busy');
+    });
+    server.listen({ port, host, exclusive: true }, () => {
+      server.close(() => resolve('free'));
+    });
+  });
+}
