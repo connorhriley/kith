@@ -149,6 +149,7 @@ func Open(dbPath string) (*Store, error) {
 	pragmas := []string{
 		"PRAGMA auto_vacuum = INCREMENTAL",
 		"PRAGMA journal_mode = WAL",
+		"PRAGMA journal_size_limit = 2097152",
 		"PRAGMA synchronous = NORMAL",
 		"PRAGMA foreign_keys = ON",
 		"PRAGMA busy_timeout = 5000",
@@ -769,6 +770,9 @@ func (s *Store) CheckpointPassive() error {
 	}
 	if _, err := s.db.Exec("PRAGMA wal_checkpoint(PASSIVE)"); err != nil {
 		return err
+	}
+	if fi, err := os.Stat(s.path + "-wal"); err == nil && fi.Size() > 1024*1024 {
+		_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	}
 	_, _ = s.db.Exec("PRAGMA incremental_vacuum(64)")
 	return nil

@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1 (2026-12-26)
+
+- **Prevented false `Offline` menu bar flips and Git fork storms:** Bounded every `git status` and `git worktree list` call with context timeouts, parallelized cross-worktree overlap inspection (reusing the primary checkout scan and skipping `git worktree list` when `.git/worktrees` is empty), and added a 15-second stale-while-revalidate singleflight Git inspection cache in `kithd` (`status.all` warm latency ~2-13 ms). `kith-menubar` now debounces rapid hook broadcasts (`250 ms`), uses an 8-second RPC read timeout, and distinguishes unreachable sockets from transient busy timeouts.
+- **Native macOS `Kith.app` notifications:** Embedded `AppIcon.icns` in the Go binary so `kith install` builds, ad-hoc signs, and registers `~/.local/share/kith/Kith.app` (`dev.kith.radar`, `LSUIElement=true`) and points `dev.kith.radar.plist` at `Kith.app/Contents/MacOS/kith-menubar`. Conflict notifications now deliver through `UNUserNotificationCenter` with Kith's app icon instead of `/usr/bin/osascript` (Script Editor), and clicking a notification opens the Kith menu. `kithd` also broadcasts `lock_conflict` immediately to subscribers.
+- **Bounded WAL growth and clean test teardown:** Added `PRAGMA journal_size_limit = 2097152` and automatic `TRUNCATE` checkpoints when `state.db-wal` exceeds 1 MB. Replaced `nc -U` shutdown in `extensions/editor/test/extension.test.cjs` with native Node socket teardown so temporary test daemons never leak.
+- **Brand imagery and problem-first docs:** Updated README, roadmap, and VS Code / Cursor extension docs and refreshed brand assets (transparent README headers, studio photography social/Fleet/editor banners, and flat folded-K icons).
+
 ## 0.5.0 (2026-12-25)
 
 Kith 0.5.0 is a ground-up structural rewrite of the coordination core in Go, replacing the multi-process Node.js/TypeScript engine with a single static binary and a single-owner local Unix-socket daemon (`kithd`).

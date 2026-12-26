@@ -1,6 +1,7 @@
 package repo
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"io"
@@ -9,6 +10,13 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	defaultGitInspectTimeout = 2500 * time.Millisecond
+	maxParallelWorktreeScans = 4
 )
 
 // DirtyFile describes one uncommitted file in a repository checkout.
@@ -25,14 +33,23 @@ type WorktreeOverlap struct {
 }
 
 // InspectDirtyFiles returns uncommitted files (excluding .coord/) sorted by most recently modified.
-// Runs git status with GIT_OPTIONAL_LOCKS=0 and core.fsmonitor=false so it never blocks writers.
+// Runs git status with a bounded timeout, GIT_OPTIONAL_LOCKS=0, and core.fsmonitor=false so it never blocks writers.
 func InspectDirtyFiles(repoRoot string, limit int) (total int, files []DirtyFile) {
-	cmd := exec.Command("git", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--untracked-files=normal")
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitInspectTimeout)
+	defer cancel()
+	total, files, _ = InspectDirtyFilesContext(ctx, repoRoot, limit)
+	return total, files
+}
+
+// InspectDirtyFilesContext runs a context-bounded git status scan and reports whether it succeeded.
+func InspectDirtyFilesContext(ctx context.Context, repoRoot string, limit int) (total int, files []DirtyFile, ok bool) {
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--untracked-files=normal")
 	cmd.Dir = repoRoot
+	cmd.WaitDelay = 300 * time.Millisecond
 	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.Output()
 	if err != nil {
-		return 0, nil
+		return 0, nil, false
 	}
 	parts := strings.Split(string(out), "\x00")
 	seen := make(map[string]bool)
@@ -67,19 +84,48 @@ func InspectDirtyFiles(repoRoot string, limit int) (total int, files []DirtyFile
 	if limit > 0 && len(all) > limit {
 		all = all[:limit]
 	}
-	return total, all
+	return total, all, true
 }
 
 // DetectWorktreeOverlaps compares dirty paths across multiple worktrees of the same repo
 // and reports files whose current bytes differ between checkouts.
 func DetectWorktreeOverlaps(worktreeRoots []string) []WorktreeOverlap {
+	ctx, cancel := context.WithTimeout(context.Background(), defaultGitInspectTimeout)
+	defer cancel()
+	return DetectWorktreeOverlapsContext(ctx, worktreeRoots, nil)
+}
+
+// DetectWorktreeOverlapsContext scans linked worktrees in parallel (reusing any precomputed checkout scans).
+func DetectWorktreeOverlapsContext(ctx context.Context, worktreeRoots []string, precomputed map[string][]DirtyFile) []WorktreeOverlap {
 	if len(worktreeRoots) < 2 {
 		return nil
 	}
+	results := make([][]DirtyFile, len(worktreeRoots))
+	sem := make(chan struct{}, maxParallelWorktreeScans)
+	var wg sync.WaitGroup
+	for i, root := range worktreeRoots {
+		if pre, ok := precomputed[root]; ok {
+			results[i] = pre
+			continue
+		}
+		wg.Add(1)
+		go func(idx int, r string) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				return
+			}
+			_, files, _ := InspectDirtyFilesContext(ctx, r, 0)
+			results[idx] = files
+		}(i, root)
+	}
+	wg.Wait()
+
 	byFile := make(map[string][]string)
-	for _, root := range worktreeRoots {
-		_, files := InspectDirtyFiles(root, 0)
-		for _, f := range files {
+	for i, root := range worktreeRoots {
+		for _, f := range results[i] {
 			byFile[f.Path] = append(byFile[f.Path], root)
 		}
 	}

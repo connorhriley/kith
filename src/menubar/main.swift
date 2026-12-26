@@ -1,7 +1,8 @@
 import AppKit
 import Foundation
+import UserNotifications
 
-class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
+class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNotificationCenterDelegate {
     var statusItem: NSStatusItem!
     var timer: Timer?
     var selection = RadarSelection()
@@ -11,6 +12,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var daemonSubscriber: DaemonSubscriber?
     var isDaemonMode: Bool { kithScriptPath == "--daemon" }
     var pollInFlight = false
+    var repollRequested = false
+    var debouncedPollWork: DispatchWorkItem?
     var menuIsOpen = false
     var pendingPollResult: (
         coordination: [String: Any],
@@ -43,6 +46,9 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     private lazy var statusBarIcon: NSImage = makeKithMarkImage(size: 16, template: true)
     private lazy var brandBadgeIcon: NSImage = makeKithMarkImage(size: 16, template: false)
+    private var isBundledApp: Bool {
+        Bundle.main.bundleURL.pathExtension == "app" && Bundle.main.bundleIdentifier != nil
+    }
 
     func registerWorkspace(_ path: String) {
         let canonical = URL(fileURLWithPath: path).standardized.path
@@ -106,10 +112,18 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
         buildMenu(collisions: [], recentEdits: [], repos: [])
         acknowledge("KITH_RADAR_STARTED")
 
+        if isBundledApp {
+            let center = UNUserNotificationCenter.current()
+            center.delegate = self
+            if conflictNotificationsEnabled {
+                center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
+            }
+        }
+
         if isDaemonMode {
             let sub = DaemonSubscriber(socketPath: defaultDaemonSocketPath()) { [weak self] in
                 DispatchQueue.main.async {
-                    self?.pollRadar(force: true)
+                    self?.scheduleDebouncedPoll()
                 }
             }
             daemonSubscriber = sub
@@ -124,6 +138,39 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
             }
             pollRadar(force: true)
         }
+    }
+
+    private func scheduleDebouncedPoll(delay: TimeInterval = 0.25) {
+        debouncedPollWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.debouncedPollWork = nil
+            self?.pollRadar(force: true)
+        }
+        debouncedPollWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        if #available(macOS 11.0, *) {
+            completionHandler([.banner, .list, .sound])
+        } else {
+            completionHandler([.alert, .sound])
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        DispatchQueue.main.async { [weak self] in
+            self?.statusItem?.button?.performClick(nil)
+        }
+        completionHandler()
     }
 
     private func statStamp(_ filePath: String) -> String {
@@ -160,7 +207,12 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func pollRadar(force: Bool = true) {
-        guard !pollInFlight else { return }
+        if pollInFlight {
+            if force { repollRequested = true }
+            return
+        }
+        debouncedPollWork?.cancel()
+        debouncedPollWork = nil
         let revision = selection.revision, directory = watchDir
         if !isDaemonMode {
             let fingerprint = computeStateFingerprint(for: directory)
@@ -191,6 +243,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                 }
                 DispatchQueue.main.async {
                     self.pollInFlight = false
+                    let shouldRepoll = self.repollRequested
+                    self.repollRequested = false
                     guard self.selection.accepts(revision) else { self.pollRadar(force: true); return }
                     let nextCoordination = json["coordination"] as? [String: Any] ?? [:]
                     let nextWorktrees = json["worktrees"] as? [[String: Any]] ?? []
@@ -206,7 +260,10 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                     let wasHealthy = self.hasPolled && self.scanAvailable && self.ownershipAvailable && (self.coordination["available"] as? Bool == true)
                     if !nextAvailable {
                         self.consecutivePollFailures += 1
-                        if wasHealthy && self.consecutivePollFailures < 2 { return }
+                        if wasHealthy && self.consecutivePollFailures < 2 {
+                            if shouldRepoll { self.scheduleDebouncedPoll() }
+                            return
+                        }
                     } else {
                         self.consecutivePollFailures = 0
                         self.lastPollError = nil
@@ -227,6 +284,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                             recentEdits: nextRecentEdits,
                             repos: nextRepos
                         )
+                        if shouldRepoll { self.scheduleDebouncedPoll() }
                         return
                     }
 
@@ -241,22 +299,37 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
                         recentEdits: nextRecentEdits,
                         repos: nextRepos
                     )
+                    if shouldRepoll { self.scheduleDebouncedPoll() }
                 }
             } catch {
-                let reason = radarErrorSummary(error, timeoutSeconds: 20)
+                let isTimeout: Bool = {
+                    if case RadarError.timeout = error { return true }
+                    return false
+                }()
+                let reason = isTimeout && daemonMode
+                    ? "Kith daemon is busy (status timed out after 8s)."
+                    : radarErrorSummary(error, timeoutSeconds: daemonMode ? 8 : 20)
                 DispatchQueue.main.async {
                     self.pollInFlight = false
+                    let shouldRepoll = self.repollRequested
+                    self.repollRequested = false
                     guard self.selection.accepts(revision) else { self.pollRadar(force: true); return }
                     self.consecutivePollFailures += 1
                     self.lastPollError = reason
                     let wasHealthy = self.hasPolled && self.scanAvailable && self.ownershipAvailable && (self.coordination["available"] as? Bool == true)
-                    if wasHealthy && self.consecutivePollFailures < 2 { return }
+                    let tolerance = isTimeout ? 3 : 2
+                    if wasHealthy && self.consecutivePollFailures < tolerance {
+                        if shouldRepoll { self.scheduleDebouncedPoll(delay: 0.5) }
+                        return
+                    }
                     if self.menuIsOpen {
                         self.pendingPollResult = nil
                         self.pendingPollError = reason
+                        if shouldRepoll { self.scheduleDebouncedPoll(delay: 0.5) }
                         return
                     }
                     self.applyPollFailure(reason: reason)
+                    if shouldRepoll { self.scheduleDebouncedPoll(delay: 0.5) }
                 }
             }
         }
@@ -281,6 +354,35 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func postMacNotification(title: String, body: String) {
+        if isBundledApp {
+            let center = UNUserNotificationCenter.current()
+            let deliver = {
+                let content = UNMutableNotificationContent()
+                content.title = title
+                content.body = body
+                content.sound = .default
+                let req = UNNotificationRequest(
+                    identifier: "kith-\(UUID().uuidString)",
+                    content: content,
+                    trigger: nil
+                )
+                center.add(req, withCompletionHandler: nil)
+            }
+            center.getNotificationSettings { settings in
+                switch settings.authorizationStatus {
+                case .authorized, .provisional:
+                    deliver()
+                case .notDetermined:
+                    center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                        if granted { deliver() }
+                    }
+                default:
+                    break
+                }
+            }
+            return
+        }
+        // Fallback only when launched as a bare binary outside Kith.app.
         let escTitle = title.replacingOccurrences(of: "\"", with: "\\\"")
         let escBody = body.replacingOccurrences(of: "\"", with: "\\\"")
         let proc = Process()
@@ -1132,6 +1234,9 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate {
     @objc func toggleConflictNotificationsClicked() {
         conflictNotificationsEnabled.toggle()
         UserDefaults.standard.set(conflictNotificationsEnabled, forKey: "KithConflictNotifications")
+        if conflictNotificationsEnabled && isBundledApp {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
         pollRadar(force: true)
     }
 

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -87,6 +88,7 @@ func (e *Engine) CreateWorktree(repoDir, sessionID, baseRef string) (*store.Work
 		"copiedEnv": created.CopiedEnv,
 	})
 	e.mu.Unlock()
+	e.invalidateGitCache(layout.CommonGitDir)
 	e.broadcast("worktree_created", layout.CommonGitDir)
 	return &rec, nil
 }
@@ -146,6 +148,7 @@ func (e *Engine) RemoveWorktree(repoDir, wtPath string, force bool) error {
 	e.mu.Lock()
 	_ = e.store.DeleteWorktree(wtPath)
 	e.mu.Unlock()
+	e.invalidateGitCache(layout.CommonGitDir)
 	e.broadcast("worktree_removed", layout.CommonGitDir)
 	return nil
 }
@@ -236,6 +239,7 @@ func (e *Engine) HandleIntegrate(req IntegrateRequest) (merge.Result, error) {
 		"diagnostics":   res.Diagnostics,
 	})
 	e.mu.Unlock()
+	e.invalidateGitCache(layout.CommonGitDir)
 	e.broadcast(evType, layout.CommonGitDir)
 	return res, nil
 }
@@ -339,7 +343,8 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 		dbBytes = fi.Size()
 	}
 
-	// Enrich every repo in parallel with real Git dirty files & worktree overlaps (no lock held).
+	// Enrich every repo in parallel using the stale-while-revalidate Git inspection cache
+	// so rapid hook bursts never trigger a git-status fork storm or stall UI callers.
 	var wg sync.WaitGroup
 	wg.Add(len(statuses))
 	for i := range statuses {
@@ -347,16 +352,10 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 		layout := layouts[i]
 		go func() {
 			defer wg.Done()
-			dirtyCount, dirtyFiles := repo.InspectDirtyFiles(layout.CheckoutRoot, 12)
+			dirtyCount, dirtyFiles, overlaps := e.getGitInspection(layout)
 			statuses[i].DirtyCount = dirtyCount
 			statuses[i].DirtyFiles = dirtyFiles
-			if wtEntries, err := worktree.List(layout); err == nil && len(wtEntries) > 1 {
-				roots := make([]string, 0, len(wtEntries))
-				for _, w := range wtEntries {
-					roots = append(roots, w.Path)
-				}
-				statuses[i].Overlaps = repo.DetectWorktreeOverlaps(roots)
-			}
+			statuses[i].Overlaps = overlaps
 		}()
 	}
 	wg.Wait()
@@ -388,4 +387,184 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 		Repos:           statuses,
 		ObservedAt:      now,
 	}
+}
+
+const (
+	gitInspectColdWait = 1500 * time.Millisecond
+	gitInspectTimeout  = 2500 * time.Millisecond
+	gitDirtyPreviewCap = 12
+)
+
+func (e *Engine) invalidateGitCache(commonGitDir string) {
+	e.gitCacheMu.Lock()
+	if ent, ok := e.gitCache[commonGitDir]; ok {
+		ent.updatedAt = time.Time{}
+	}
+	e.gitCacheMu.Unlock()
+}
+
+// getGitInspection returns cached dirty-file & worktree-overlap metadata in <1 ms when fresh,
+// serves last-known data immediately while refreshing asynchronously (singleflight) when stale,
+// and bounds initial cold scans to gitInspectColdWait so status.all can never stall UI clients.
+func (e *Engine) getGitInspection(layout *repo.Layout) (int, []repo.DirtyFile, []repo.WorktreeOverlap) {
+	key := layout.CommonGitDir
+	ttl := e.gitCacheTTL
+	if ttl <= 0 {
+		ttl = 15 * time.Second
+	}
+
+	e.gitCacheMu.Lock()
+	ent, exists := e.gitCache[key]
+	if !exists {
+		ent = &gitInspectEntry{ready: make(chan struct{}), refreshing: true}
+		e.gitCache[key] = ent
+		e.gitCacheMu.Unlock()
+		go e.refreshGitInspection(layout, ent, false)
+		select {
+		case <-ent.ready:
+		case <-time.After(gitInspectColdWait):
+		}
+		e.gitCacheMu.Lock()
+		dc, df, ov := copyGitInspection(ent)
+		e.gitCacheMu.Unlock()
+		return dc, df, ov
+	}
+
+	if !ent.updatedAt.IsZero() && time.Since(ent.updatedAt) < ttl {
+		dc, df, ov := copyGitInspection(ent)
+		e.gitCacheMu.Unlock()
+		return dc, df, ov
+	}
+
+	// Stale (or invalidated): return cached snapshot immediately once seeded,
+	// and coalesce at most one background refresh goroutine per repository.
+	hasSnapshot := ent.seeded
+	if !ent.refreshing {
+		ent.refreshing = true
+		if !hasSnapshot {
+			ent.ready = make(chan struct{})
+		}
+		go e.refreshGitInspection(layout, ent, hasSnapshot)
+	}
+	readyCh := ent.ready
+	if hasSnapshot {
+		dc, df, ov := copyGitInspection(ent)
+		e.gitCacheMu.Unlock()
+		return dc, df, ov
+	}
+	e.gitCacheMu.Unlock()
+
+	if readyCh != nil {
+		select {
+		case <-readyCh:
+		case <-time.After(gitInspectColdWait):
+		}
+	}
+	e.gitCacheMu.Lock()
+	dc, df, ov := copyGitInspection(ent)
+	e.gitCacheMu.Unlock()
+	return dc, df, ov
+}
+
+func (e *Engine) refreshGitInspection(layout *repo.Layout, ent *gitInspectEntry, notifyOnChange bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), gitInspectTimeout)
+	defer cancel()
+
+	// Scan primary checkout once with no limit so DetectWorktreeOverlaps reuses it instead of forking twice.
+	dirtyCount, allDirty, ok := repo.InspectDirtyFilesContext(ctx, layout.CheckoutRoot, 0)
+	var preview []repo.DirtyFile
+	if ok {
+		if len(allDirty) > gitDirtyPreviewCap {
+			preview = append([]repo.DirtyFile(nil), allDirty[:gitDirtyPreviewCap]...)
+		} else {
+			preview = append([]repo.DirtyFile(nil), allDirty...)
+		}
+	}
+
+	var overlaps []repo.WorktreeOverlap
+	if ok && hasLinkedWorktreesDir(layout.CommonGitDir) {
+		if wtEntries, err := worktree.ListContext(ctx, layout); err == nil && len(wtEntries) > 1 {
+			roots := make([]string, 0, len(wtEntries))
+			for _, w := range wtEntries {
+				roots = append(roots, w.Path)
+			}
+			precomputed := map[string][]repo.DirtyFile{
+				layout.CheckoutRoot: allDirty,
+			}
+			overlaps = repo.DetectWorktreeOverlapsContext(ctx, roots, precomputed)
+		}
+	}
+
+	e.gitCacheMu.Lock()
+	changed := false
+	if ok {
+		changed = ent.dirtyCount != dirtyCount ||
+			!dirtyFilesEqual(ent.dirtyFiles, preview) ||
+			!overlapsEqual(ent.overlaps, overlaps)
+		ent.dirtyCount = dirtyCount
+		ent.dirtyFiles = preview
+		ent.overlaps = overlaps
+	}
+	// Advance updatedAt even after a transient timeout so stalled repos back off for one TTL window.
+	ent.updatedAt = time.Now()
+	ent.seeded = true
+	ent.refreshing = false
+	if ent.ready != nil {
+		select {
+		case <-ent.ready:
+		default:
+			close(ent.ready)
+		}
+	}
+	e.gitCacheMu.Unlock()
+
+	if notifyOnChange && changed {
+		e.broadcast("git_status_changed", layout.CommonGitDir)
+	}
+}
+
+func hasLinkedWorktreesDir(commonGitDir string) bool {
+	entries, err := os.ReadDir(filepath.Join(commonGitDir, "worktrees"))
+	return err == nil && len(entries) > 0
+}
+
+func copyGitInspection(ent *gitInspectEntry) (int, []repo.DirtyFile, []repo.WorktreeOverlap) {
+	var df []repo.DirtyFile
+	if len(ent.dirtyFiles) > 0 {
+		df = append([]repo.DirtyFile(nil), ent.dirtyFiles...)
+	}
+	var ov []repo.WorktreeOverlap
+	if len(ent.overlaps) > 0 {
+		ov = append([]repo.WorktreeOverlap(nil), ent.overlaps...)
+	}
+	return ent.dirtyCount, df, ov
+}
+
+func dirtyFilesEqual(a, b []repo.DirtyFile) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].Path != b[i].Path || a[i].Status != b[i].Status {
+			return false
+		}
+	}
+	return true
+}
+
+func overlapsEqual(a, b []repo.WorktreeOverlap) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i].FilePath != b[i].FilePath || len(a[i].Repos) != len(b[i].Repos) {
+			return false
+		}
+		for j := range a[i].Repos {
+			if a[i].Repos[j] != b[i].Repos[j] {
+				return false
+			}
+		}
+	}
+	return true
 }

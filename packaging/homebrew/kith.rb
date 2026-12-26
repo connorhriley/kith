@@ -3,7 +3,7 @@
 class Kith < Formula
   desc "Local coordination daemon and CLI for parallel coding agents"
   homepage "https://github.com/connorhriley/kith"
-  version "0.5.0"
+  version "0.5.1"
   license "MIT"
 
   on_macos do
@@ -16,7 +16,7 @@ class Kith < Formula
     end
 
     resource "menubar" do
-      url "https://github.com/connorhriley/kith/releases/download/v0.5.0/kith-menubar"
+      url "https://github.com/connorhriley/kith/releases/download/v0.5.1/kith-menubar"
       sha256 "REPLACE_WITH_MENUBAR_SHA256"
     end
   end

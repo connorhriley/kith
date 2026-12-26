@@ -64,44 +64,59 @@ type ignoreEntry struct {
 	giMtime   int64
 }
 
+type gitInspectEntry struct {
+	dirtyCount int
+	dirtyFiles []repo.DirtyFile
+	overlaps   []repo.WorktreeOverlap
+	updatedAt  time.Time
+	seeded     bool
+	refreshing bool
+	ready      chan struct{}
+}
+
 // Engine is the single-owner in-memory coordination engine backed by store.Store.
 type Engine struct {
-	mu          sync.RWMutex
-	store       *store.Store
-	repos       map[string]*store.RepoRecord
-	sessions    map[string]*store.SessionRecord   // by session ID
-	sessionKeys map[string]string                 // repoCommonDir + "\x00" + sessionKey -> session ID
-	locks       map[string]*store.LockRecord      // by lock ID
-	tasks       map[string]*store.TaskRecord      // by task ID
-	mutexes     map[string]*MutexLease            // repoCommonDir + "\x00" + name
-	ports       map[string]*PortLease             // repoCommonDir + "\x00" + service
-	commitLocks     map[string]*sync.Mutex            // per-repo commit serializer
-	legacyChecked   map[string]bool                   // per-repo O(1) guard for one-time legacy import
-	enforcementMode string                            // global default: block | warn | off
+	mu              sync.RWMutex
+	store           *store.Store
+	repos           map[string]*store.RepoRecord
+	sessions        map[string]*store.SessionRecord // by session ID
+	sessionKeys     map[string]string               // repoCommonDir + "\x00" + sessionKey -> session ID
+	locks           map[string]*store.LockRecord    // by lock ID
+	tasks           map[string]*store.TaskRecord    // by task ID
+	mutexes         map[string]*MutexLease          // repoCommonDir + "\x00" + name
+	ports           map[string]*PortLease           // repoCommonDir + "\x00" + service
+	commitLocks     map[string]*sync.Mutex          // per-repo commit serializer
+	legacyChecked   map[string]bool                 // per-repo O(1) guard for one-time legacy import
+	enforcementMode string                          // global default: block | warn | off
 	startedAt       int64
 	ignoreMu        sync.RWMutex
-	ignoreCache map[string]ignoreEntry
-	subsMu      sync.Mutex
-	subs        map[chan UpdateEvent]struct{}
+	ignoreCache     map[string]ignoreEntry
+	gitCacheMu      sync.Mutex
+	gitCache        map[string]*gitInspectEntry
+	gitCacheTTL     time.Duration
+	subsMu          sync.Mutex
+	subs            map[chan UpdateEvent]struct{}
 }
 
 // New initializes the in-memory engine and hydrates active state from SQLite.
 func New(st *store.Store) (*Engine, error) {
 	e := &Engine{
-		store:       st,
-		repos:       make(map[string]*store.RepoRecord),
-		sessions:    make(map[string]*store.SessionRecord),
-		sessionKeys: make(map[string]string),
-		locks:       make(map[string]*store.LockRecord),
-		tasks:       make(map[string]*store.TaskRecord),
-		mutexes:     make(map[string]*MutexLease),
-		ports:       make(map[string]*PortLease),
+		store:           st,
+		repos:           make(map[string]*store.RepoRecord),
+		sessions:        make(map[string]*store.SessionRecord),
+		sessionKeys:     make(map[string]string),
+		locks:           make(map[string]*store.LockRecord),
+		tasks:           make(map[string]*store.TaskRecord),
+		mutexes:         make(map[string]*MutexLease),
+		ports:           make(map[string]*PortLease),
 		commitLocks:     make(map[string]*sync.Mutex),
 		legacyChecked:   make(map[string]bool),
 		enforcementMode: "block",
 		startedAt:       time.Now().UnixMilli(),
 		ignoreCache:     make(map[string]ignoreEntry),
-		subs:        make(map[chan UpdateEvent]struct{}),
+		gitCache:        make(map[string]*gitInspectEntry),
+		gitCacheTTL:     15 * time.Second,
+		subs:            make(map[chan UpdateEvent]struct{}),
 	}
 	if err := e.hydrate(); err != nil {
 		return nil, err
@@ -588,6 +603,7 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 				"pattern":  conflict.Pattern,
 			})
 			e.mu.Unlock()
+			e.broadcast("lock_conflict", layout.CommonGitDir)
 			if enforcement == "warn" {
 				return PreHookResponse{Allowed: true, ExitCode: 0, Message: "[KITH WARNING] " + detail, SessionID: sess.ID}
 			}
@@ -1249,6 +1265,7 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 			"files":  res.CommittedFiles,
 		})
 		e.mu.Unlock()
+		e.invalidateGitCache(layout.CommonGitDir)
 		e.broadcast("scoped_commit", layout.CommonGitDir)
 	}
 	return res
