@@ -2,6 +2,7 @@ package engine
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -303,5 +304,53 @@ func TestEnforcementModeAndForceReleaseLock(t *testing.T) {
 	})
 	if !r3.Allowed {
 		t.Fatalf("expected s2 allowed after force-unlock, got %+v", r3)
+	}
+}
+
+func TestTCPPortFreeDetectsIPv6AndWildcardListeners(t *testing.T) {
+	cases := []struct {
+		name    string
+		network string
+		addr    string
+		ipv6    bool
+	}{
+		{name: "ipv4 loopback", network: "tcp4", addr: "127.0.0.1:0"},
+		{name: "ipv4 wildcard", network: "tcp4", addr: "0.0.0.0:0"},
+		{name: "ipv6 loopback", network: "tcp6", addr: "[::1]:0", ipv6: true},
+		{name: "ipv6 wildcard", network: "tcp6", addr: "[::]:0", ipv6: true},
+	}
+
+	eng, _, repoDir := setupEngineAndRepo(t)
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ln, err := net.Listen(tc.network, tc.addr)
+			if err != nil {
+				if tc.ipv6 {
+					t.Skipf("IPv6 listener %s unavailable: %v", tc.addr, err)
+				}
+				t.Fatalf("listen %s %s: %v", tc.network, tc.addr, err)
+			}
+			port := ln.Addr().(*net.TCPAddr).Port
+			if isTCPPortFree(port) {
+				_ = ln.Close()
+				t.Fatalf("isTCPPortFree(%d) = true while %s listener is active", port, tc.addr)
+			}
+			res, err := eng.HandleResource(ResourceRequest{
+				RepoDir:   repoDir,
+				Action:    "acquire_port",
+				Name:      "svc-" + tc.name,
+				SessionID: "sess-port",
+				BasePort:  port,
+			})
+			if err != nil || !res.OK || !res.Acquired {
+				_ = ln.Close()
+				t.Fatalf("acquire_port failed: res=%+v err=%v", res, err)
+			}
+			if res.Port == port {
+				_ = ln.Close()
+				t.Fatalf("acquire_port handed out occupied port %d (%s)", port, tc.addr)
+			}
+			_ = ln.Close()
+		})
 	}
 }

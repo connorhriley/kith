@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/connorhriley/kith/internal/gitops"
@@ -1345,9 +1347,7 @@ func (e *Engine) HandleResource(req ResourceRequest) (ResourceResponse, error) {
 			if used[port] {
 				continue
 			}
-			ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
-			if err == nil {
-				ln.Close()
+			if isTCPPortFree(port) {
 				chosen = port
 				break
 			}
@@ -1386,6 +1386,38 @@ func (e *Engine) HandleResource(req ResourceRequest) (ResourceResponse, error) {
 		}
 		return ResourceResponse{OK: true, Mutexes: mutexes, Ports: ports}, nil
 	}
+}
+
+type tcpProbe struct {
+	network string
+	host    string
+	ipv4    bool
+}
+
+var tcpPortProbes = []tcpProbe{
+	{network: "tcp4", host: "127.0.0.1", ipv4: true},
+	{network: "tcp4", host: "0.0.0.0", ipv4: true},
+	{network: "tcp6", host: "[::1]", ipv4: false},
+	{network: "tcp6", host: "[::]", ipv4: false},
+}
+
+// isTCPPortFree probes both IPv4 and IPv6 loopback and wildcard addresses.
+// On macOS and Linux, binding 127.0.0.1 alone can succeed while a server is
+// already listening on ::, ::1, or 0.0.0.0. IPv6 is skipped only when the
+// address family itself is unavailable on the host.
+func isTCPPortFree(port int) bool {
+	for _, p := range tcpPortProbes {
+		ln, err := net.Listen(p.network, fmt.Sprintf("%s:%d", p.host, port))
+		if err == nil {
+			_ = ln.Close()
+			continue
+		}
+		if !p.ipv4 && (errors.Is(err, syscall.EADDRNOTAVAIL) || errors.Is(err, syscall.EAFNOSUPPORT) || errors.Is(err, syscall.EPROTONOSUPPORT)) {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // RepoStatus is the canonical snapshot returned by status, brief, and live UI subscribers.

@@ -27,6 +27,9 @@ jobs:
       - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
         with:
           go-version-file: go.mod
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
       - name: Vet and test Go core with race detector
         run: go vet ./... && go test -race ./...
       - name: Cross-compile static binaries and check scripts

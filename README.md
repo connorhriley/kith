@@ -122,7 +122,7 @@ Kith supports both **`main` mode** (multiple agents sharing one checkout with ex
 
 ### Boundaries (what Kith is not)
 
-- **Not a process sandbox:** Claims bind cooperating clients using Kith hooks or MCP tools. Native edit-blocking hooks run in Claude Code and Cursor; Codex CLI and other MCP clients coordinate through the 6 MCP tools.
+- **Not a process sandbox:** Claims bind cooperating clients using Kith hooks or MCP tools. Native edit-blocking hooks run in Claude Code and Cursor; Codex CLI and other MCP clients coordinate through the 6 MCP tools. For process and machine safety guardrails alongside Kith, see [claude-bulkhead](https://github.com/dooly6276/claude-bulkhead) ([using with Kith](https://github.com/dooly6276/claude-bulkhead/blob/main/docs/using-with-kith.md)).
 - **Not a model proxy:** Kith never intercepts LLM API traffic or sends repository data off your machine.
 - **Honest integration gates:** Without `--verify`, `kith integrate` still verifies a clean Git merge and protects overlapping dirty files on the target checkout, leaving the target branch untouched on failure.
 
