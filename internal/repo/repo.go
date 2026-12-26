@@ -1,0 +1,333 @@
+package repo
+
+import (
+	"bufio"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+// Layout describes a discovered Git repository or linked worktree.
+type Layout struct {
+	CheckoutRoot     string `json:"checkoutRoot"`
+	GitDir           string `json:"gitDir"`
+	CommonGitDir     string `json:"commonGitDir"`
+	IsLinkedWorktree bool   `json:"isLinkedWorktree"`
+	RepoID           string `json:"repoId"`
+}
+
+// Discover resolves the Git repository containing startDir without spawning git
+// in the common case (walking up for `.git` via os.Lstat in <0.1 ms).
+func Discover(startDir string) (*Layout, error) {
+	if strings.TrimSpace(startDir) == "" {
+		return nil, errors.New("empty start directory")
+	}
+	abs, err := filepath.Abs(startDir)
+	if err != nil {
+		return nil, err
+	}
+	cur := physicalExisting(abs)
+	info, err := os.Stat(cur)
+	if err == nil && !info.IsDir() {
+		cur = filepath.Dir(cur)
+	}
+
+	for {
+		dotGit := filepath.Join(cur, ".git")
+		fi, err := os.Lstat(dotGit)
+		if err == nil {
+			if fi.IsDir() {
+				common := cleanReal(dotGit)
+				root := cleanReal(cur)
+				return &Layout{
+					CheckoutRoot:     root,
+					GitDir:           common,
+					CommonGitDir:     common,
+					IsLinkedWorktree: false,
+					RepoID:           computeRepoID(common, root),
+				}, nil
+			}
+			if fi.Mode().IsRegular() {
+				gitDir, err := parseGitFile(dotGit, cur)
+				if err == nil {
+					common := resolveCommonDir(gitDir)
+					root := cleanReal(cur)
+					return &Layout{
+						CheckoutRoot:     root,
+						GitDir:           gitDir,
+						CommonGitDir:     common,
+						IsLinkedWorktree: gitDir != common,
+						RepoID:           computeRepoID(common, root),
+					}, nil
+				}
+			}
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		cur = parent
+	}
+	return nil, os.ErrNotExist
+}
+
+// DiscoverChildren returns immediate child Git repositories under a workspace parent dir
+// (for example, /Users/user/Briefed containing platform, core, intelligence, etc.).
+func DiscoverChildren(parentDir string) []*Layout {
+	abs, err := filepath.Abs(parentDir)
+	if err != nil {
+		return nil
+	}
+	real := cleanReal(abs)
+	entries, err := os.ReadDir(real)
+	if err != nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []*Layout
+	for _, entry := range entries {
+		if !entry.IsDir() || strings.HasPrefix(entry.Name(), ".") || entry.Name() == "node_modules" {
+			continue
+		}
+		sub := filepath.Join(real, entry.Name())
+		if _, err := os.Lstat(filepath.Join(sub, ".git")); err != nil {
+			continue
+		}
+		layout, err := Discover(sub)
+		if err != nil || seen[layout.CommonGitDir] {
+			continue
+		}
+		seen[layout.CommonGitDir] = true
+		out = append(out, layout)
+	}
+	return out
+}
+
+// NormalizeRelPath converts a raw file path (absolute or relative) to a canonical
+// forward-slash path inside repoRoot. Returns an error if the path escapes repoRoot.
+func NormalizeRelPath(repoRoot, rawPath string) (string, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return "", errors.New("empty path")
+	}
+	root := cleanReal(repoRoot)
+	var candidate string
+	if filepath.IsAbs(trimmed) {
+		candidate = trimmed
+	} else {
+		candidate = filepath.Join(root, trimmed)
+	}
+	resolved := physicalExisting(candidate)
+	rel, err := filepath.Rel(root, resolved)
+	if err != nil {
+		return "", err
+	}
+	rel = filepath.ToSlash(filepath.Clean(rel))
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("path %q is outside repository %q", rawPath, root)
+	}
+	return rel, nil
+}
+
+// ReadHead reads the current HEAD commit SHA and branch name directly from .git/HEAD
+// without spawning git. Returns ("", "", false) if unavailable (e.g. unborn branch).
+func ReadHead(layout *Layout) (sha string, branch string, ok bool) {
+	if layout == nil {
+		return "", "", false
+	}
+	raw, err := os.ReadFile(filepath.Join(layout.GitDir, "HEAD"))
+	if err != nil {
+		return "", "", false
+	}
+	line := strings.TrimSpace(string(raw))
+	if strings.HasPrefix(line, "ref:") {
+		ref := strings.TrimSpace(strings.TrimPrefix(line, "ref:"))
+		if strings.HasPrefix(ref, "refs/heads/") {
+			branch = strings.TrimPrefix(ref, "refs/heads/")
+		}
+		if resolved, found := resolveRef(layout.GitDir, layout.CommonGitDir, ref); found {
+			return resolved, branch, true
+		}
+		return "", branch, false
+	}
+	if len(line) >= 40 && isHex(line) {
+		return line, "", true
+	}
+	return "", "", false
+}
+
+// IsIgnored checks whether relPath is ignored by Git. Fast-paths obvious internal/build dirs
+// before falling back to `git check-ignore`.
+func IsIgnored(repoRoot, relPath string) bool {
+	p := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
+	if p == ".git" || strings.HasPrefix(p, ".git/") || p == ".coord" || strings.HasPrefix(p, ".coord/") {
+		return true
+	}
+	if strings.HasPrefix(p, "node_modules/") || strings.Contains(p, "/node_modules/") {
+		return true
+	}
+	cmd := exec.Command("git", "check-ignore", "-q", "--no-index", "--", p)
+	cmd.Dir = repoRoot
+	err := cmd.Run()
+	return err == nil
+}
+
+func parseGitFile(dotGitFile, checkoutDir string) (string, error) {
+	data, err := os.ReadFile(dotGitFile)
+	if err != nil {
+		return "", err
+	}
+	line := strings.TrimSpace(string(data))
+	if !strings.HasPrefix(line, "gitdir:") {
+		return "", errors.New("invalid .git file")
+	}
+	target := strings.TrimSpace(strings.TrimPrefix(line, "gitdir:"))
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(checkoutDir, target)
+	}
+	return cleanReal(target), nil
+}
+
+func resolveCommonDir(gitDir string) string {
+	data, err := os.ReadFile(filepath.Join(gitDir, "commondir"))
+	if err != nil {
+		return gitDir
+	}
+	rel := strings.TrimSpace(string(data))
+	if rel == "" {
+		return gitDir
+	}
+	if !filepath.IsAbs(rel) {
+		rel = filepath.Join(gitDir, rel)
+	}
+	return cleanReal(rel)
+}
+
+func resolveRef(gitDir, commonDir, ref string) (string, bool) {
+	for _, dir := range []string{gitDir, commonDir} {
+		data, err := os.ReadFile(filepath.Join(dir, filepath.FromSlash(ref)))
+		if err == nil {
+			sha := strings.TrimSpace(string(data))
+			if len(sha) >= 40 && isHex(sha) {
+				return sha, true
+			}
+		}
+	}
+	// Check packed-refs in commonGitDir.
+	f, err := os.Open(filepath.Join(commonDir, "packed-refs"))
+	if err != nil {
+		return "", false
+	}
+	defer f.Close()
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, "^") {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[1] == ref && isHex(fields[0]) {
+			return fields[0], true
+		}
+	}
+	return "", false
+}
+
+func computeRepoID(commonGitDir, checkoutRoot string) string {
+	// Prefer normalized origin remote URL for stable cross-machine repo identity.
+	if remote := readOriginURL(filepath.Join(commonGitDir, "config")); remote != "" {
+		sum := sha256.Sum256([]byte("remote:" + normalizeRemote(remote)))
+		return hex.EncodeToString(sum[:8])
+	}
+	sum := sha256.Sum256([]byte("path:" + checkoutRoot))
+	return hex.EncodeToString(sum[:8])
+}
+
+func readOriginURL(configPath string) string {
+	f, err := os.Open(configPath)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	inOrigin := false
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if strings.HasPrefix(line, "[") {
+			inOrigin = strings.EqualFold(line, `[remote "origin"]`)
+			continue
+		}
+		if inOrigin && strings.HasPrefix(line, "url") {
+			if eq := strings.IndexByte(line, '='); eq >= 0 {
+				return strings.TrimSpace(line[eq+1:])
+			}
+		}
+	}
+	return ""
+}
+
+func normalizeRemote(raw string) string {
+	s := strings.TrimSpace(strings.ToLower(raw))
+	s = strings.TrimSuffix(s, ".git")
+	s = strings.TrimPrefix(s, "https://")
+	s = strings.TrimPrefix(s, "http://")
+	s = strings.TrimPrefix(s, "ssh://")
+	s = strings.TrimPrefix(s, "git@")
+	s = strings.Replace(s, ":", "/", 1)
+	return s
+}
+
+func isHex(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func cleanReal(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(real)
+	}
+	return filepath.Clean(abs)
+}
+
+// physicalExisting resolves symlinks on the deepest existing ancestor of p so paths
+// inside macOS /var -> /private/var canonicalize consistently even before a file exists.
+func physicalExisting(p string) string {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return filepath.Clean(p)
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(real)
+	}
+	var tail []string
+	cur := abs
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return filepath.Clean(abs)
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+		if real, err := filepath.EvalSymlinks(cur); err == nil {
+			parts := append([]string{real}, tail...)
+			return filepath.Clean(filepath.Join(parts...))
+		}
+	}
+}

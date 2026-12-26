@@ -1,22 +1,15 @@
 {
   "name": "kith-coord",
-  "version": "0.3.1",
-  "description": "Local coordination for parallel coding agents at scale: exclusive file claims, worktree adoption, port and command locks, checked integration, repo audit, and native status views.",
+  "version": "0.5.0",
+  "description": "Local coordination for parallel coding agents at scale: single-binary Go daemon, exclusive file claims, isolated worktrees, verified merges, and native macOS menu bar control plane.",
   "type": "module",
   "bin": {
-    "kith": "./dist/cli/index.js",
-    "coord": "./dist/cli/index.js"
-  },
-  "main": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js"
-    }
+    "kith": "./bin/kith-npm.mjs",
+    "coord": "./bin/kith-npm.mjs"
   },
   "files": [
-    "dist",
+    "bin/kith-npm.mjs",
+    "install.sh",
     "server.json",
     "README.md",
     "LICENSE",
@@ -26,25 +19,17 @@
     "CODE_OF_CONDUCT.md",
     "CHANGELOG.md",
     "assets/brand",
-    "assets/demo",
-    "bin/kith-menubar"
+    "assets/demo"
   ],
   "engines": {
-    "node": "^22.13.0 || >=24.0.0"
+    "node": ">=20.0.0"
   },
   "scripts": {
-    "build": "tsup",
-    "dev": "tsup --watch",
-    "test": "tsup && vitest run",
-    "test:watch": "tsup && vitest",
-    "typecheck": "tsc --noEmit",
-    "check": "pnpm typecheck && pnpm test",
-    "prepack": "tsup && node scripts/build-menubar.mjs --if-supported",
-    "test:package": "pnpm build && node scripts/smoke-package.mjs",
-    "demo": "pnpm build && node examples/two-agents.mjs",
-    "test:clients": "pnpm build && node scripts/validate-native-clients.mjs",
-    "protocol:export": "pnpm build && node scripts/export-protocol.mjs",
-    "protocol:check": "node scripts/export-protocol.mjs --check",
+    "build": "go build -ldflags=\"-s -w\" -o bin/kith ./cmd/kith",
+    "test": "go vet ./... && go test -race ./...",
+    "check": "go vet ./... && go test -race ./... && npm --prefix extensions/editor run check && node scripts/check-release-manifest.mjs",
+    "editor:check": "npm --prefix extensions/editor run check",
+    "editor:package": "npm --prefix extensions/editor run package",
     "release:check": "node scripts/check-release-manifest.mjs",
     "build:menubar": "node scripts/build-menubar.mjs",
     "test:menubar": "node scripts/test-menubar.mjs"
@@ -55,26 +40,13 @@
     "claude-code",
     "cursor",
     "codex",
+    "antigravity",
     "ai-agents",
     "multi-agent",
     "git-worktree",
     "coordination"
   ],
   "license": "MIT",
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "picomatch": "^4.0.2",
-    "smol-toml": "^1.9.1",
-    "zod": "^3.24.2"
-  },
-  "devDependencies": {
-    "@types/node": "^22.13.0",
-    "@types/picomatch": "^4.0.0",
-    "tsup": "^8.4.0",
-    "vitest": "^5.1.1",
-    "typescript": "^5.8.2"
-  },
-  "packageManager": "pnpm@10.20.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/connorhriley/kith.git"
@@ -87,12 +59,5 @@
     "access": "public",
     "registry": "https://registry.npmjs.org"
   },
-  "mcpName": "io.github.connorhriley/kith",
-  "pnpm": {
-    "overrides": {
-      "@hono/node-server": "~2.1.8",
-      "fast-uri": "~3.1.9",
-      "hono": "~4.13.18"
-    }
-  }
+  "mcpName": "io.github.connorhriley/kith"
 }

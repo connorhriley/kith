@@ -45,6 +45,47 @@ private final class Capture {
     }
 }
 
+private final class ActiveRadarChildren {
+    static let shared = ActiveRadarChildren()
+    private let lock = NSLock()
+    private var pids = Set<pid_t>()
+
+    func register(_ pid: pid_t) {
+        guard pid > 0 else { return }
+        lock.lock()
+        pids.insert(pid)
+        lock.unlock()
+    }
+
+    func unregister(_ pid: pid_t) {
+        lock.lock()
+        pids.remove(pid)
+        lock.unlock()
+    }
+
+    func terminateAll() {
+        lock.lock()
+        let snapshot = Array(pids)
+        pids.removeAll()
+        lock.unlock()
+        for pid in snapshot {
+            _ = kill(pid, SIGTERM)
+        }
+        if !snapshot.isEmpty {
+            usleep(150_000)
+            for pid in snapshot {
+                if kill(pid, 0) == 0 {
+                    _ = kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+}
+
+func terminateActiveRadarChildren() {
+    ActiveRadarChildren.shared.terminateAll()
+}
+
 /** Drain both pipes while the child runs; bound execution and reject failed/partial scans. */
 func runOutput(executable: String, arguments: [String], timeout: TimeInterval = 12) throws -> Data {
     let process = Process()
@@ -56,6 +97,9 @@ func runOutput(executable: String, arguments: [String], timeout: TimeInterval = 
     let finished = DispatchSemaphore(value: 0)
     process.terminationHandler = { _ in finished.signal() }
     try process.run()
+    let childPid = process.processIdentifier
+    ActiveRadarChildren.shared.register(childPid)
+    defer { ActiveRadarChildren.shared.unregister(childPid) }
     let group = DispatchGroup(), output = Capture(), errors = Capture()
     for (capture, pipe) in [(output, stdout), (errors, stderr)] {
         group.enter()
@@ -64,7 +108,7 @@ func runOutput(executable: String, arguments: [String], timeout: TimeInterval = 
     if finished.wait(timeout: .now() + timeout) == .timedOut {
         process.terminate()
         if finished.wait(timeout: .now() + 1) == .timedOut {
-            kill(process.processIdentifier, SIGKILL)
+            kill(childPid, SIGKILL)
             _ = finished.wait(timeout: .now() + 1)
         }
         _ = group.wait(timeout: .now() + 2)
@@ -139,6 +183,714 @@ func runRadar(executable: String, arguments: [String], timeout: TimeInterval = 1
         throw RadarError.invalid
     }
     return json
+}
+
+func defaultDaemonSocketPath() -> String {
+    if let override = ProcessInfo.processInfo.environment["KITH_SOCKET"], !override.isEmpty {
+        return override
+    }
+    if let stateDir = ProcessInfo.processInfo.environment["KITH_STATE_DIR"], !stateDir.isEmpty {
+        return (stateDir as NSString).appendingPathComponent("kithd.sock")
+    }
+    let home = ProcessInfo.processInfo.environment["KITH_HOME"]
+        ?? ProcessInfo.processInfo.environment["HOME"]
+        ?? FileManager.default.homeDirectoryForCurrentUser.path
+    return (home as NSString).appendingPathComponent(".local/share/kith/kithd.sock")
+}
+
+private func connectUnixSocket(path: String, timeoutSec: Int = 3) -> Int32? {
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    var noSigPipe: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+    if timeoutSec > 0 {
+        var tv = timeval(tv_sec: timeoutSec, tv_usec: 0)
+        _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    }
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(path.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path) - 1
+    guard pathBytes.count <= maxLen else { close(fd); return nil }
+    withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+        for (i, byte) in pathBytes.enumerated() {
+            rawBuf[i] = byte
+        }
+        rawBuf[pathBytes.count] = 0
+    }
+    let addrLen = socklen_t(MemoryLayout.size(ofValue: addr))
+    let rc = withUnsafePointer(to: &addr) { ptr in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+            connect(fd, sockPtr, addrLen)
+        }
+    }
+    guard rc == 0 else { close(fd); return nil }
+    return fd
+}
+
+private func writeAll(fd: Int32, data: Data) -> Bool {
+    return data.withUnsafeBytes { rawBuf in
+        guard let base = rawBuf.baseAddress else { return true }
+        var sent = 0
+        while sent < data.count {
+            let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+            if n <= 0 { return false }
+            sent += n
+        }
+        return true
+    }
+}
+
+private func readLineData(fd: Int32, maxBytes: Int = 4 * 1024 * 1024) -> Data? {
+    var out = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while out.count < maxBytes {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n <= 0 { break }
+        if let nl = buf[0..<n].firstIndex(of: 0x0A) {
+            out.append(contentsOf: buf[0..<nl])
+            return out
+        }
+        out.append(contentsOf: buf[0..<n])
+    }
+    return out.isEmpty ? nil : out
+}
+
+/// Calls kithd over its Unix domain socket directly (<1 ms, zero child processes).
+func fetchDaemonRadarStatus(socketPath: String, directory: String, kithBinary: String) throws -> [String: Any] {
+    func rpcOnce() -> [String: Any]? {
+        guard let fd = connectUnixSocket(path: socketPath, timeoutSec: 3) else { return nil }
+        defer { close(fd) }
+        let reqObj: [String: Any] = ["method": "status.all", "params": ["focusDir": directory]]
+        guard var payload = try? JSONSerialization.data(withJSONObject: reqObj) else { return nil }
+        payload.append(0x0A)
+        guard writeAll(fd: fd, data: payload),
+              let line = readLineData(fd: fd),
+              let resp = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+              resp["ok"] as? Bool == true,
+              let result = resp["result"] as? [String: Any] else { return nil }
+        return adaptDaemonWorkspaceStatus(result, focusDir: directory)
+    }
+
+    if let direct = rpcOnce() {
+        return direct
+    }
+    // Auto-start daemon once via Go binary if not yet listening, then retry socket RPC.
+    if !kithBinary.isEmpty {
+        _ = try? runOutput(executable: kithBinary, arguments: ["doctor", "--json"], timeout: 6)
+        if let retried = rpcOnce() {
+            return retried
+        }
+    }
+    throw RadarError.commandFailed("Kith daemon is not reachable at \(socketPath).")
+}
+
+/// Adapts the Go daemon WorkspaceStatus JSON into the Radar presentation payload shape.
+func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [String: Any] {
+    let rawRepos = ws["repos"] as? [[String: Any]] ?? []
+    let canonicalFocus = radarCanonicalPath(focusDir)
+    var repoPaths: [String] = []
+    var worktrees: [[String: Any]] = []
+    var repoSummaries: [[String: Any]] = []
+    var working: [[String: Any]] = []
+    var queued: [[String: Any]] = []
+    var using: [[String: Any]] = []
+    var attention: [[String: Any]] = []
+    var collisions: [[String: Any]] = []
+    var recentEdits: [[String: Any]] = []
+    var handoffs: [[String: Any]] = []
+    var sessionKeys: [String] = []
+    var totalSessions = 0
+    var totalLocks = 0
+    var totalDirty = 0
+    var primaryBranch = ""
+    var primaryMode = "main"
+
+    for repo in rawRepos {
+        let root = repo["checkoutRoot"] as? String ?? ""
+        if !root.isEmpty { repoPaths.append(root) }
+        let repoLabel = URL(fileURLWithPath: root).lastPathComponent
+        let branch = repo["branch"] as? String ?? ""
+        let mode = repo["workflowMode"] as? String ?? "main"
+        if radarCanonicalPath(root) == canonicalFocus || primaryBranch.isEmpty {
+            if !branch.isEmpty { primaryBranch = branch }
+            primaryMode = mode
+        }
+
+        let sessions = repo["sessions"] as? [[String: Any]] ?? []
+        let locks = repo["locks"] as? [[String: Any]] ?? []
+        let tasks = repo["tasks"] as? [[String: Any]] ?? []
+        let repoHandoffs = repo["handoffs"] as? [[String: Any]] ?? []
+        let integrations = repo["integrations"] as? [[String: Any]] ?? []
+        let mutexes = repo["mutexes"] as? [[String: Any]] ?? []
+        let ports = repo["ports"] as? [[String: Any]] ?? []
+        let managedWTs = repo["worktrees"] as? [[String: Any]] ?? []
+        let dirtyCount = repo["dirtyCount"] as? Int ?? 0
+        let dirtyFiles = repo["dirtyFiles"] as? [[String: Any]] ?? []
+        let overlaps = repo["overlaps"] as? [[String: Any]] ?? []
+        totalLocks += locks.count
+        totalDirty += dirtyCount
+
+        for ov in overlaps {
+            if let fp = ov["filePath"] as? String, let ovRepos = ov["repos"] as? [String] {
+                collisions.append([
+                    "filePath": fp,
+                    "repos": ovRepos,
+                    "severity": "collision"
+                ])
+            }
+        }
+
+        for df in dirtyFiles.prefix(8) {
+            if let p = df["path"] as? String {
+                recentEdits.append([
+                    "key": "\(root)/\(p)",
+                    "repo": root,
+                    "path": p,
+                    "status": df["status"] as? String ?? "M",
+                    "ageSec": 0
+                ])
+            }
+        }
+
+        for ho in repoHandoffs.prefix(4) {
+            var enriched = ho
+            enriched["repoName"] = repoLabel
+            enriched["repoRoot"] = root
+            if let details = ho["details"] as? [String: Any],
+               let c = details["client"] as? String, !c.isEmpty {
+                enriched["client"] = c
+            } else if let sid = ho["sessionId"] as? String {
+                enriched["client"] = inferClientFromIdentifier(sid)
+            }
+            handoffs.append(enriched)
+        }
+
+        for integ in integrations where (integ["status"] as? String) == "failed" {
+            let src = integ["sourceBranch"] as? String ?? "branch"
+            let diag = integ["diagnostics"] as? String ?? "Integration failed"
+            attention.append([
+                "message": "Integration failed (\(repoLabel): \(src))",
+                "nextStep": diag,
+                "checkout": root
+            ])
+        }
+
+        for mtx in mutexes {
+            using.append([
+                "agentId": mtx["ownerSessionId"] as? String ?? "agent",
+                "resource": "mutex:\(mtx["name"] as? String ?? "lock")",
+                "detail": repoLabel
+            ])
+        }
+        for port in ports {
+            using.append([
+                "agentId": port["ownerSessionId"] as? String ?? "agent",
+                "resource": "port:\(port["port"] as? Int ?? 0)",
+                "detail": port["serviceName"] as? String ?? repoLabel
+            ])
+        }
+
+        var locksBySession: [String: [String]] = [:]
+        var lockRecordsBySession: [String: [[String: Any]]] = [:]
+        var sessionClientById: [String: String] = [:]
+        for sess in sessions {
+            let sid = sess["id"] as? String ?? ""
+            let rawC = sess["client"] as? String ?? ""
+            if !sid.isEmpty {
+                sessionClientById[sid] = rawC.isEmpty ? inferClientFromIdentifier(sid) : rawC
+            }
+        }
+        var repoLockRecords: [[String: Any]] = []
+        for lock in locks {
+            if let owner = lock["ownerSessionId"] as? String, let pat = lock["pattern"] as? String {
+                locksBySession[owner, default: []].append(pat)
+                var lr: [String: Any] = [:]
+                lr["id"] = lock["id"] as? String ?? ""
+                lr["pattern"] = pat
+                lr["ownerSessionId"] = owner
+                lr["ownerClient"] = sessionClientById[owner] ?? inferClientFromIdentifier(owner)
+                lr["reason"] = lock["reason"] as? String ?? ""
+                lockRecordsBySession[owner, default: []].append(lr)
+                repoLockRecords.append(lr)
+            }
+        }
+        var taskBySession: [String: String] = [:]
+        for task in tasks {
+            let status = task["status"] as? String ?? ""
+            let title = task["title"] as? String ?? "Task"
+            if status == "active", let owner = task["ownerSessionId"] as? String, !owner.isEmpty {
+                taskBySession[owner] = title
+            } else if status == "queued" {
+                queued.append(["title": title, "id": task["id"] as? String ?? ""])
+            }
+        }
+
+        var agentIds: [String] = []
+        var sessionClients: [String] = []
+        var repoLockedFiles: [String] = []
+        for lock in locks {
+            if let pat = lock["pattern"] as? String, !pat.isEmpty {
+                repoLockedFiles.append(pat)
+            }
+        }
+        for sess in sessions {
+            let id = sess["id"] as? String ?? "agent"
+            let rawClient = sess["client"] as? String ?? ""
+            let client = rawClient.isEmpty ? inferClientFromIdentifier(id) : rawClient
+            let wtPath = (sess["worktreePath"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? root
+            let lockedForSess = locksBySession[id] ?? []
+            let recentForSess = sess["recentFiles"] as? [String] ?? []
+            let scopes = lockedForSess.isEmpty ? recentForSess : lockedForSess
+            let firstFile = scopes.first.map { URL(fileURLWithPath: $0).lastPathComponent }
+            let taskTitle = taskBySession[id]
+            let title = taskTitle ?? (firstFile.map { "Editing \($0)" } ?? "Active in \(repoLabel)")
+            let lastSeenAt = (sess["lastSeenAt"] as? NSNumber)?.int64Value ?? 0
+            agentIds.append(id)
+            sessionClients.append(client)
+            sessionKeys.append(id)
+            totalSessions += 1
+            let sessBranch: String = {
+                if let sb = sess["branch"] as? String, !sb.isEmpty { return sb }
+                return branch.isEmpty ? "HEAD" : branch
+            }()
+            var workingEntry: [String: Any] = [:]
+            workingEntry["agentId"] = id
+            workingEntry["client"] = client
+            workingEntry["pid"] = (sess["pid"] as? NSNumber)?.intValue ?? 0
+            workingEntry["title"] = title
+            workingEntry["taskTitle"] = taskTitle ?? ""
+            workingEntry["checkout"] = wtPath
+            workingEntry["repoRoot"] = root
+            workingEntry["repoName"] = repoLabel
+            workingEntry["branch"] = sessBranch
+            workingEntry["scopes"] = scopes
+            workingEntry["lockedFiles"] = lockedForSess
+            workingEntry["lockRecords"] = lockRecordsBySession[id] ?? []
+            workingEntry["recentFiles"] = recentForSess
+            workingEntry["claimCount"] = lockedForSess.count
+            workingEntry["lastSeenAt"] = lastSeenAt
+            working.append(workingEntry)
+        }
+
+        var repoHandoffList: [[String: Any]] = []
+        for ho in repoHandoffs.prefix(6) {
+            var enriched = ho
+            enriched["repoName"] = repoLabel
+            enriched["repoRoot"] = root
+            if let details = ho["details"] as? [String: Any],
+               let c = details["client"] as? String, !c.isEmpty {
+                enriched["client"] = c
+            } else if let sid = ho["sessionId"] as? String {
+                enriched["client"] = inferClientFromIdentifier(sid)
+            }
+            repoHandoffList.append(enriched)
+        }
+
+        var summaryEntry: [String: Any] = [:]
+        summaryEntry["name"] = repoLabel
+        summaryEntry["path"] = root
+        summaryEntry["branch"] = branch.isEmpty ? "HEAD" : branch
+        summaryEntry["workflowMode"] = mode
+        summaryEntry["sessionsCount"] = sessions.count
+        summaryEntry["sessionClients"] = sessionClients
+        summaryEntry["locksCount"] = locks.count
+        summaryEntry["lockedFiles"] = repoLockedFiles
+        summaryEntry["lockRecords"] = repoLockRecords
+        summaryEntry["dirtyCount"] = dirtyCount
+        summaryEntry["dirtyFiles"] = dirtyFiles
+        summaryEntry["overlapCount"] = overlaps.count
+        summaryEntry["worktreeCount"] = managedWTs.count
+        summaryEntry["managedWorktrees"] = managedWTs
+        summaryEntry["handoffs"] = repoHandoffList
+        repoSummaries.append(summaryEntry)
+
+        worktrees.append([
+            "path": root,
+            "label": "\(repoLabel) · \(branch.isEmpty ? "primary" : branch)",
+            "activity": sessions.isEmpty ? "unregistered" : "active",
+            "agentIds": agentIds,
+            "detail": sessions.isEmpty ? "Daemon watching; no active sessions." : "\(sessions.count) active session(s).",
+            "dirtyFiles": dirtyCount,
+            "sharedDirtyPaths": overlaps.count
+        ])
+        for wt in managedWTs {
+            if let wtPath = wt["path"] as? String, !wtPath.isEmpty, wtPath != root {
+                let wtBranch = wt["branch"] as? String ?? "worktree"
+                worktrees.append([
+                    "path": wtPath,
+                    "label": "\(repoLabel) · \(wtBranch)",
+                    "activity": "retained",
+                    "agentIds": (wt["sessionId"] as? String).map { [$0] } ?? [],
+                    "detail": "Isolated worktree (\(wt["provenance"] as? String ?? "created"))",
+                    "dirtyFiles": 0,
+                    "sharedDirtyPaths": 0
+                ])
+            }
+        }
+    }
+
+    handoffs.sort { (($0["createdAt"] as? NSNumber)?.int64Value ?? 0) > (($1["createdAt"] as? NSNumber)?.int64Value ?? 0) }
+
+    var coordination: [String: Any] = [:]
+    coordination["available"] = true
+    coordination["sessions"] = totalSessions
+    coordination["locksCount"] = totalLocks
+    coordination["dirtyCount"] = totalDirty
+    coordination["branch"] = primaryBranch
+    coordination["workflowMode"] = primaryMode
+    coordination["enforcementMode"] = ws["enforcementMode"] as? String ?? "block"
+    coordination["daemon"] = ws["daemon"] as? [String: Any] ?? [:]
+    coordination["knownWorkspaces"] = ws["knownWorkspaces"] as? [String] ?? []
+    coordination["recentEvents"] = ws["recentEvents"] as? [[String: Any]] ?? []
+    coordination["reposCount"] = repoPaths.count
+    coordination["repoSummaries"] = repoSummaries
+    coordination["sessionKeys"] = sessionKeys
+    coordination["working"] = working
+    coordination["queued"] = queued
+    coordination["waiting"] = [[String: Any]]()
+    coordination["using"] = using
+    coordination["attention"] = attention
+    coordination["handoffs"] = Array(handoffs.prefix(10))
+    return [
+        "complete": true,
+        "ownershipComplete": true,
+        "errors": [[String: Any]](),
+        "repos": repoPaths,
+        "worktrees": worktrees,
+        "coordination": coordination,
+        "linkedContracts": [[String: Any]](),
+        "contractWarnings": [String](),
+        "collisions": collisions,
+        "recentEdits": recentEdits
+    ]
+}
+
+/// Releases a session and its locks directly via kithd.sock (<1 ms).
+func clearDaemonSession(socketPath: String, repoDir: String, sessionId: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "session.clear", params: ["repoDir": repoDir, "target": sessionId])
+}
+
+/// Switches a repository's workflow mode ("main" or "worktrees") directly via kithd.sock (<1 ms).
+func setDaemonWorkflowMode(socketPath: String, repoDir: String, mode: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "mode.set", params: ["repoDir": repoDir, "mode": mode])
+}
+
+/// Runs state compaction / GC silently via kithd.sock (<5 ms, no Terminal window required).
+func runDaemonGC(socketPath: String, repoDir: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "gc", params: ["repoDir": repoDir, "staleDays": 30])
+}
+
+/// Updates global hook enforcement ("block", "warn", or "off") live via kithd.sock (<1 ms).
+func setDaemonEnforcement(socketPath: String, mode: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "config.set", params: ["enforcement": mode])
+}
+
+/// Force-releases a single lock by ID via kithd.sock (<1 ms) without terminating the session.
+func forceReleaseDaemonLock(socketPath: String, repoDir: String, lockId: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "lock.release", params: ["repoDir": repoDir, "lockId": lockId])
+}
+
+/// Releases all locks owned by a session via kithd.sock (<1 ms) while keeping the session alive.
+func releaseAllSessionLocks(socketPath: String, repoDir: String, sessionId: String) {
+    _ = callDaemonRPC(socketPath: socketPath, method: "claim", params: ["repoDir": repoDir, "sessionId": sessionId, "release": true])
+}
+
+/// Writes a manual handoff note into kithd via kithd.sock (<1 ms).
+func writeDaemonHandoff(socketPath: String, repoDir: String, kind: String, summary: String) -> Bool {
+    let resp = callDaemonRPC(socketPath: socketPath, method: "handoff.write", params: [
+        "repoDir": repoDir,
+        "sessionId": "user-menubar",
+        "kind": kind,
+        "summary": summary
+    ])
+    return resp?["ok"] as? Bool == true
+}
+
+/// Creates a new Kith-isolated worktree with .env carryover via kithd.sock; returns its checkout path on success.
+func createDaemonWorktree(socketPath: String, repoDir: String) -> (path: String?, error: String?) {
+    guard let resp = callDaemonRPC(socketPath: socketPath, method: "worktree.create", params: ["repoDir": repoDir], timeoutSec: 15) else {
+        return (nil, "Daemon unreachable.")
+    }
+    if resp["ok"] as? Bool == true, let result = resp["result"] as? [String: Any], let p = result["path"] as? String {
+        return (p, nil)
+    }
+    return (nil, resp["error"] as? String ?? "Failed to create worktree.")
+}
+
+/// Safely removes a Kith-managed worktree via kithd.sock (refuses dirty/active worktrees).
+func removeDaemonWorktree(socketPath: String, repoDir: String, path: String) -> String? {
+    guard let resp = callDaemonRPC(socketPath: socketPath, method: "worktree.remove", params: ["repoDir": repoDir, "path": path, "force": false], timeoutSec: 15) else {
+        return "Daemon unreachable."
+    }
+    if resp["ok"] as? Bool == true { return nil }
+    return resp["error"] as? String ?? "Could not remove worktree."
+}
+
+/// Integrates a worktree branch into primary checkout via staged merge queue over kithd.sock.
+func integrateDaemonBranch(socketPath: String, repoDir: String, sourceBranch: String) -> (ok: Bool, detail: String) {
+    guard let resp = callDaemonRPC(socketPath: socketPath, method: "integrate", params: ["repoDir": repoDir, "sourceBranch": sourceBranch], timeoutSec: 60) else {
+        return (false, "Daemon unreachable.")
+    }
+    if resp["ok"] as? Bool == true, let res = resp["result"] as? [String: Any] {
+        let merged = res["ok"] as? Bool == true
+        let diag = res["diagnostics"] as? String ?? ""
+        let commit = res["resultCommit"] as? String ?? ""
+        if merged {
+            return (true, commit.isEmpty ? "Merged \(sourceBranch)." : "Merged \(sourceBranch) (\(String(commit.prefix(8)))).")
+        }
+        return (false, diag.isEmpty ? "Integration failed for \(sourceBranch)." : diag)
+    }
+    return (false, resp["error"] as? String ?? "Integration failed.")
+}
+
+private func callDaemonRPC(socketPath: String, method: String, params: [String: Any], timeoutSec: Int = 3) -> [String: Any]? {
+    guard let fd = connectUnixSocket(path: socketPath, timeoutSec: timeoutSec) else { return nil }
+    defer { close(fd) }
+    let reqObj: [String: Any] = ["method": method, "params": params]
+    guard var payload = try? JSONSerialization.data(withJSONObject: reqObj) else { return nil }
+    payload.append(0x0A)
+    guard writeAll(fd: fd, data: payload),
+          let line = readLineData(fd: fd),
+          let resp = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return nil }
+    return resp
+}
+
+struct ClientIntegrationStatus {
+    let brandKey: String
+    let name: String
+    let connected: Bool
+    let detail: String
+}
+
+/// Zero-subprocess read-only check of installed client hook & MCP configs on disk.
+func inspectClientIntegrations() -> [ClientIntegrationStatus] {
+    let fm = FileManager.default
+    let home = fm.homeDirectoryForCurrentUser.path
+    func fileContains(_ rel: String, _ needle: String) -> Bool {
+        let p = (home as NSString).appendingPathComponent(rel)
+        guard let data = fm.contents(atPath: p), let text = String(data: data, encoding: .utf8) else { return false }
+        return text.contains(needle)
+    }
+    let claudeHooks = fileContains(".claude/settings.json", "kith")
+    let claudeMCP = fileContains(".claude.json", "\"kith\"")
+    let cursorHooks = fileContains(".cursor/hooks.json", "kith")
+    let cursorMCP = fileContains(".cursor/mcp.json", "\"kith\"")
+    let agyMCP = fileContains(".gemini/config/mcp_config.json", "\"kith\"")
+    let codexMCP = fileContains(".codex/config.toml", "kith")
+    let daemonPlist = fm.fileExists(atPath: (home as NSString).appendingPathComponent("Library/LaunchAgents/dev.kith.daemon.plist"))
+    let radarPlist = fm.fileExists(atPath: (home as NSString).appendingPathComponent("Library/LaunchAgents/dev.kith.radar.plist"))
+
+    return [
+        ClientIntegrationStatus(
+            brandKey: "claude",
+            name: "Claude Code",
+            connected: claudeHooks || claudeMCP,
+            detail: claudeHooks && claudeMCP ? "Hooks + MCP" : (claudeHooks ? "Hooks only" : (claudeMCP ? "MCP only" : "Not configured"))
+        ),
+        ClientIntegrationStatus(
+            brandKey: "cursor",
+            name: "Cursor",
+            connected: cursorHooks || cursorMCP,
+            detail: cursorHooks && cursorMCP ? "Hooks + MCP" : (cursorHooks ? "Hooks only" : (cursorMCP ? "MCP only" : "Not configured"))
+        ),
+        ClientIntegrationStatus(
+            brandKey: "antigravity",
+            name: "Antigravity",
+            connected: agyMCP,
+            detail: agyMCP ? "MCP" : "Not configured"
+        ),
+        ClientIntegrationStatus(
+            brandKey: "codex",
+            name: "Codex",
+            connected: codexMCP,
+            detail: codexMCP ? "MCP" : "Not configured"
+        ),
+        ClientIntegrationStatus(
+            brandKey: "terminal",
+            name: "LaunchAgent Autostart",
+            connected: daemonPlist && radarPlist,
+            detail: daemonPlist && radarPlist ? "Active" : "Not installed"
+        )
+    ]
+}
+
+func formatCompactBytes(_ bytes: Int64) -> String {
+    if bytes <= 0 { return "0 KB" }
+    if bytes < 1024 * 1024 { return "\(max(1, bytes / 1024)) KB" }
+    return String(format: "%.1f MB", Double(bytes) / (1024.0 * 1024.0))
+}
+
+func formatActivityEvent(_ ev: [String: Any]) -> (title: String, subtitle: String, symbol: String) {
+    let kind = ev["eventType"] as? String ?? "event"
+    let repoName = ev["repoName"] as? String ?? ""
+    let payload = ev["payload"] as? [String: Any] ?? [:]
+    let ts = (ev["timestamp"] as? NSNumber)?.int64Value ?? 0
+    let age = radarRelativeTime(epochMs: ts)
+
+    let (label, sym, detail): (String, String, String) = {
+        switch kind {
+        case "lock_conflict":
+            let fp = payload["filePath"] as? String ?? "file"
+            return ("Conflict blocked", "exclamationmark.triangle", URL(fileURLWithPath: fp).lastPathComponent)
+        case "lock_released":
+            let pat = payload["pattern"] as? String ?? "file"
+            return ("Lock released", "lock.open", URL(fileURLWithPath: pat).lastPathComponent)
+        case "session_joined":
+            let c = radarAgentDisplayName(ev["sessionId"] as? String ?? "", client: payload["client"] as? String)
+            return ("\(c) joined", "person.badge.plus", "")
+        case "session_completed", "session_cleared", "session_dead":
+            let c = radarAgentDisplayName(ev["sessionId"] as? String ?? "", client: payload["client"] as? String)
+            let verb = kind == "session_cleared" ? "released" : (kind == "session_dead" ? "exited" : "finished")
+            return ("\(c) \(verb)", "person.badge.minus", "")
+        case "handoff_written":
+            let sum = (payload["summary"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
+            return ("Handoff saved", "note.text", String(sum.prefix(40)))
+        case "worktree_created":
+            let br = payload["branch"] as? String ?? "worktree"
+            return ("Worktree created", "arrow.triangle.branch", br)
+        case "integration_succeeded":
+            let br = payload["sourceBranch"] as? String ?? "branch"
+            return ("Branch merged", "checkmark.circle", br)
+        case "integration_failed":
+            let br = payload["sourceBranch"] as? String ?? "branch"
+            return ("Merge failed", "xmark.circle", br)
+        case "commit":
+            let msg = payload["message"] as? String ?? ""
+            return ("Scoped commit", "checkmark.seal", String(msg.prefix(38)))
+        default:
+            return (kind.replacingOccurrences(of: "_", with: " ").capitalized, "clock", "")
+        }
+    }()
+
+    let title = repoName.isEmpty ? label : "\(label) · \(repoName)"
+    let subParts = [detail, age].filter { !$0.isEmpty }
+    return (title, subParts.joined(separator: " · "), sym)
+}
+
+/// Formats a crisp markdown coordination brief suitable for pasting into any AI session.
+func formatWorkspaceBriefMarkdown(watchDir: String, coordination: [String: Any]) -> String {
+    let wsName = URL(fileURLWithPath: watchDir).lastPathComponent
+    var lines: [String] = ["# Kith Brief: \(wsName)"]
+    let working = coordination["working"] as? [[String: Any]] ?? []
+    let repos = coordination["repoSummaries"] as? [[String: Any]] ?? []
+    let handoffs = coordination["handoffs"] as? [[String: Any]] ?? []
+
+    if !working.isEmpty {
+        lines.append("\n## Active Agents (\(working.count))")
+        for row in working {
+            let client = radarAgentDisplayName(row["agentId"] as? String ?? "agent", client: row["client"] as? String)
+            let repo = row["repoName"] as? String ?? ""
+            let locks = row["lockedFiles"] as? [String] ?? []
+            let task = row["taskTitle"] as? String ?? ""
+            var desc = "- **\(client)**" + (repo.isEmpty ? "" : " (`\(repo)`)")
+            if !task.isEmpty { desc += ": \(task)" }
+            if !locks.isEmpty {
+                let sample = locks.prefix(4).joined(separator: ", ")
+                desc += " (\(locks.count) lock(s): \(sample)\(locks.count > 4 ? ", ..." : ""))"
+            }
+            lines.append(desc)
+        }
+    }
+
+    if !repos.isEmpty {
+        lines.append("\n## Repositories (\(repos.count))")
+        for r in repos {
+            let name = r["name"] as? String ?? "repo"
+            let branch = r["branch"] as? String ?? "main"
+            let mode = r["workflowMode"] as? String ?? "main"
+            let dirty = r["dirtyCount"] as? Int ?? 0
+            let locks = r["locksCount"] as? Int ?? 0
+            lines.append("- `\(name)` (`\(branch)`, mode: `\(mode)`): \(dirty) changed, \(locks) locked")
+        }
+    }
+
+    if !handoffs.isEmpty {
+        lines.append("\n## Recent Handoffs")
+        for ho in handoffs.prefix(5) {
+            let repo = ho["repoName"] as? String ?? ""
+            let kind = ho["kind"] as? String ?? "note"
+            let summary = (ho["summary"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
+            lines.append("- [\(repo.isEmpty ? kind : "\(repo) · \(kind)")] \(summary)")
+        }
+    }
+    return lines.joined(separator: "\n")
+}
+
+/// Blocks on a background thread subscribed to kithd push updates (0% idle CPU).
+final class DaemonSubscriber {
+    private let socketPath: String
+    private let onUpdate: () -> Void
+    private let lock = NSLock()
+    private var stopped = false
+    private var activeFd: Int32 = -1
+
+    init(socketPath: String, onUpdate: @escaping () -> Void) {
+        self.socketPath = socketPath
+        self.onUpdate = onUpdate
+    }
+
+    func start() {
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            self?.runLoop()
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        let fd = activeFd
+        activeFd = -1
+        lock.unlock()
+        if fd >= 0 {
+            _ = shutdown(fd, SHUT_RDWR)
+            close(fd)
+        }
+    }
+
+    private func isStopped() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    private func runLoop() {
+        while !isStopped() {
+            guard let fd = connectUnixSocket(path: socketPath, timeoutSec: 0) else {
+                Thread.sleep(forTimeInterval: 1.5)
+                continue
+            }
+            lock.lock()
+            if stopped {
+                lock.unlock()
+                close(fd)
+                return
+            }
+            activeFd = fd
+            lock.unlock()
+
+            let subMsg = Data("{\"method\":\"subscribe\"}\n".utf8)
+            if writeAll(fd: fd, data: subMsg) {
+                var buf = [UInt8](repeating: 0, count: 1024)
+                while !isStopped() {
+                    let n = Darwin.read(fd, &buf, buf.count)
+                    if n <= 0 { break }
+                    if buf[0..<n].contains(0x0A) {
+                        onUpdate()
+                    }
+                }
+            }
+
+            lock.lock()
+            if activeFd == fd { activeFd = -1 }
+            lock.unlock()
+            close(fd)
+            if !isStopped() {
+                Thread.sleep(forTimeInterval: 1.0)
+            }
+        }
+    }
 }
 
 // Shared with the native presentation checks; counts describe paths, never urgency.
@@ -222,27 +974,64 @@ func radarCanonicalPath(_ raw: String) -> String {
     return URL(fileURLWithPath: raw).standardized.path
 }
 
+func inferClientFromIdentifier(_ raw: String) -> String {
+    let lower = raw.lowercased()
+    if lower.contains("claude") { return "claude" }
+    if lower.contains("antigravity") || lower.contains("agy") { return "antigravity" }
+    if lower.contains("gemini") { return "gemini" }
+    if lower.contains("cursor") { return "cursor" }
+    if lower.contains("codex") || lower.contains("openai") || lower.contains("chatgpt") { return "codex" }
+    if lower.contains("devin") { return "devin" }
+    if lower.contains("opencode") { return "opencode" }
+    if lower.contains("vscode") || lower.contains("copilot") { return "vscode" }
+    if lower.contains("grok") { return "grok" }
+    return "cli"
+}
+
+func radarRelativeTime(epochMs: Int64, now: Date = Date()) -> String {
+    guard epochMs > 0 else { return "" }
+    let elapsed = max(0, Int(now.timeIntervalSince1970 - Double(epochMs) / 1000.0))
+    if elapsed < 10 { return "just now" }
+    if elapsed < 60 { return "\(elapsed)s ago" }
+    let mins = elapsed / 60
+    if mins < 60 { return "\(mins)m ago" }
+    let hours = mins / 60
+    if hours < 24 { return "\(hours)h ago" }
+    let days = hours / 24
+    if days < 14 { return "\(days)d ago" }
+    return "\(days / 7)w ago"
+}
+
 func radarAgentDisplayName(_ agentId: String, client: String? = nil) -> String {
     func normalizeClient(_ raw: String) -> String {
         let lower = raw.lowercased()
         if lower.contains("claude") { return "Claude" }
-        if lower.contains("codex") { return "Codex" }
-        if lower.contains("cursor") { return "Cursor" }
-        if lower.contains("opencode") { return "OpenCode" }
+        if lower.contains("antigravity") || lower.contains("agy") { return "Antigravity" }
         if lower.contains("gemini") { return "Gemini" }
+        if lower.contains("cursor") { return "Cursor" }
+        if lower.contains("codex") || lower.contains("openai") || lower.contains("chatgpt") { return "Codex" }
+        if lower.contains("devin") { return "Devin" }
+        if lower.contains("opencode") { return "OpenCode" }
+        if lower.contains("vscode") { return "VS Code" }
+        if lower.contains("grok") { return "Grok" }
         if lower == "cli" { return "CLI" }
+        if lower == "mcp" { return "MCP" }
         return raw.prefix(1).uppercased() + raw.dropFirst()
     }
+    if let client = client, !client.isEmpty, client != "unknown", client != "auto" {
+        return normalizeClient(client)
+    }
     if agentId.lowercased().hasPrefix("auto-") {
-        if let client = client, !client.isEmpty, client != "unknown", client != "auto" {
-            return normalizeClient(client)
-        }
         let parts = agentId.split(separator: "-")
         if parts.count >= 3 {
             let middle = parts[1..<(parts.count - 1)].joined(separator: "-")
             if !middle.isEmpty { return normalizeClient(middle) }
         }
         return "Agent"
+    }
+    let inferred = inferClientFromIdentifier(agentId)
+    if inferred != "cli" {
+        return normalizeClient(inferred)
     }
     return agentId.isEmpty ? "Agent" : agentId
 }

@@ -2,7 +2,7 @@
   "name": "kith",
   "displayName": "Kith",
   "description": "Live coordination sidebar, explorer ownership badges, diagnostics, and native MCP setup for parallel coding agents in VS Code and Cursor.",
-  "version": "0.3.1",
+  "version": "0.5.0",
   "publisher": "kith-coord",
   "license": "MIT",
   "icon": "icon.png",
@@ -41,7 +41,7 @@
   "capabilities": {
     "untrustedWorkspaces": {
       "supported": false,
-      "description": "Kith runs local Git and Node processes only in trusted workspaces."
+      "description": "Kith runs local Git and Kith daemon commands only in trusted workspaces."
     },
     "virtualWorkspaces": {
       "supported": false,
@@ -151,11 +151,17 @@
     "configuration": {
       "title": "Kith",
       "properties": {
+        "kith.binaryPath": {
+          "type": "string",
+          "default": "",
+          "scope": "machine",
+          "description": "Optional absolute path to the Kith Go binary. Otherwise auto-detected from ~/.local/share/kith/bin/kith, Homebrew, or PATH."
+        },
         "kith.nodePath": {
           "type": "string",
           "default": "",
           "scope": "machine",
-          "description": "Optional absolute path to Node.js 22.13+ (22.x) or 24+. Kith otherwise detects Node on this machine."
+          "description": "Deprecated alias for kith.binaryPath."
         },
         "kith.mcp.enabled": {
           "type": "boolean",

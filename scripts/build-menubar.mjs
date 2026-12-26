@@ -11,8 +11,13 @@ if (process.platform !== 'darwin') {
 const root = fileURLToPath(new URL('..', import.meta.url));
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-menubar-build-'));
 try {
+  const swiftSources = [
+    path.join(root, 'src/menubar/RadarProcess.swift'),
+    path.join(root, 'src/menubar/ClientIcons.swift'),
+    path.join(root, 'src/menubar/main.swift'),
+  ];
   for (const arch of ['arm64', 'x86_64']) execFileSync('xcrun', ['swiftc', '-O', '-target', `${arch}-apple-macosx12.0`, '-module-cache-path', path.join(temp, 'cache'),
-    path.join(root, 'src/menubar/RadarProcess.swift'), path.join(root, 'src/menubar/main.swift'), '-o', path.join(temp, arch)], { stdio: 'inherit' });
+    ...swiftSources, '-o', path.join(temp, arch)], { stdio: 'inherit' });
   execFileSync('xcrun', ['lipo', '-create', path.join(temp, 'arm64'), path.join(temp, 'x86_64'), '-output', path.join(temp, 'kith-menubar')], { stdio: 'inherit' });
   execFileSync('codesign', ['--force', '--sign', '-', path.join(temp, 'kith-menubar')], { stdio: 'inherit' });
   fs.mkdirSync(path.join(root, 'bin'), { recursive: true });

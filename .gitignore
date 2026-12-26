@@ -12,5 +12,6 @@ extensions/editor/server/
 extensions/editor/THIRD_PARTY_NOTICES.md
 extensions/editor/.vscode-test/
 
-# Built by scripts/build-menubar.mjs (prepack / build:menubar); never commit the binary.
+# Built by scripts/build-menubar.mjs and `go build`; never commit compiled binaries.
 bin/kith-menubar
+bin/kith

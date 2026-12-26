@@ -3,185 +3,160 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/connorhriley/kith/releases"><img src="https://img.shields.io/github/v/release/connorhriley/kith" alt="GitHub release"></a>
   <a href="https://www.npmjs.com/package/kith-coord"><img src="https://img.shields.io/npm/v/kith-coord" alt="npm version"></a>
-  <a href="https://www.npmjs.com/package/kith-coord"><img src="https://img.shields.io/npm/dm/kith-coord" alt="npm downloads"></a>
   <a href="https://github.com/connorhriley/kith/actions/workflows/ci.yml"><img src="https://github.com/connorhriley/kith/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/connorhriley/kith/actions/workflows/windows.yml"><img src="https://github.com/connorhriley/kith/actions/workflows/windows.yml/badge.svg" alt="Windows validation"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-22C55E" alt="MIT licence"></a>
   <a href="https://registry.modelcontextprotocol.io/v0.1/servers/io.github.connorhriley%2Fkith/versions/latest"><img src="https://img.shields.io/badge/MCP%20Registry-io.github.connorhriley%2Fkith-6b4fbb" alt="MCP Registry"></a>
-  <a href="https://glama.ai/mcp/servers/connorhriley/kith"><img src="https://glama.ai/mcp/servers/connorhriley/kith/badges/score.svg" alt="connorhriley/kith MCP server"></a>
 </p>
 
 <p align="center">
-  <a href="#quick-start">Quick start</a> · <a href="#what-kith-handles-automatically">What it handles</a> · <a href="#editor-sidebar-and-macos-menu-bar">Editor &amp; macOS</a> · <a href="#why-not-just-git-worktrees">Why not worktrees</a> · <a href="#how-kith-compares">Compare</a> · <a href="docs/install.md">Install</a> · <a href="docs/usage.md">CLI &amp; API</a>
+  <a href="#quick-start">Quick start</a> · <a href="#what-kith-handles-automatically">What it handles</a> · <a href="#macos-menu-bar-and-editor-sidebar">macOS &amp; Editor</a> · <a href="#how-it-works">How it works</a> · <a href="#why-not-just-git-worktrees">Why not worktrees</a> · <a href="docs/install.md">Install</a> · <a href="docs/usage.md">CLI &amp; API</a>
 </p>
 
-Running multiple coding agents on one repository breaks down fast. Sessions edit the same files in parallel, miss `.env` setup in fresh worktrees, fight over dev-server ports and package installs, lose track of upstream edits after `HEAD` moves, or merge work that never passed tests.
+Running multiple coding agents on one repository breaks down fast. Sessions overwrite the same files in parallel, miss `.env` setup in fresh worktrees, fight over dev-server ports and package installs, edit stale files after `HEAD` moves, or merge branches that never passed tests.
 
-**Kith** is the local coordination layer for running coding agents at scale across Claude Code, Cursor, Codex, and any MCP client. It gives parallel sessions exclusive file ownership, automatic worktree adoption or isolation, port and command locks, verified staging merges, read-only repo audits, and live status in VS Code, Cursor, and the macOS menu bar. Everything runs in local SQLite on your machine: no account, no coordination server, no model proxy, and no new workflow commands to memorize.
+**Kith** is the local coordination daemon for running parallel coding agents at scale across Claude Code, Cursor, Codex, Antigravity, Gemini, and any MCP client. Built as a **single static Go binary** (`~8 MB`, zero Node.js runtime dependency), Kith runs a lightweight single-owner local daemon (`kithd`, ~3-10 MB RAM, ~3-4 ms hook latency) over a Unix domain socket with embedded SQLite, a compact 6-tool MCP surface, a native macOS Liquid Glass menu bar control plane, and a VS Code / Cursor sidebar extension. Everything stays on your machine: no account, no cloud server, and no model proxy.
 
-**Status: pre-1.0 beta.** The CLI and MCP tool surface may change between minor versions; [CHANGELOG.md](CHANGELOG.md) records every change.
+**Status: 0.5.0 (Go core rewrite).** See [CHANGELOG.md](CHANGELOG.md) for architecture changes and migration notes from 0.3.x.
 
 ## Quick start
 
-Requires **Git 2.38+** and **Node.js 22.13+ on 22.x, or Node.js 24+**.
+Requires **Git 2.38+** on **macOS, Linux, or WSL**. No Node.js runtime is required.
 
-### 1. Audit any repository first (zero install)
-
-Inspect recent branch overlap, hot-file churn, and recorded collision history in any Git repository without installing hooks or writing `.coord` state:
-
-```sh
-npx kith-coord audit
-```
-
-### 2. Install Kith globally (CLI, auto hooks, MCP, macOS menu bar)
+### 1. Install the native Go binary
 
 ```sh
 # Homebrew (macOS / Linux)
 brew install connorhriley/tap/kith
 
-# Or npm
-npm i -g kith-coord
+# Or curl installer (macOS / Linux, SHA-256 verified)
+curl -fsSL https://raw.githubusercontent.com/connorhriley/kith/main/install.sh | bash
 
-# Configure detected MCP clients, hooks, and macOS menu bar
+# Or thin npm launcher (downloads & verifies the Go binary on first run)
+npx -y kith-coord audit
+```
+
+### 2. Wire hooks, MCP clients, and macOS menu bar
+
+```sh
 kith install
 kith doctor
 ```
 
-`kith install` pins a local runtime outside the npx cache, registers Kith (`kith mcp --compact`) for each detected MCP client, installs silent-solo `--auto` hooks for Claude Code and Cursor, and loads the folded-K macOS menu bar (`dev.kith.radar`). If no supported MCP client is detected yet, `kith install` skips client setup and `kith doctor` exits with status 1; configure a client and rerun both commands.
+`kith install` registers the compact 6-tool MCP server (`kith mcp`) for detected clients (Claude Code, Claude Desktop, Cursor, Antigravity, Codex), installs fast pre/post/stop hooks for Claude Code and Cursor, starts the single-owner background daemon (`dev.kith.daemon`), and on macOS loads the native menu bar control plane (`dev.kith.radar`).
 
 ### 3. Client-specific installs
 
-- **Claude Code only (plugin, no global npm install):**
+- **Claude Code plugin:**
   ```text
   /plugin marketplace add connorhriley/kith
   /plugin install kith@kith
   ```
-- **VS Code and Cursor (extension with bundled MCP server and live sidebar):**
-  Search `kith-coord.kith` in Extensions, or see [extensions/editor](extensions/editor/README.md).
+- **VS Code and Cursor extension (`kith-coord.kith`):**
+  Search `kith-coord.kith` in Extensions (VS Code Marketplace or Open VSX), or see [extensions/editor](extensions/editor/README.md).
 
 ## See it in action
 
 ![auth claims src/auth.mjs, billing is refused that file, auth lands a verified merge, and git log shows the commits](docs/demo/demo.gif)
 
-`auth` claims `src/auth.mjs` in a worktree. `billing` is refused the same file before it edits. `auth` integrates only after `node --check` passes in a staging worktree, and `git log` shows the result. Re-render from [docs/demo](docs/demo/README.md).
-
-<details>
-<summary>CLI claim and scoped commit walkthrough (recorded from the real CLI)</summary>
-
-![auth claims src/auth.mjs, billing is refused, auth commits, and kith status lists the claim](assets/demo/claims.gif)
-
-`auth` (Claude Code) claims `src/auth.mjs`. `billing` (Cursor) attempts to claim the same path and is refused. `auth` edits the file and `kith commit` records only that session's claimed path through a temporary Git index. `kith status` lists both sessions and the active claim. Reproduce from a built checkout with `pnpm build && vhs assets/demo/claims.tape` (using [`claim.jq`](assets/demo/claim.jq)).
-
-</details>
+`auth` claims `src/auth.mjs` in a worktree. `billing` is refused the same file before it edits. `auth` integrates only after verification passes in a staging worktree, and `git log` shows the result.
 
 ## What Kith handles automatically
 
-Kith stays out of your way until concurrent work actually collides, so you do not have to babysit agent sessions by hand.
+Kith stays out of your way until concurrent work actually collides, and runs hot-path checks in memory inside `kithd` so 15 parallel builders never stall waiting on disk locks.
 
 | Problem at scale | What Kith does |
 | --- | --- |
-| Overlapping file edits across sessions | Silent-solo `--auto` hooks stay at **Watching only** for one agent. When another writer overlaps, Kith joins automatically and refuses conflicting exclusive claims before edits land. |
-| Worktree sprawl and duplicate checkouts | Adopts linked worktrees already created by Claude Code (`--worktree`), Claude Squad, CCManager, Orca, or Orchestrator.inc instead of creating a second one, and never deletes a worktree it did not create. |
-| Broken local setup in fresh worktrees | Carries over untracked/gitignored root `.env`, `.env.local`, `.env.development`, and `.env.development.local` files when Kith creates a worktree (`KITH_COPY_ENV=0` opts out). |
-| Agents editing stale files after merges | When `HEAD` advances and commits touch paths overlapping an active agent's claims or recent edits, hooks append a one-time notice telling the agent to re-read before editing. |
-| Dev-server port clashes and racing installs | `kith dev` and `kith port` allocate non-overlapping local ports. `kith mutex` serializes package installs, builds, and database migrations under named locks. |
-| Dirty shared-checkout commits | `kith commit` stages and commits only the calling session's paths through a temporary Git index, preventing `git add -A` from sweeping up another agent's work. |
-| Unverified merges reaching your branch | Finishing a worktree runs your project's check inside a staging worktree. If the check fails or dirties the staging tree, the target branch stays untouched and the source worktree remains for repair. |
-| Lost context between sessions | Scoped handoff notes survive session boundaries and surface to whichever agent works that scope next (`kith brief`). |
-| Cloud-synced repo corruption (Google Drive, iCloud, Dropbox, OneDrive) | Brand-new repositories inside cloud-synced folders automatically store SQLite state outside sync under `~/.local/share/kith/repos/`. `kith repair` safely recovers skewed WAL or sync-conflict sidecars. |
+| Overlapping file edits across sessions | Pre-tool hooks talk to `kithd.sock` in ~3-4 ms and refuse conflicting exclusive claims before edits land (with live `Block` / `Warn` / `Paused` toggle in the menu bar). |
+| Shared-checkout commits sweeping peer work | `kith commit` stages and commits only the calling session's claimed or touched paths via a temporary `GIT_INDEX_FILE`, CAS `update-ref`, and targeted index resync. |
+| Isolated worktrees and missing `.env` files | `kith worktree create` (or MCP `isolateWorktree: true`) creates worktrees under `~/.local/share/kith/worktrees/` and safely copies untracked root `.env*` files (`O_NOFOLLOW`, `O_EXCL`, `<= 256 KB`, `KITH_COPY_ENV=0` opt-out). |
+| Agents editing stale files after peer commits | Hooks track each session's `lastSeenHead` and inject a concise one-time notice when `HEAD` advances across overlapping paths. |
+| Dev-server port clashes and racing installs | `kith mutex` serializes installs, builds, and migrations with FIFO queues, renewable leases, and process-group teardown; `kith_resource` reserves non-overlapping localhost ports. |
+| Unverified merges reaching main | `kith integrate --verify "<cmd>"` merges in a detached staging worktree, protects overlapping local edits on the target branch, runs your check, and advances the ref via CAS only on pass. |
+| Lost context between sessions | Scoped handoff notes (`kith handoff` / `kith_handoff` / menu bar sheet) survive session boundaries and surface on `kith brief` and session start. |
+| Cloud-synced repo corruption | All state lives centrally in `~/.local/share/kith/state.db` (single-writer WAL with periodic passive checkpointing), completely outside Google Drive, iCloud, Dropbox, or OneDrive checkouts. |
 
-## Editor sidebar and macOS menu bar
+## macOS menu bar and editor sidebar
 
-Running multiple agents should not mean grepping terminal tabs to see who is stuck.
+Running multiple agents should not mean hunting through terminal tabs or memorizing CLI flags.
 
-- **VS Code and Cursor Webview sidebar (`kith-coord.kith`):** Surfaces conflicts first, then active and watching sessions ordered by live state (**Blocked**, **Ready for review**, **Working**, **Idle**) with clickable file claims, merge-train status, held resources, and open tasks. Includes Explorer file ownership badges (`C1`, `X1`, `U1`, plus `!` on conflicts) and inline actions for **Audit**, **Doctor**, **Repair**, confirmed **GC**, and per-agent **Release Session**.
-- **Native macOS menu bar (`kith-menubar`):** Installed automatically by `kith install` on macOS (Apple Silicon and Intel). Displays live session counts and attention badges from the folded-K menu bar icon, with quick workspace switching, queued tasks, checkouts, and one-click terminal actions. Linux and Windows use `kith watch`.
-
-Both views are local status and maintenance surfaces, not agent launchers or chat wrappers.
+- **Native macOS Liquid Glass menu bar (`kith-menubar`):** Installed automatically on macOS (Apple Silicon and Intel) and subscribed live to `kithd.sock` push events (`0%` idle CPU). Acts as Kith's full control plane:
+  - Active sessions with monochrome brand marks (Claude, Cursor, Antigravity, Codex, Gemini, Devin, OpenCode, VS Code), clickable locked files (`Option`-click for secondary editor), single-lock and unlock-all controls, and one-click **Release Session**.
+  - Workspace-scoped **Repositories** with live changed files, active lock force-unlock, **Worktrees** (create, open, integrate into branch, remove), repo handoffs, live **Workflow Mode** (`main` / `worktrees`), and **Collision Audit**.
+  - Workspace **Handoffs** (click to copy + native **Write Handoff Note...** sheet) and live **Activity** event log.
+  - **Settings** for live **Hook Enforcement** (`Block Conflicts` / `Warn Only` / `Paused`), zero-subprocess **Clients & Hooks** inspection, **Alert on Conflicts** notifications, **Daemon** health / silent **Compact State (GC)** / restart, and **Copy Workspace Brief**.
+- **VS Code and Cursor extension (`kith-coord.kith`, 112 KB VSIX):** Calls the native Go `kith` binary directly for the Fleet Webview sidebar, Explorer file ownership badges (`C1`, `X1`, `U1`, `!`), Audit, Doctor, GC, and per-agent Release Session.
 
 ## How it works
 
-Each agent session has an ID and claims the paths or globs it will modify. Kith persists claims, locks, handoffs, and an append-only event log in local SQLite (`.coord/state.db`, or under `~/.local/share/kith/repos/` when isolated from cloud sync). An exclusive claim overlapping a live claim is refused immediately, with no lock taken.
-
-In the default `worktrees` mode, `--worktree` (MCP `isolateWorktree: true`) isolates tasks in separate Git worktrees. `kith mode main` keeps all agents in one shared checkout while still enforcing claims and scoped commits.
-
 ```mermaid
-sequenceDiagram
-  participant A as Agent A
-  participant K as Kith
-  participant B as Agent B
-  A->>K: claim src/auth.mjs
-  K-->>A: exclusive claim, optional worktree
-  B->>K: claim src/auth.mjs
-  K-->>B: refused, overlap
-  A->>K: kith commit, then verify
-  K-->>A: integrate, or leave the target unchanged
+flowchart LR
+  C1["Claude / Cursor Hooks (~3ms)"] --> S["kithd.sock (AF_UNIX)"]
+  M1["MCP Clients (6 compact tools)"] --> S
+  UI["macOS Menu Bar / Editor / CLI"] --> S
+  S --> D["kithd (Single-Owner Go Daemon)"]
+  D --> DB["~/.local/share/kith/state.db (SQLite WAL)"]
 ```
 
-Everything stays on your machine. CLI and MCP clients share the same SQLite state with no background daemon server to manage, no account required, and no model API calls.
+Every hook, MCP client, CLI command, and UI surface speaks newline-delimited JSON-RPC over `~/.local/share/kith/kithd.sock`. `kithd` holds active sessions, locks, mutexes, and port leases in memory with a single SQLite writer connection, eliminating multi-process database lock contention and keeping idle memory around 3-10 MB. If `kithd` is not running, any CLI/hook/MCP call auto-starts it cleanly under an exclusive `flock`.
+
+The compact MCP server exposes 6 composite tools (`kith_brief`, `kith_work`, `kith_claim`, `kith_handoff`, `kith_finish`, `kith_resource`) to minimize context token overhead across models.
 
 ## Why not just git worktrees?
 
-A Git worktree gives each agent a directory and a branch. It does not track who owns which paths, so parallel sessions still edit the same files on separate branches and only collide at merge time. It does not copy local `.env` files, warn agents when `HEAD` moves under their edits, reserve dev ports, serialize installs, gate merges behind your test suite, or leave handoff notes for the next session.
+A Git worktree gives each agent a directory and a branch. It does not prevent two branches from editing the same files simultaneously, copy local `.env` files, warn agents when `HEAD` moves, reserve dev ports, serialize installs, gate merges behind verification, or pass handoff notes to the next session.
 
-Kith uses worktrees when you want separate directories, and adds the ownership, locks, visibility, and verified integration on top.
+Kith supports both **`main` mode** (multiple agents sharing one checkout with exclusive file locks and scoped `kith commit`) and **`worktrees` mode** (isolated worktrees with `.env` carryover and verified staging integration).
 
 | | Git worktrees | Kith |
 | --- | --- | --- |
-| Separate working files | One directory and branch per checkout | Adopted or isolated worktree per task, plus `kith mode main` for one shared checkout |
-| Overlapping edits | Discovered at merge time | Exclusive claim refused before the second agent edits |
-| Local `.env` setup | Manual copy per worktree | Carried over automatically on Kith-created worktrees |
-| Upstream `HEAD` drift | Agent edits stale files silently | One-time hook notice when `HEAD` modifies overlapping paths |
-| Dev-server ports | Not handled | `kith dev` and `kith port` reserve non-overlapping ports |
-| Shared installs and databases | Not handled | `kith mutex` serializes named commands |
-| Check before integration | Manual | Your check runs in a staging worktree; failure leaves target unchanged |
-| Live visibility | `git worktree list` | Editor sidebar, Explorer badges, macOS menu bar, `kith status`, `kith brief`, `kith audit` |
-| Next session context | Nothing carried across | Scoped handoff notes for whoever touches that path next |
+| Checkout layout | One directory and branch per checkout | Isolated worktrees (`worktrees` mode) or shared checkout (`main` mode) |
+| Overlapping edits | Discovered at merge time | Exclusive claim refused in ~3 ms before the second agent edits |
+| Local `.env` setup | Manual copy per worktree | Automatic safe carryover on Kith-created worktrees |
+| Upstream `HEAD` drift | Agent edits stale files silently | One-time hook notice when `HEAD` moves across overlapping paths |
+| Dev ports and installs | Not handled | `kith mutex` and `kith_resource` serialize shared commands and ports |
+| Check before integration | Manual | Staged detached worktree merge with `--verify` and CAS ref update |
+| Live visibility | `git worktree list` | macOS menu bar control plane, VS Code/Cursor sidebar, `kith top`, `kith audit` |
 | Hosted service | None | None |
-
-## How Kith compares
-
-Most multi-agent tools separate agents into worktrees, containers, or VMs. Isolation stops two agents typing into the same directory, but it does not coordinate shared files across branches, shared local ports and installs, or verified merges. Kith is the local coordination layer underneath whichever agents and launchers you already run.
-
-| If you use... | It gives you | Kith adds |
-| --- | --- | --- |
-| [Claude Code `--worktree`](https://code.claude.com/docs/en/worktrees) | A worktree per session under `.claude/worktrees/<name>`, and messages between sessions | Adopts that checkout instead of creating a second worktree. Shares file claims across Claude Code, Codex, Cursor, and other MCP clients; adds port/command locks and checked integration |
-| [Orca](https://github.com/stablyai/orca), [Orchestrator.inc](https://github.com/OrchestratorInc/agent-orchestrator), [Claude Squad](https://github.com/smtg-ai/claude-squad), [CCManager](https://github.com/kbwo/ccmanager) | An app or TUI that launches agents in separate worktrees | Adopts each linked worktree and enforces file ownership *across* them, refusing overlapping claims before a second cooperating agent edits |
-| [container-use](https://github.com/dagger/container-use) | A container and branch per agent | Claims, locks, and checked integration without container overhead. `container-use` isolates more strongly; Kith coordinates cooperating agents |
-| [claude-bulkhead](https://github.com/dooly6276/claude-bulkhead), [using with Kith](https://github.com/dooly6276/claude-bulkhead/blob/main/docs/using-with-kith.md) | Hooks blocking cross-session kills, port clashes, `git add -A` sweeps, and RAM overload | Exclusive file claims, per-agent `kith commit`, and checked staging integration. Bulkhead covers process/machine safety that Kith does not; they work side by side |
-| [MCP Agent Mail](https://github.com/Dicklesworthstone/mcp_agent_mail_rust) | Agent identities, inboxes, and advisory reservations via a local server | Enforced claims through hooks, worktree adoption/isolation, and checked integration with no server to leave running. Agent Mail handles messaging; Kith does not |
 
 ### Boundaries (what Kith is not)
 
-- **Not an agent launcher or model proxy:** Kith does not spawn agents, choose models, or wrap LLM API calls.
-- **Not a process sandbox:** Claims bind clients that call Kith or whose auto hooks have joined. Native edit-blocking hooks run in Claude Code and Cursor; Codex CLI and other MCP clients coordinate through the MCP tool surface.
-- **Explicit locks for shared commands:** Port and command locks apply through `kith dev`, `kith port`, `kith mutex`, or the optional package-manager shims rather than intercepting every arbitrary shell command.
-- **Honest integration gates:** With no verification command supplied, worktree integration still requires a clean Git merge and leaves the target branch unchanged on conflict.
+- **Not a process sandbox:** Claims bind cooperating clients using Kith hooks or MCP tools. Native edit-blocking hooks run in Claude Code and Cursor; Codex CLI and other MCP clients coordinate through the 6 MCP tools. For process and machine safety guardrails alongside Kith, see [claude-bulkhead](https://github.com/dooly6276/claude-bulkhead) ([using with Kith](https://github.com/dooly6276/claude-bulkhead/blob/main/docs/using-with-kith.md)).
+- **Not a model proxy:** Kith never intercepts LLM API traffic or sends repository data off your machine.
+- **Honest integration gates:** Without `--verify`, `kith integrate` still verifies a clean Git merge and protects overlapping dirty files on the target checkout, leaving the target branch untouched on failure.
 
-The full boundary specification is in the [reliability contract](docs/reliability.md). Scope matching follows a [documented grammar](docs/path-and-scope-rules.md). Contract-change reports and exact-name reuse hints are advisory.
+## Daily commands
 
-## Install notes and day-to-day commands
+- `kith` / `kith status` / `kith top`: workspace overview and live terminal fleet
+- `kith brief` / `kith audit` / `kith events`: situational briefing, collision/churn audit, and event log
+- `kith mode [main|worktrees]`: inspect or switch repository workflow mode
+- `kith worktree create|list|remove` and `kith integrate [--verify "<cmd>"]`: isolated worktrees and verified merges
+- `kith commit -m "<msg>" [files...]`: scoped shared-checkout commits
+- `kith mutex <name> -- <cmd>` and `kith run [--worktree] -- <cmd>`: supervised command exclusion and runner
+- `kith install` / `kith uninstall` / `kith doctor` / `kith gc`: setup, diagnostics, and state compaction
 
-- **Directory MCP discovery:** Scanners read the committed [`.mcp.json`](.mcp.json) (`npx -y kith-coord mcp` over stdio), which does not pin a checkout or install hooks.
-- **Plugin + global install together:** Safe to combine. The Claude Code plugin hooks exit immediately when `kith install` has already registered the matching hook, and `kith doctor` treats that cleanly. See [Install](docs/install.md#which-to-use).
-- **Daily commands:** `kith`, `kith status`, `kith brief`, `kith audit`, `kith events`, `kith run`, `kith gc`, `kith doctor`, `kith repair` (with `--dry-run` or `--force`), or `kith help --all`. Set `KITH_HOOKS=off` to bypass hooks for the current process.
-- **Workflow guide:** See [Workflows](docs/usage.md#how-a-task-moves-through-kith), [Adopt a worktree](docs/usage.md#adopt-a-worktree-that-already-exists), and [Install](docs/install.md).
+Set `KITH_HOOKS=off` for a single shell, or toggle **Settings -> Enforcement** in the macOS menu bar to switch between `Block Conflicts`, `Warn Only`, and `Paused`.
 
-## Project status
+## Building from source
 
-The test suite exercises process contention, session ownership, command cancellation and disconnects, generated hooks, MCP workflows, worktree integration, repair paths, the native macOS helper, and the editor extension across Ubuntu, macOS, and Windows. The CI badge reflects the latest hosted run.
+Requires **Go 1.24+** (and Apple Command Line Tools on macOS to compile `kith-menubar`):
 
-- [Reliability contract](docs/reliability.md): behaviour, boundaries, and recovery
-- [Architecture](docs/architecture.md): storage, adapters, and Git integration
-- [Roadmap](docs/roadmap.md): priorities and completion gates
-- [Changelog](CHANGELOG.md): behaviour changes and migration notes
-- [Client validation](docs/client-validation.md): version-specific native evidence
+```sh
+make build        # builds bin/kith
+make test         # runs go vet ./... and go test -race ./...
+make menubar      # builds universal bin/kith-menubar and runs native Swift checks (macOS)
+make editor       # runs editor extension tests and builds artifacts/kith-editor.vsix
+make cross        # cross-compiles static darwin/{arm64,amd64} and linux/{amd64,arm64} binaries
+```
 
-## Contributing
+## Documentation
 
-The most useful contributions reproduce a concrete failure or improve a real multi-agent workflow. Include a disposable fixture, expected behaviour, and a way to verify the change. Start with [CONTRIBUTING.md](CONTRIBUTING.md).
-
-For bugs, use the [bug report form](https://github.com/connorhriley/kith/issues/new?template=bug_report.yml). For a proposed workflow, use the [feature request form](https://github.com/connorhriley/kith/issues/new?template=feature_request.yml). Keep tokens, source snapshots, and `.coord` state out of public diagnostics; use [SECURITY.md](SECURITY.md) for sensitive reports.
+- [Architecture](docs/architecture.md): Go daemon, Unix socket protocol, storage, and Git plumbing
+- [Install guide](docs/install.md): Homebrew, `install.sh`, npm launcher, Claude plugin, and editor setup
+- [CLI & workflow guide](docs/usage.md): day-to-day workflows and command reference
+- [Reliability contract](docs/reliability.md): boundaries, recovery, and guarantees
+- [Roadmap](docs/roadmap.md): priorities and release gates
+- [Changelog](CHANGELOG.md): release history and upgrade notes
 
 [MIT licensed](LICENSE). Participation follows the [community expectations](CODE_OF_CONDUCT.md).

@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import path from 'node:path';
 import os from 'node:os';
-import { resolveNode, runJson, runText, existingKith, globalSetupSummary } from './runtime';
+import { resolveKithBinary, runJson, runText, existingKith, globalSetupSummary } from './runtime';
 import {
   ACTIVE_ACTIVITY_WINDOW_MS,
   buildFleetViewModel,
@@ -44,7 +44,7 @@ export function activate(context: vscode.ExtensionContext) {
 
   const stopped = new AbortController();
   const changed = new vscode.EventEmitter<void>();
-  const launcher = context.asAbsolutePath('server/launch.cjs');
+  const launcher = '';
 
   let runtime: Promise<string> | undefined;
   let registration: vscode.Disposable | undefined;
@@ -71,8 +71,10 @@ export function activate(context: vscode.ExtensionContext) {
   const showFleet = () => vscode.commands.executeCommand('kith.fleet.focus');
   const folders = () => (vscode.workspace.workspaceFolders ?? []).filter((folder) => folder.uri.scheme === 'file');
   const node = () =>
-    (runtime ??= resolveNode(
-      vscode.workspace.getConfiguration('kith').inspect<string>('nodePath')?.globalValue ?? '',
+    (runtime ??= resolveKithBinary(
+      vscode.workspace.getConfiguration('kith').inspect<string>('binaryPath')?.globalValue
+        ?? vscode.workspace.getConfiguration('kith').inspect<string>('nodePath')?.globalValue
+        ?? '',
       context.extensionPath
     ));
   const cursorApi = () => (vscode as typeof vscode & { cursor?: { mcp?: CursorMcp } }).cursor?.mcp;
@@ -157,7 +159,8 @@ export function activate(context: vscode.ExtensionContext) {
     );
     if (choice !== 'Repair State') return false;
     const result = await runJson(executable, launcher, ['repair', '--json', '--repo', target], stopped.signal);
-    void vscode.window.showInformationMessage?.(`Kith repair: ${result.reason ?? result.action}`);
+    const detail = result.reason ?? (Array.isArray(result.notes) ? result.notes[0] : undefined) ?? result.action;
+    void vscode.window.showInformationMessage?.(`Kith repair: ${detail}`);
     await refresh();
     return Boolean(result.ok);
   }
@@ -304,7 +307,7 @@ export function activate(context: vscode.ExtensionContext) {
     const terminal = vscode.window.createTerminal?.({
       name: 'Kith Install',
       shellPath: executable,
-      shellArgs: [launcher, 'install', target, '--human'],
+      shellArgs: ['install', target, '--human'],
     });
     if (terminal) {
       terminal.show(true);
@@ -354,8 +357,7 @@ export function activate(context: vscode.ExtensionContext) {
       }
       const executable = await node();
       if (stopped.signal.aborted || current !== generation) return;
-      const profile = vscode.workspace.getConfiguration('kith').get<string>('mcp.profile', 'compact');
-      const mcpArgs = profile === 'full' ? [launcher, 'mcp'] : [launcher, 'mcp', '--compact'];
+      const mcpArgs = ['mcp'];
       const cursor = cursorApi();
 
       if (cursor?.registerServer) {
