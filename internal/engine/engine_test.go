@@ -41,6 +41,8 @@ func setupEngineAndRepo(t *testing.T) (*Engine, *store.Store, string) {
 		}
 	}
 	run("init", "-b", "main")
+	run("config", "user.name", "Test")
+	run("config", "user.email", "test@example.com")
 	if err := os.MkdirAll(filepath.Join(repoDir, "src"), 0o755); err != nil {
 		t.Fatal(err)
 	}

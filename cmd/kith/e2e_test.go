@@ -58,6 +58,8 @@ func initGitRepo(t *testing.T, dir string) {
 		}
 	}
 	run("init", "-b", "main")
+	run("config", "user.name", "Test")
+	run("config", "user.email", "test@example.com")
 	if err := os.WriteFile(filepath.Join(dir, "a.ts"), []byte("export const a = 1;\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}

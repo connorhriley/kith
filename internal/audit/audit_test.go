@@ -23,6 +23,8 @@ func TestAuditTracksConflictsAndDistinctCrossBranchOverlaps(t *testing.T) {
 		}
 	}
 	run("init", "-b", "main")
+	run("config", "user.name", "Test")
+	run("config", "user.email", "test@example.com")
 	_ = os.WriteFile(filepath.Join(dir, "base.go"), []byte("package base\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(dir, "shared.go"), []byte("package shared\n"), 0o644)
 	run("add", ".")

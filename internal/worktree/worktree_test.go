@@ -24,6 +24,8 @@ func initRepoForWorktree(t *testing.T) *repo.Layout {
 		}
 	}
 	run("init", "-b", "main")
+	run("config", "user.name", "Test")
+	run("config", "user.email", "test@example.com")
 	if err := os.WriteFile(filepath.Join(dir, "app.go"), []byte("package app\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
