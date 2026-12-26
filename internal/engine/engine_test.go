@@ -9,6 +9,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/connorhriley/kith/internal/gitops"
 	"github.com/connorhriley/kith/internal/store"
@@ -306,6 +307,60 @@ func TestEnforcementModeAndForceReleaseLock(t *testing.T) {
 	})
 	if !r3.Allowed {
 		t.Fatalf("expected s2 allowed after force-unlock, got %+v", r3)
+	}
+}
+
+func TestConflictBroadcastsAndGitStatusCacheDeduplicates(t *testing.T) {
+	eng, _, repoDir := setupEngineAndRepo(t)
+	fileA := filepath.Join(repoDir, "src", "cache_test.ts")
+	if err := os.WriteFile(fileA, []byte("export const x = 1;\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	sub := eng.Subscribe()
+	defer eng.Unsubscribe(sub)
+
+	pid := os.Getpid()
+	r1 := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "owner", PID: pid, ToolName: "Edit", FilePath: fileA,
+	})
+	if !r1.Allowed {
+		t.Fatalf("expected owner allowed, got %+v", r1)
+	}
+	// Drain lock_acquired event.
+	select {
+	case <-sub:
+	case <-time.After(time.Second):
+		t.Fatal("expected lock_acquired broadcast")
+	}
+
+	r2 := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "cursor", SessionID: "peer", PID: pid, ToolName: "Edit", FilePath: fileA,
+	})
+	if r2.Allowed {
+		t.Fatalf("expected peer blocked, got %+v", r2)
+	}
+	select {
+	case ev := <-sub:
+		if ev.Type != "lock_conflict" {
+			t.Fatalf("expected lock_conflict event, got %q", ev.Type)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected immediate lock_conflict broadcast to UI subscribers")
+	}
+
+	// Cold GetAllStatus populates dirty files; warm call within TTL serves from cache in milliseconds.
+	ws1 := eng.GetAllStatus(repoDir)
+	if len(ws1.Repos) != 1 || ws1.Repos[0].DirtyCount < 1 {
+		t.Fatalf("expected dirty file in cold GetAllStatus, got %+v", ws1.Repos)
+	}
+	t0 := time.Now()
+	ws2 := eng.GetAllStatus(repoDir)
+	if elapsed := time.Since(t0); elapsed > 100*time.Millisecond {
+		t.Fatalf("cached GetAllStatus took %v, expected <100ms", elapsed)
+	}
+	if len(ws2.Repos) != 1 || ws2.Repos[0].DirtyCount != ws1.Repos[0].DirtyCount {
+		t.Fatalf("cached GetAllStatus dirty count mismatch: %d vs %d", ws2.Repos[0].DirtyCount, ws1.Repos[0].DirtyCount)
 	}
 }
 

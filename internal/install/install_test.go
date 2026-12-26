@@ -89,3 +89,34 @@ func TestInstallPreservesNonKithConfigsAndUninstallCleansUp(t *testing.T) {
 		t.Fatalf("uninstall did not preserve other cleanly: %s", string(rawAfter))
 	}
 }
+
+func TestEnsureMacAppBundleCreatesValidBundle(t *testing.T) {
+	stateDir := t.TempDir()
+	fakeBin := filepath.Join(stateDir, "kith-menubar")
+	if err := os.WriteFile(fakeBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	destBin, err := ensureMacAppBundle(stateDir, fakeBin, false)
+	if err != nil {
+		t.Fatalf("ensureMacAppBundle: %v", err)
+	}
+	expectedBin := filepath.Join(stateDir, "Kith.app", "Contents", "MacOS", "kith-menubar")
+	if destBin != expectedBin {
+		t.Fatalf("destBin = %q, want %q", destBin, expectedBin)
+	}
+	plistBytes, err := os.ReadFile(filepath.Join(stateDir, "Kith.app", "Contents", "Info.plist"))
+	if err != nil {
+		t.Fatalf("read Info.plist: %v", err)
+	}
+	plist := string(plistBytes)
+	for _, want := range []string{"dev.kith.radar", "AppIcon", "<key>LSUIElement</key>", "<true/>"} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("Info.plist missing %q:\n%s", want, plist)
+		}
+	}
+	iconBytes, err := os.ReadFile(filepath.Join(stateDir, "Kith.app", "Contents", "Resources", "AppIcon.icns"))
+	if err != nil || len(iconBytes) < 1000 || string(iconBytes[:4]) != "icns" {
+		t.Fatalf("expected valid embedded AppIcon.icns (len=%d err=%v)", len(iconBytes), err)
+	}
+}

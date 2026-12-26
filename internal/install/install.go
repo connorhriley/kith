@@ -1,8 +1,10 @@
 package install
 
 import (
+	_ "embed"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,6 +17,9 @@ import (
 	"github.com/connorhriley/kith/internal/repo"
 	"github.com/connorhriley/kith/internal/version"
 )
+
+//go:embed appicon.icns
+var appIconICNS []byte
 
 // CheckResult represents one pass/fail item from install or doctor.
 type CheckResult struct {
@@ -118,8 +123,12 @@ func Install(targetDir string, dryRun bool) Report {
 			if watchDir == "" {
 				watchDir = home
 			}
+			launchBin := menubarBin
+			if bundledBin, bErr := ensureMacAppBundle(version.StateDir(), menubarBin, dryRun); bErr == nil {
+				launchBin = bundledBin
+			}
 			radarPlist := filepath.Join(home, "Library", "LaunchAgents", "dev.kith.radar.plist")
-			rErr := installRadarLaunchAgent(radarPlist, menubarBin, watchDir, bin, dryRun)
+			rErr := installRadarLaunchAgent(radarPlist, launchBin, watchDir, bin, dryRun)
 			add("menubar-autostart", rErr, radarPlist)
 		}
 	}
@@ -164,12 +173,19 @@ func Uninstall(dryRun bool) Report {
 	}
 
 	if runtime.GOOS == "darwin" && os.Getenv("KITH_HOME") == "" {
+		domain := fmt.Sprintf("gui/%d", os.Getuid())
 		plist := filepath.Join(home, "Library", "LaunchAgents", "dev.kith.daemon.plist")
 		if _, err := os.Stat(plist); err == nil && !dryRun {
-			_ = exec.Command("launchctl", "bootout", fmt.Sprintf("gui/%d", os.Getuid()), plist).Run()
+			_ = exec.Command("launchctl", "bootout", domain, plist).Run()
 			_ = os.Remove(plist)
 		}
 		add("daemon-autostart", nil, "unloaded")
+
+		radarPlist := filepath.Join(home, "Library", "LaunchAgents", "dev.kith.radar.plist")
+		if _, err := os.Stat(radarPlist); err == nil && !dryRun {
+			_ = exec.Command("launchctl", "bootout", domain, radarPlist).Run()
+			_ = os.Remove(radarPlist)
+		}
 	}
 
 	if !dryRun {
@@ -424,6 +440,106 @@ func installDaemonLaunchAgent(plistPath, bin string, dryRun bool) error {
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
 	return exec.Command("launchctl", "bootstrap", domain, plistPath).Run()
+}
+
+// ensureMacAppBundle creates or atomically updates <stateDir>/Kith.app so macOS treats
+// kith-menubar as a real LSUIElement app bundle with Kith's native icon for UserNotifications.
+func ensureMacAppBundle(stateDir, menubarBin string, dryRun bool) (string, error) {
+	appDir := filepath.Join(stateDir, "Kith.app")
+	contentsDir := filepath.Join(appDir, "Contents")
+	macOSDir := filepath.Join(contentsDir, "MacOS")
+	resDir := filepath.Join(contentsDir, "Resources")
+	destBin := filepath.Join(macOSDir, "kith-menubar")
+	if dryRun {
+		return destBin, nil
+	}
+	if err := os.MkdirAll(macOSDir, 0o755); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(resDir, 0o755); err != nil {
+		return "", err
+	}
+
+	infoPlist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleDevelopmentRegion</key>
+  <string>en</string>
+  <key>CFBundleDisplayName</key>
+  <string>Kith</string>
+  <key>CFBundleExecutable</key>
+  <string>kith-menubar</string>
+  <key>CFBundleIconFile</key>
+  <string>AppIcon</string>
+  <key>CFBundleIdentifier</key>
+  <string>dev.kith.radar</string>
+  <key>CFBundleInfoDictionaryVersion</key>
+  <string>6.0</string>
+  <key>CFBundleName</key>
+  <string>Kith</string>
+  <key>CFBundlePackageType</key>
+  <string>APPL</string>
+  <key>CFBundleShortVersionString</key>
+  <string>%s</string>
+  <key>CFBundleVersion</key>
+  <string>%s</string>
+  <key>LSMinimumSystemVersion</key>
+  <string>12.0</string>
+  <key>LSUIElement</key>
+  <true/>
+  <key>NSHighResolutionCapable</key>
+  <true/>
+</dict>
+</plist>
+`, version.Version, version.Version)
+
+	if err := os.WriteFile(filepath.Join(contentsDir, "Info.plist"), []byte(infoPlist), 0o644); err != nil {
+		return "", err
+	}
+	if len(appIconICNS) > 0 {
+		if err := os.WriteFile(filepath.Join(resDir, "AppIcon.icns"), appIconICNS, 0o644); err != nil {
+			return "", err
+		}
+	}
+
+	// Copy to a fresh inode before renaming so macOS never rejects a replaced mapped executable.
+	src, err := os.Open(menubarBin)
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+	tmpBin := destBin + ".new"
+	dst, err := os.OpenFile(tmpBin, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o755)
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		dst.Close()
+		_ = os.Remove(tmpBin)
+		return "", err
+	}
+	if err := dst.Close(); err != nil {
+		_ = os.Remove(tmpBin)
+		return "", err
+	}
+	if err := os.Chmod(tmpBin, 0o755); err != nil {
+		_ = os.Remove(tmpBin)
+		return "", err
+	}
+	if err := os.Rename(tmpBin, destBin); err != nil {
+		_ = os.Remove(tmpBin)
+		return "", err
+	}
+
+	if runtime.GOOS == "darwin" {
+		_ = exec.Command("codesign", "--force", "--deep", "--sign", "-", "--identifier", "dev.kith.radar", appDir).Run()
+		lsregister := "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+		if _, err := os.Stat(lsregister); err == nil {
+			_ = exec.Command(lsregister, "-f", appDir).Run()
+		}
+	}
+	return destBin, nil
 }
 
 func installRadarLaunchAgent(plistPath, menubarBin, watchDir, kithBin string, dryRun bool) error {

@@ -1,6 +1,7 @@
 const { test } = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
+const net = require('node:net');
 const path = require('node:path');
 const os = require('node:os');
 const Module = require('node:module');
@@ -191,9 +192,32 @@ async function fixture(options = {}) {
     throw error;
   }
 
+  async function shutdownDaemon(socketFile) {
+    if (!fs.existsSync(socketFile)) return;
+    await new Promise((resolve) => {
+      const timer = setTimeout(resolve, 1000);
+      const sock = net.createConnection(socketFile);
+      const done = () => {
+        clearTimeout(timer);
+        sock.destroy();
+        resolve();
+      };
+      sock.once('error', done);
+      sock.once('close', done);
+      sock.once('data', done);
+      sock.once('connect', () => {
+        sock.write('{"method":"shutdown"}\n');
+      });
+    });
+    const deadline = Date.now() + 1000;
+    while (fs.existsSync(socketFile) && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+  }
+
   async function close() {
     for (const item of ctx.subscriptions.reverse()) item.dispose();
-    try { execFileSync('sh', ['-c', `printf '{"method":"shutdown"}\\n' | nc -U "${sockPath}" >/dev/null 2>&1 || true`]); } catch {}
+    await shutdownDaemon(sockPath);
     if (oldHome === undefined) delete process.env.HOME; else process.env.HOME = oldHome;
     if (oldKithHome === undefined) delete process.env.KITH_HOME; else process.env.KITH_HOME = oldKithHome;
     if (oldStateDir === undefined) delete process.env.KITH_STATE_DIR; else process.env.KITH_STATE_DIR = oldStateDir;

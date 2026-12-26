@@ -242,48 +242,102 @@ private func writeAll(fd: Int32, data: Data) -> Bool {
     }
 }
 
-private func readLineData(fd: Int32, maxBytes: Int = 4 * 1024 * 1024) -> Data? {
+private enum ReadLineOutcome {
+    case line(Data)
+    case timedOut
+    case closed
+}
+
+private func readLineOutcome(fd: Int32, maxBytes: Int = 4 * 1024 * 1024) -> ReadLineOutcome {
     var out = Data()
     var buf = [UInt8](repeating: 0, count: 4096)
     while out.count < maxBytes {
         let n = Darwin.read(fd, &buf, buf.count)
-        if n <= 0 { break }
+        if n < 0 {
+            if errno == EINTR { continue }
+            if errno == EAGAIN || errno == EWOULDBLOCK { return .timedOut }
+            return out.isEmpty ? .closed : .line(out)
+        }
+        if n == 0 { break }
         if let nl = buf[0..<n].firstIndex(of: 0x0A) {
             out.append(contentsOf: buf[0..<nl])
-            return out
+            return .line(out)
         }
         out.append(contentsOf: buf[0..<n])
     }
-    return out.isEmpty ? nil : out
+    return out.isEmpty ? .closed : .line(out)
 }
 
-/// Calls kithd over its Unix domain socket directly (<1 ms, zero child processes).
+private func readLineData(fd: Int32, maxBytes: Int = 4 * 1024 * 1024) -> Data? {
+    if case .line(let data) = readLineOutcome(fd: fd, maxBytes: maxBytes) {
+        return data
+    }
+    return nil
+}
+
+/// Calls kithd over its Unix domain socket directly (<2 ms cached, zero child processes).
 func fetchDaemonRadarStatus(socketPath: String, directory: String, kithBinary: String) throws -> [String: Any] {
-    func rpcOnce() -> [String: Any]? {
-        guard let fd = connectUnixSocket(path: socketPath, timeoutSec: 3) else { return nil }
-        defer { close(fd) }
-        let reqObj: [String: Any] = ["method": "status.all", "params": ["focusDir": directory]]
-        guard var payload = try? JSONSerialization.data(withJSONObject: reqObj) else { return nil }
-        payload.append(0x0A)
-        guard writeAll(fd: fd, data: payload),
-              let line = readLineData(fd: fd),
-              let resp = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
-              resp["ok"] as? Bool == true,
-              let result = resp["result"] as? [String: Any] else { return nil }
-        return adaptDaemonWorkspaceStatus(result, focusDir: directory)
+    enum RPCAttempt {
+        case ok([String: Any])
+        case unreachable
+        case timedOut
+        case invalid(String)
     }
 
-    if let direct = rpcOnce() {
-        return direct
-    }
-    // Auto-start daemon once via Go binary if not yet listening, then retry socket RPC.
-    if !kithBinary.isEmpty {
-        _ = try? runOutput(executable: kithBinary, arguments: ["doctor", "--json"], timeout: 6)
-        if let retried = rpcOnce() {
-            return retried
+    func rpcOnce(timeoutSec: Int) -> RPCAttempt {
+        guard let fd = connectUnixSocket(path: socketPath, timeoutSec: timeoutSec) else {
+            return .unreachable
+        }
+        defer { close(fd) }
+        let reqObj: [String: Any] = ["method": "status.all", "params": ["focusDir": directory]]
+        guard var payload = try? JSONSerialization.data(withJSONObject: reqObj) else {
+            return .invalid("Failed to serialize status request.")
+        }
+        payload.append(0x0A)
+        guard writeAll(fd: fd, data: payload) else {
+            return .unreachable
+        }
+        switch readLineOutcome(fd: fd) {
+        case .timedOut:
+            return .timedOut
+        case .closed:
+            return .invalid("Daemon closed connection before replying.")
+        case .line(let line):
+            guard let resp = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else {
+                return .invalid("Invalid JSON response from Kith daemon.")
+            }
+            guard resp["ok"] as? Bool == true, let result = resp["result"] as? [String: Any] else {
+                let errMsg = resp["error"] as? String ?? "Kith daemon returned an error."
+                return .invalid(errMsg)
+            }
+            return .ok(adaptDaemonWorkspaceStatus(result, focusDir: directory))
         }
     }
-    throw RadarError.commandFailed("Kith daemon is not reachable at \(socketPath).")
+
+    switch rpcOnce(timeoutSec: 8) {
+    case .ok(let payload):
+        return payload
+    case .timedOut:
+        throw RadarError.timeout
+    case .invalid(let msg):
+        throw RadarError.commandFailed(msg)
+    case .unreachable:
+        // Only try auto-starting kithd when connect() actually failed.
+        if !kithBinary.isEmpty {
+            _ = try? runOutput(executable: kithBinary, arguments: ["doctor", "--json"], timeout: 6)
+            switch rpcOnce(timeoutSec: 8) {
+            case .ok(let payload):
+                return payload
+            case .timedOut:
+                throw RadarError.timeout
+            case .invalid(let msg):
+                throw RadarError.commandFailed(msg)
+            case .unreachable:
+                break
+            }
+        }
+        throw RadarError.commandFailed("Kith daemon is not reachable at \(socketPath).")
+    }
 }
 
 /// Adapts the Go daemon WorkspaceStatus JSON into the Radar presentation payload shape.

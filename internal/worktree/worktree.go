@@ -2,6 +2,7 @@ package worktree
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/connorhriley/kith/internal/repo"
 	"github.com/connorhriley/kith/internal/version"
@@ -46,11 +48,20 @@ var unsafeNameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
 
 // List returns all existing, non-prunable Git worktrees for layout.
 func List(layout *repo.Layout) ([]Entry, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	return ListContext(ctx, layout)
+}
+
+// ListContext returns all existing, non-prunable Git worktrees for layout within ctx.
+func ListContext(ctx context.Context, layout *repo.Layout) ([]Entry, error) {
 	if layout == nil {
 		return nil, errors.New("nil repository layout")
 	}
-	cmd := exec.Command("git", "worktree", "list", "--porcelain", "-z")
+	cmd := exec.CommandContext(ctx, "git", "worktree", "list", "--porcelain", "-z")
 	cmd.Dir = layout.CheckoutRoot
+	cmd.WaitDelay = 300 * time.Millisecond
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("git worktree list: %w", err)
@@ -165,8 +176,12 @@ func Create(layout *repo.Layout, sessionID, baseRef string) (*Created, error) {
 
 // IsDirty reports whether wtPath has any modified, staged, or untracked files.
 func IsDirty(wtPath string) (bool, error) {
-	cmd := exec.Command("git", "status", "--porcelain")
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "status", "--porcelain")
 	cmd.Dir = wtPath
+	cmd.WaitDelay = 300 * time.Millisecond
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.Output()
 	if err != nil {
 		return true, err
