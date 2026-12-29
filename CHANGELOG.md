@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.5.2 (2026-12-29)
 
 - **`kith integrate --verify` and slow commits no longer report a false failure:** The client gave up on every daemon call after 4 seconds, so a longer test command printed an error while the merge carried on and landed. Calls that run Git now wait up to 2 minutes, and `integrate` waits according to its `--timeout`.
 - **Requests are not sent twice:** A rejected or timed-out call was always repeated. Commits, integrations and other calls that change state are now sent once. Reads and hook checks are still retried.

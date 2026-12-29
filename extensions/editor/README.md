@@ -15,11 +15,11 @@ When several coding agents are active in the same repo, it's easy to open a file
 2. Install **Kith** (`kith-coord.kith`) from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=kith-coord.kith) or [Open VSX](https://open-vsx.org/extension/kith-coord/kith):
 
 ```sh
-code --install-extension kith-coord.kith@0.5.1
-cursor --install-extension kith-coord.kith@0.5.1
+code --install-extension kith-coord.kith@0.5.2
+cursor --install-extension kith-coord.kith@0.5.2
 ```
 
-Or download `kith-editor.vsix` from [Releases](https://github.com/connorhriley/kith/releases/tag/v0.5.1) and open **Install from VSIX** in the Extensions view.
+Or download `kith-editor.vsix` from [Releases](https://github.com/connorhriley/kith/releases/tag/v0.5.2) and open **Install from VSIX** in the Extensions view.
 
 The extension calls the native Go `kith` binary directly (checking `~/.local/share/kith/bin/kith`, Homebrew, and `PATH`; override with `kith.binaryPath`).
 

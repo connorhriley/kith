@@ -1,6 +1,6 @@
 {
   "name": "kith-coord",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Local coordination for parallel coding agents at scale: single-binary Go daemon, exclusive file claims, isolated worktrees, verified merges, and native macOS menu bar control plane.",
   "type": "module",
   "bin": {
