@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+- **`kith integrate --verify` and slow commits no longer report a false failure:** The client gave up on every daemon call after 4 seconds, so a longer test command printed an error while the merge carried on and landed. Calls that run Git now wait up to 2 minutes, and `integrate` waits according to its `--timeout`.
+- **Requests are not sent twice:** A rejected or timed-out call was always repeated. Commits, integrations and other calls that change state are now sent once. Reads and hook checks are still retried.
+- **`kith run` keeps one session:** Hooks inside `kith run` created a second session, so `kith commit` could not find the edits and the claims outlived the run.
+- **One slow `git diff` no longer holds up every session:** The `HEAD` check runs outside the engine lock with a 1.5 second limit. If it runs out of time, the notice is given on the next hook.
+- **macOS no longer throttles `kithd`:** The LaunchAgent is now `ProcessType` `Interactive`. Run `kith install` to update an existing one.
+- `kith integrate` no longer overwrites untracked or ignored files such as `.env` in the target checkout.
+- `kith integrate --into <branch>` works when that branch isn't checked out, and leaves the current checkout alone.
+- `kith integrate` run from a linked worktree could report success without merging anything.
+- `kith integrate` leaves the branch where it was if the checkout can't be updated, and refuses if the checkout switches branch during verification.
+- A daemon started from a Git hook could run every later commit against that hook's repository.
+- `kith commit` handles non-ASCII names, literal brackets such as `app/[id]/page.tsx`, symlinks and deleted directories. It refuses to run during a merge, refuses a directory holding a peer's locked file, and waits for a busy Git index.
+- Claiming a directory or an absolute path now protects those files. A path outside the repository is an error.
+- `app/[id]/page.tsx` and `app/[slug]/page.tsx` no longer conflict. `file:` marks a literal name containing `*`, `?` or braces.
+- An agent is no longer blocked by, or counted as a peer of, its own MCP session, and `kith_finish` finds its edits. This applies when the host process runs one agent.
+- Locks hold across case variants on case-insensitive disks, for tracked files that match `.gitignore`, and for writes over 2 MB.
+- The shell guard reads commands properly. It now catches `git stash`, `git reset HEAD~1 --hard`, `git restore <file>`, branch switches and merges, and no longer blocks commands that only mention `git commit`.
+- Only a mutex's holder can release it. Callers without a session no longer share one, and `kith mutex` queues commands within a session.
+- `releaseTask` frees the task's claims, and `kith claim` accepts `--agent` as the README shows.
+
 ## 0.5.1 (2026-12-26)
 
 - **Prevented false `Offline` menu bar flips and Git fork storms:** Bounded every `git status` and `git worktree list` call with context timeouts, parallelized cross-worktree overlap inspection (reusing the primary checkout scan and skipping `git worktree list` when `.git/worktrees` is empty), and added a 15-second stale-while-revalidate singleflight Git inspection cache in `kithd` (`status.all` warm latency ~2-13 ms). `kith-menubar` now debounces rapid hook broadcasts (`250 ms`), uses an 8-second RPC read timeout, and distinguishes unreachable sockets from transient busy timeouts.

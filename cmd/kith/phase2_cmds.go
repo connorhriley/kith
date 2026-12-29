@@ -172,7 +172,9 @@ func cmdIntegrate(args []string) int {
 	}
 	dc := daemon.NewClient(*sock)
 	var res merge.Result
-	if err := dc.Call("integrate", engine.IntegrateRequest{
+	// Integrations queue behind each other, so leave room for one ahead of this one.
+	wait := 2*time.Duration(*timeoutSec)*time.Second + time.Minute
+	if err := dc.CallTimeout("integrate", wait, engine.IntegrateRequest{
 		RepoDir:        target,
 		SessionID:      *session,
 		SourceBranch:   srcBranch,

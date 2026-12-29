@@ -12,7 +12,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/connorhriley/kith/internal/gitops"
 	"github.com/connorhriley/kith/internal/repo"
+	"github.com/connorhriley/kith/internal/worktree"
 )
 
 // Params configures a staged, verified integration of SourceBranch into the primary checkout.
@@ -67,15 +69,39 @@ func Integrate(p Params) Result {
 		return res
 	}
 
+	// checkout is the worktree that has the target branch checked out, or "" when none does. Only
+	// that worktree's files may change.
+	checkout := layout.CheckoutRoot
+	if res.TargetBranch != headBranch {
+		sha, err := gitOut(layout.CheckoutRoot, "rev-parse", "--verify", "refs/heads/"+res.TargetBranch)
+		if err != nil {
+			res.Diagnostics = fmt.Sprintf("target branch %q not found", res.TargetBranch)
+			return res
+		}
+		targetHead = strings.TrimSpace(sha)
+		trees, err := worktree.List(layout)
+		if err != nil {
+			res.Diagnostics = fmt.Sprintf("could not list worktrees: %v", err)
+			return res
+		}
+		checkout = ""
+		for _, t := range trees {
+			if t.Branch == res.TargetBranch {
+				checkout = t.Path
+				break
+			}
+		}
+	}
+
 	timeout := p.VerifyTimeout
 	if timeout <= 0 {
 		timeout = 3 * time.Minute
 	}
 
 	// Main-mode self verification (source == target): run verification directly without merging.
-	if res.SourceBranch == res.TargetBranch {
+	if res.SourceBranch == res.TargetBranch && checkout != "" {
 		if strings.TrimSpace(p.VerifyCmd) != "" {
-			if out, err := runVerify(layout.CheckoutRoot, p.VerifyCmd, timeout); err != nil {
+			if out, err := runVerify(checkout, p.VerifyCmd, timeout); err != nil {
 				res.Diagnostics = fmt.Sprintf("verification failed (%s): %s", p.VerifyCmd, trimDiag(out))
 				return res
 			}
@@ -123,24 +149,17 @@ func Integrate(p Params) Result {
 	}
 	mergedSHA = strings.TrimSpace(mergedSHA)
 
-	changedOut, err := gitOut(stageDir, "diff", "--name-only", targetHead+".."+mergedSHA)
+	changedOut, err := gitOut(stageDir, "diff", "--name-only", "-z", "--no-renames", targetHead+".."+mergedSHA)
 	if err != nil {
 		res.Diagnostics = fmt.Sprintf("could not compute changed files: %v", err)
 		return res
 	}
-	changed := nonEmptyLines(changedOut)
+	changed := gitops.SplitNul(changedOut)
 	res.ChangedFiles = changed
 
-	// Refuse ONLY if primary checkout has local dirty changes overlapping the files this merge touches.
-	dirtySet := dirtyPaths(layout.CheckoutRoot)
-	var overlap []string
-	for _, f := range changed {
-		if dirtySet[f] {
-			overlap = append(overlap, f)
-		}
-	}
-	if len(overlap) > 0 {
-		res.Diagnostics = fmt.Sprintf("target checkout has local changes overlapping integration files: %s", strings.Join(overlap, ", "))
+	// Refuse ONLY if the target checkout has local work in the files this merge touches.
+	if why := localWorkInTheWay(checkout, targetHead, mergedSHA, changed); why != "" {
+		res.Diagnostics = why
 		return res
 	}
 
@@ -152,11 +171,15 @@ func Integrate(p Params) Result {
 		}
 	}
 
-	// Re-check dirty overlaps right before promoting in case a local edit happened during verification.
-	dirtyAfter := dirtyPaths(layout.CheckoutRoot)
-	for _, f := range changed {
-		if dirtyAfter[f] {
-			res.Diagnostics = fmt.Sprintf("target checkout file %q changed during verification; retry integration", f)
+	// Look again: files or the checked-out branch may have changed while verification ran.
+	if why := localWorkInTheWay(checkout, targetHead, mergedSHA, changed); why != "" {
+		res.Diagnostics = why + " (changed during verification; retry integration)"
+		return res
+	}
+	if checkout != "" {
+		now, err := gitOut(checkout, "symbolic-ref", "--short", "-q", "HEAD")
+		if err != nil || strings.TrimSpace(now) != res.TargetBranch {
+			res.Diagnostics = fmt.Sprintf("checkout %s left branch %s during verification; retry integration", checkout, res.TargetBranch)
 			return res
 		}
 	}
@@ -168,24 +191,16 @@ func Integrate(p Params) Result {
 		return res
 	}
 
-	// Update ONLY the integrated files in the primary checkout index and working tree,
-	// preserving any unrelated dirty or untracked work in the primary checkout.
-	if len(changed) > 0 {
-		var presentInHead, deletedInHead []string
-		for _, f := range changed {
-			if _, err := gitOut(layout.CheckoutRoot, "cat-file", "-e", mergedSHA+":"+f); err == nil {
-				presentInHead = append(presentInHead, f)
-			} else {
-				deletedInHead = append(deletedInHead, f)
+	// Bring the checkout along the way a fast-forward does. Git refuses, before touching any file,
+	// if that would overwrite local work, and leaves unrelated staged and dirty files alone.
+	if checkout != "" {
+		if out, err := updateCheckout(checkout, targetHead, mergedSHA, false); err != nil {
+			if back, undoErr := gitOut(layout.CheckoutRoot, "update-ref", "-m", "kith integrate rollback", ref, targetHead, mergedSHA); undoErr != nil {
+				res.Diagnostics = fmt.Sprintf("%s moved to %s but its checkout could not be updated (%s) and the move could not be undone (%s)", res.TargetBranch, mergedSHA, trimDiag(out), trimDiag(back))
+				return res
 			}
-		}
-		if len(presentInHead) > 0 {
-			args := append([]string{"checkout", mergedSHA, "--"}, presentInHead...)
-			_, _ = gitOut(layout.CheckoutRoot, args...)
-		}
-		if len(deletedInHead) > 0 {
-			rmArgs := append([]string{"rm", "-q", "-f", "--ignore-unmatch", "--"}, deletedInHead...)
-			_, _ = gitOut(layout.CheckoutRoot, rmArgs...)
+			res.Diagnostics = fmt.Sprintf("could not update the %s checkout, so nothing was merged: %s", res.TargetBranch, trimDiag(out))
+			return res
 		}
 	}
 
@@ -226,10 +241,59 @@ func runVerify(dir, command string, timeout time.Duration) (string, error) {
 	}
 }
 
-func dirtyPaths(repoRoot string) map[string]bool {
-	out, err := gitOut(repoRoot, "status", "--porcelain=v1", "-z")
+// localWorkInTheWay explains why moving checkout to the merged commit would lose local work, or
+// returns "" when it is safe. When Git can't say, it is not safe.
+func localWorkInTheWay(checkout, from, to string, changed []string) string {
+	if checkout == "" || len(changed) == 0 {
+		return ""
+	}
+	dirty, err := dirtyPaths(checkout)
 	if err != nil {
-		return nil
+		return fmt.Sprintf("could not check the target checkout for local changes: %v", err)
+	}
+	added, err := gitOut(checkout, "diff", "--name-only", "-z", "--no-renames", "--diff-filter=A", from+".."+to)
+	if err != nil {
+		return fmt.Sprintf("could not list files added by the merge: %s", trimDiag(added))
+	}
+	// Status hides ignored files such as .env, and Git would overwrite them without asking.
+	for _, f := range gitops.SplitNul(added) {
+		if fi, err := os.Lstat(filepath.Join(checkout, filepath.FromSlash(f))); err == nil && !fi.IsDir() {
+			dirty[f] = true
+		}
+	}
+	var overlap []string
+	for _, f := range changed {
+		if dirty[f] {
+			overlap = append(overlap, f)
+		}
+	}
+	if len(overlap) > 0 {
+		return fmt.Sprintf("target checkout has local changes overlapping integration files: %s", strings.Join(overlap, ", "))
+	}
+	if out, err := updateCheckout(checkout, from, to, true); err != nil {
+		return fmt.Sprintf("target checkout cannot take this merge: %s", trimDiag(out))
+	}
+	return ""
+}
+
+// updateCheckout moves the index and files of a checkout between two commits.
+func updateCheckout(checkout, from, to string, dryRun bool) (string, error) {
+	args := []string{"read-tree", "-m", "-u"}
+	if dryRun {
+		args = append(args, "-n")
+	}
+	args = append(args, from, to)
+	return gitops.RetryIndexLock(func() (string, error) {
+		// Refresh first, or files whose timestamps alone changed look modified.
+		_, _ = gitOut(checkout, "update-index", "-q", "--refresh")
+		return gitOut(checkout, args...)
+	})
+}
+
+func dirtyPaths(repoRoot string) (map[string]bool, error) {
+	out, err := gitOut(repoRoot, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	if err != nil {
+		return nil, fmt.Errorf("git status: %s", trimDiag(out))
 	}
 	dirty := make(map[string]bool)
 	parts := strings.Split(out, "\x00")
@@ -246,7 +310,7 @@ func dirtyPaths(repoRoot string) map[string]bool {
 			dirty[filepath.ToSlash(parts[i])] = true
 		}
 	}
-	return dirty
+	return dirty, nil
 }
 
 func gitOut(dir string, args ...string) (string, error) {
@@ -255,18 +319,13 @@ func gitOut(dir string, args ...string) (string, error) {
 	cmd.Env = append(os.Environ(),
 		"GIT_TERMINAL_PROMPT=0",
 	)
-	out, err := cmd.CombinedOutput()
-	return string(out), err
-}
-
-func nonEmptyLines(s string) []string {
-	var out []string
-	for _, line := range strings.Split(s, "\n") {
-		if t := strings.TrimSpace(line); t != "" {
-			out = append(out, t)
-		}
+	// Keep warnings on stderr out of values read from stdout.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return stderr.String() + stdout.String(), err
 	}
-	return out
+	return stdout.String(), nil
 }
 
 func trimDiag(s string) string {

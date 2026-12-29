@@ -7,6 +7,40 @@ import (
 
 const SymbolPrefix = "symbol:"
 
+// LiteralPrefix marks a path whose glob characters are ordinary filename characters.
+const LiteralPrefix = "file:"
+
+// Brackets are absent on purpose: `app/[id]/page.tsx` is a filename, not a character class.
+const metaChars = "*?{}"
+
+// Literal returns the pattern that claims exactly path, even if its name holds glob characters.
+func Literal(path string) string {
+	p := cleanPath(path)
+	if strings.ContainsAny(p, metaChars) || strings.HasPrefix(p, LiteralPrefix) || IsSymbol(p) {
+		return LiteralPrefix + p
+	}
+	return p
+}
+
+// LiteralPath returns the single file path a pattern names, or false for globs and symbols.
+func LiteralPath(pattern string) (string, bool) {
+	if strings.HasPrefix(pattern, LiteralPrefix) {
+		return cleanPath(strings.TrimPrefix(pattern, LiteralPrefix)), true
+	}
+	if IsSymbol(pattern) || strings.ContainsAny(pattern, metaChars) {
+		return "", false
+	}
+	return pattern, true
+}
+
+// FoldCase lowercases the path part of a pattern; symbol names keep their case.
+func FoldCase(pattern string) string {
+	if file, sym, ok := ParseSymbol(pattern); ok {
+		return SymbolPrefix + strings.ToLower(file) + "#" + sym
+	}
+	return strings.ToLower(pattern)
+}
+
 // IsSymbol reports whether pattern is a symbol-scoped claim (`symbol:<file>#<name>`).
 func IsSymbol(pattern string) bool {
 	return strings.HasPrefix(pattern, SymbolPrefix)
@@ -27,10 +61,8 @@ func ParseSymbol(pattern string) (file, symbol string, ok bool) {
 
 // IsLiteral reports whether pattern contains no glob metacharacters and is not a symbol scope.
 func IsLiteral(pattern string) bool {
-	if IsSymbol(pattern) {
-		return false
-	}
-	return !strings.ContainsAny(pattern, "*?[]{}")
+	_, ok := LiteralPath(pattern)
+	return ok
 }
 
 // Normalize cleans a file or glob pattern into canonical forward-slash repo-relative form.
@@ -42,6 +74,9 @@ func Normalize(raw string) string {
 			return SymbolPrefix + file + "#" + sym
 		}
 		return s
+	}
+	if strings.HasPrefix(s, LiteralPrefix) {
+		return Literal(strings.TrimPrefix(s, LiteralPrefix))
 	}
 	return cleanPath(s)
 }
@@ -135,7 +170,7 @@ func matchSegment(pat, name string) bool {
 			return false
 		}
 	}
-	ok, err := path.Match(pat, name)
+	ok, err := path.Match(strings.ReplaceAll(pat, "[", "\\["), name)
 	if err != nil {
 		return pat == name
 	}
@@ -159,25 +194,30 @@ func Overlaps(rawA, rawB string) bool {
 	case isSymA && isSymB:
 		return fileA == fileB && symA == symB
 	case isSymA:
-		return Match(b, fileA)
+		return covers(b, fileA)
 	case isSymB:
-		return Match(a, fileB)
+		return covers(a, fileB)
 	}
 
 	if a == "**" || b == "**" {
 		return true
 	}
-	if IsLiteral(a) && IsLiteral(b) {
-		return a == b
+	if p, ok := LiteralPath(a); ok {
+		return covers(b, p)
 	}
-	if IsLiteral(a) {
-		return Match(b, a)
-	}
-	if IsLiteral(b) {
-		return Match(a, b)
+	if p, ok := LiteralPath(b); ok {
+		return covers(a, p)
 	}
 	// Both are globs: intersect segment-by-segment conservatively and exactly for common prefix/suffix forms.
 	return globsIntersect(strings.Split(a, "/"), strings.Split(b, "/"))
+}
+
+// covers reports whether pattern includes the literal file path.
+func covers(pattern, file string) bool {
+	if p, ok := LiteralPath(pattern); ok {
+		return p == file
+	}
+	return Match(pattern, file)
 }
 
 func globsIntersect(a, b []string) bool {
@@ -214,10 +254,10 @@ func segmentsCanOverlap(a, b string) bool {
 	if a == b || a == "*" || b == "*" {
 		return true
 	}
-	if !strings.ContainsAny(a, "*?[]{}") {
+	if !strings.ContainsAny(a, metaChars) {
 		return matchSegment(b, a)
 	}
-	if !strings.ContainsAny(b, "*?[]{}") {
+	if !strings.ContainsAny(b, metaChars) {
 		return matchSegment(a, b)
 	}
 	// Check literal prefix and suffix compatibility for two wildcard segments (e.g. `*.ts` vs `*.py`).
@@ -242,7 +282,7 @@ func segmentsCanOverlap(a, b string) bool {
 
 func literalAffixes(seg string) (prefix, suffix string) {
 	for i := 0; i < len(seg); i++ {
-		if strings.ContainsRune("*?[]{}", rune(seg[i])) {
+		if strings.IndexByte(metaChars, seg[i]) >= 0 {
 			prefix = seg[:i]
 			break
 		}
@@ -251,7 +291,7 @@ func literalAffixes(seg string) (prefix, suffix string) {
 		}
 	}
 	for i := len(seg) - 1; i >= 0; i-- {
-		if strings.ContainsRune("*?[]{}", rune(seg[i])) {
+		if strings.IndexByte(metaChars, seg[i]) >= 0 {
 			suffix = seg[i+1:]
 			break
 		}

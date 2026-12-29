@@ -120,3 +120,12 @@ func TestEnsureMacAppBundleCreatesValidBundle(t *testing.T) {
 		t.Fatalf("expected valid embedded AppIcon.icns (len=%d err=%v)", len(iconBytes), err)
 	}
 }
+
+func TestDaemonLaunchAgentIsNotThrottled(t *testing.T) {
+	plist := daemonLaunchAgentPlist("/opt/homebrew/bin/kith")
+	for _, want := range []string{"<key>ProcessType</key>\n  <string>Interactive</string>", "<string>/opt/homebrew/bin/kith</string>"} {
+		if !strings.Contains(plist, want) {
+			t.Fatalf("LaunchAgent missing %q:\n%s", want, plist)
+		}
+	}
+}

@@ -249,9 +249,14 @@ func (s *Server) callTool(name string, args map[string]any) (any, bool) {
 		return res, !res.OK
 
 	case "kith_resource":
+		// Leases need an owner even before kith_work, or two agents would share one.
+		owner := sessID
+		if owner == "" {
+			owner = fmt.Sprintf("mcp-conn-%d", os.Getpid())
+		}
 		req := engine.ResourceRequest{
 			RepoDir:    repoDir,
-			SessionID:  sessID,
+			SessionID:  owner,
 			Action:     strArg(args, "action"),
 			Name:       strArg(args, "name"),
 			Token:      strArg(args, "token"),

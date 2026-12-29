@@ -33,6 +33,10 @@ type Options struct {
 	Stderr      io.Writer
 }
 
+// maxPayloadBytes must hold a whole file being written: a cut-off payload can't be parsed, and the
+// edit would go through unchecked.
+const maxPayloadBytes = 64 * 1024 * 1024
+
 type hookPayload struct {
 	SessionID      string `json:"session_id"`
 	ConversationID string `json:"conversation_id"`
@@ -65,7 +69,7 @@ func Run(opts Options) int {
 
 	var payload hookPayload
 	if opts.Stdin != nil {
-		if raw, err := io.ReadAll(io.LimitReader(opts.Stdin, 2*1024*1024)); err == nil {
+		if raw, err := io.ReadAll(io.LimitReader(opts.Stdin, maxPayloadBytes)); err == nil {
 			trimmed := strings.TrimSpace(string(raw))
 			if trimmed != "" {
 				_ = json.Unmarshal([]byte(trimmed), &payload)
@@ -225,7 +229,7 @@ func runAdvisoryPreCommit(opts Options) int {
 	if err != nil {
 		return 0
 	}
-	cmd := exec.Command("git", "diff", "--cached", "--name-only")
+	cmd := exec.Command("git", "-c", "core.quotePath=false", "diff", "--cached", "--name-only")
 	cmd.Dir = layout.CheckoutRoot
 	out, err := cmd.Output()
 	if err != nil {

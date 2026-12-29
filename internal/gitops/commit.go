@@ -2,13 +2,14 @@ package gitops
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"regexp"
 	"strings"
+	"time"
 
 	"github.com/connorhriley/kith/internal/repo"
 )
@@ -27,6 +28,7 @@ type CommitResult struct {
 	Branch         string   `json:"branch,omitempty"`
 	CommittedFiles []string `json:"committedFiles,omitempty"`
 	Error          string   `json:"error,omitempty"`
+	Warning        string   `json:"warning,omitempty"`
 }
 
 // CommitScopedFiles commits ONLY the specified files using an isolated temporary
@@ -51,17 +53,24 @@ func CommitScopedFiles(p CommitParams) CommitResult {
 		return CommitResult{OK: false, Error: "cannot scoped-commit on detached HEAD"}
 	}
 
+	// A single-parent commit here would silently drop the branch being merged.
+	if _, err := os.Stat(filepath.Join(layout.GitDir, "MERGE_HEAD")); err == nil {
+		return CommitResult{OK: false, Error: "a merge is in progress in this checkout; finish it with git commit or cancel it with git merge --abort first"}
+	}
+
 	// Normalize and deduplicate file paths safely within the repo.
 	seen := make(map[string]bool, len(p.Files))
 	files := make([]string, 0, len(p.Files))
 	for _, raw := range p.Files {
-		rel, err := repo.NormalizeRelPath(layout.CheckoutRoot, raw)
+		rels, err := repo.CommitPaths(layout.CheckoutRoot, raw)
 		if err != nil {
 			return CommitResult{OK: false, Error: err.Error()}
 		}
-		if !seen[rel] {
-			seen[rel] = true
-			files = append(files, rel)
+		for _, rel := range rels {
+			if !seen[rel] {
+				seen[rel] = true
+				files = append(files, rel)
+			}
 		}
 	}
 
@@ -91,24 +100,24 @@ func CommitScopedFiles(p CommitParams) CommitResult {
 		}
 	}
 	if len(existing) > 0 {
-		args := append([]string{"add", "--"}, existing...)
+		args := append([]string{"--literal-pathspecs", "add", "--"}, existing...)
 		if out, err := runGit(layout.CheckoutRoot, env, nil, args...); err != nil {
 			return CommitResult{OK: false, Error: fmt.Sprintf("git add failed: %s", strings.TrimSpace(out))}
 		}
 	}
 	if len(deleted) > 0 {
-		args := append([]string{"update-index", "--force-remove", "--"}, deleted...)
+		args := append([]string{"--literal-pathspecs", "rm", "-r", "-q", "-f", "--cached", "--ignore-unmatch", "--"}, deleted...)
 		if out, err := runGit(layout.CheckoutRoot, env, nil, args...); err != nil {
-			return CommitResult{OK: false, Error: fmt.Sprintf("git update-index remove failed: %s", strings.TrimSpace(out))}
+			return CommitResult{OK: false, Error: fmt.Sprintf("git rm failed: %s", strings.TrimSpace(out))}
 		}
 	}
 
 	// 3. Verify at least one file actually differs from HEAD.
-	diffOut, err := runGit(layout.CheckoutRoot, env, nil, "diff-index", "--cached", "--name-only", headSHA, "--")
+	diffOut, err := runGit(layout.CheckoutRoot, env, nil, "diff-index", "--cached", "--name-only", "-z", headSHA, "--")
 	if err != nil {
 		return CommitResult{OK: false, Error: fmt.Sprintf("git diff-index failed: %s", strings.TrimSpace(diffOut))}
 	}
-	changed := nonEmptyLines(diffOut)
+	changed := SplitNul(diffOut)
 	if len(changed) == 0 {
 		return CommitResult{OK: false, Error: "none of the specified files have changes relative to HEAD"}
 	}
@@ -134,14 +143,21 @@ func CommitScopedFiles(p CommitParams) CommitResult {
 
 	// 6. Resync only the committed files in the shared .git/index so git status stays clean for them
 	// without disturbing unrelated staged work from sibling sessions.
-	resetArgs := append([]string{"reset", "-q", "HEAD", "--"}, changed...)
-	_, _ = runGit(layout.CheckoutRoot, nil, nil, resetArgs...)
+	// A stale index would show these files as staged reversals, and the next plain git commit would undo them.
+	warning := ""
+	resetArgs := append([]string{"--literal-pathspecs", "reset", "-q", "HEAD", "--"}, changed...)
+	if out, err := RetryIndexLock(func() (string, error) {
+		return runGit(layout.CheckoutRoot, nil, nil, resetArgs...)
+	}); err != nil {
+		warning = fmt.Sprintf("committed, but the Git index could not be updated (%s). Run `git reset -q` before using git commit, or it will undo this commit", strings.TrimSpace(out))
+	}
 
 	return CommitResult{
 		OK:             true,
 		CommitSHA:      commitSHA,
 		Branch:         branch,
 		CommittedFiles: changed,
+		Warning:        warning,
 	}
 }
 
@@ -150,51 +166,29 @@ func ChangedFilesBetween(repoRoot, oldSHA, newSHA string, limit int) []string {
 	if oldSHA == "" || newSHA == "" || oldSHA == newSHA {
 		return nil
 	}
-	out, err := runGit(repoRoot, nil, nil, "diff", "--name-only", oldSHA+".."+newSHA)
-	if err != nil {
-		return nil
-	}
-	lines := nonEmptyLines(out)
-	if limit > 0 && len(lines) > limit {
-		return lines[:limit]
-	}
-	return lines
+	files, _ := ChangedFilesBetweenContext(context.Background(), repoRoot, oldSHA, newSHA, limit)
+	return files
 }
 
-var (
-	destructiveGitResetRe    = regexp.MustCompile(`(?i)\bgit\b[^;&|\n]*\breset\s+--hard\b`)
-	destructiveGitCleanRe    = regexp.MustCompile(`(?i)\bgit\b[^;&|\n]*\bclean\s+-[a-z]*f`)
-	destructiveGitCheckoutRe = regexp.MustCompile(`(?i)\bgit\b[^;&|\n]*\b(?:checkout|restore)\b[^;&|\n]*(?:\s--\s|\s\.\s*$|\s\.\s*[;&|])`)
-	destructiveGitRebaseRe   = regexp.MustCompile(`(?i)\bgit\b[^;&|\n]*\b(?:rebase|stash\s+(?:drop|clear)|branch\s+-D)\b`)
-	destructiveGitCommitRe   = regexp.MustCompile(`(?i)\bgit\b[^;&|\n]*\bcommit\b`)
-	destructiveGitAddAllRe   = regexp.MustCompile(`(?i)\bgit\b[^;&|\n]*\badd\s+(?:-A|--all|\.)(?:\s|$|[;&|])`)
-)
-
-// CheckSharedBashSafety catches destructive git commands that would clobber sibling agents
-// in a shared checkout. Returns (safe, reason).
-func CheckSharedBashSafety(command string, hasPeers bool, inIsolatedWorktree bool, sessionID string) (bool, string) {
-	if inIsolatedWorktree || !hasPeers {
-		return true, ""
+// ChangedFilesBetweenContext is ChangedFilesBetween bounded by ctx. The error wraps ctx.Err()
+// when Git was cut off, so callers can tell "nothing changed" from "ran out of time".
+func ChangedFilesBetweenContext(ctx context.Context, repoRoot, oldSHA, newSHA string, limit int) ([]string, error) {
+	cmd := exec.CommandContext(ctx, "git", "diff", "--name-only", "-z", oldSHA+".."+newSHA)
+	cmd.Dir = repoRoot
+	cmd.WaitDelay = 300 * time.Millisecond
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
 	}
-	cmd := strings.TrimSpace(command)
-	if cmd == "" {
-		return true, ""
+	lines := SplitNul(string(out))
+	if limit > 0 && len(lines) > limit {
+		lines = lines[:limit]
 	}
-	switch {
-	case destructiveGitResetRe.MatchString(cmd):
-		return false, "git reset --hard is blocked in a shared checkout while sibling sessions are active."
-	case destructiveGitCleanRe.MatchString(cmd):
-		return false, "git clean -f is blocked in a shared checkout while sibling sessions are active."
-	case destructiveGitCheckoutRe.MatchString(cmd):
-		return false, "Destructive git checkout/restore is blocked in a shared checkout while sibling sessions are active."
-	case destructiveGitRebaseRe.MatchString(cmd):
-		return false, "git rebase / branch -D / stash drop is blocked in a shared checkout while sibling sessions are active."
-	case destructiveGitAddAllRe.MatchString(cmd):
-		return false, fmt.Sprintf("Staging the entire shared tree is blocked while sibling sessions are active. Commit only your files with: kith commit --session %s -m \"<message>\"", sessionID)
-	case destructiveGitCommitRe.MatchString(cmd) && !strings.Contains(cmd, "GIT_INDEX_FILE="):
-		return false, fmt.Sprintf("Direct git commit on the shared index risks sweeping in sibling edits. Use: kith commit --session %s -m \"<message>\"", sessionID)
-	}
-	return true, ""
+	return lines, nil
 }
 
 func runGit(dir string, env []string, stdin []byte, args ...string) (string, error) {
@@ -206,16 +200,36 @@ func runGit(dir string, env []string, stdin []byte, args ...string) (string, err
 	if stdin != nil {
 		cmd.Stdin = bytes.NewReader(stdin)
 	}
-	out, err := cmd.CombinedOutput()
-	return string(out), err
+	// Git prints warnings on stderr even when it succeeds; mixed into stdout they corrupt SHAs and paths.
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout, cmd.Stderr = &stdout, &stderr
+	if err := cmd.Run(); err != nil {
+		return stderr.String() + stdout.String(), err
+	}
+	return stdout.String(), nil
 }
 
-func nonEmptyLines(s string) []string {
+// indexLockWait bounds how long Kith waits for another Git process to let go of the index.
+var indexLockWait = 3 * time.Second
+
+// RetryIndexLock runs a Git step again while another process holds the index lock.
+func RetryIndexLock(run func() (string, error)) (string, error) {
+	deadline := time.Now().Add(indexLockWait)
+	for {
+		out, err := run()
+		if err == nil || !strings.Contains(out, "index.lock") || time.Now().After(deadline) {
+			return out, err
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+// SplitNul splits the output of a Git command run with -z.
+func SplitNul(s string) []string {
 	var out []string
-	for _, line := range strings.Split(s, "\n") {
-		t := strings.TrimSpace(line)
-		if t != "" {
-			out = append(out, t)
+	for _, p := range strings.Split(s, "\x00") {
+		if p != "" {
+			out = append(out, p)
 		}
 	}
 	return out

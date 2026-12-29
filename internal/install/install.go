@@ -405,8 +405,10 @@ func upsertCodexTOML(filePath, bin string, dryRun bool) error {
 	return os.WriteFile(filePath, []byte(content), 0o600)
 }
 
-func installDaemonLaunchAgent(plistPath, bin string, dryRun bool) error {
-	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+// daemonLaunchAgentPlist renders the kithd LaunchAgent. ProcessType is Interactive because every
+// agent edit waits on this daemon; launchd throttles CPU and disk I/O for jobs that leave it unset.
+func daemonLaunchAgentPlist(bin string) string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
@@ -421,6 +423,8 @@ func installDaemonLaunchAgent(plistPath, bin string, dryRun bool) error {
   <true/>
   <key>KeepAlive</key>
   <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
   <key>StandardOutPath</key>
   <string>/tmp/kith-daemon.log</string>
   <key>StandardErrorPath</key>
@@ -428,6 +432,10 @@ func installDaemonLaunchAgent(plistPath, bin string, dryRun bool) error {
 </dict>
 </plist>
 `, bin)
+}
+
+func installDaemonLaunchAgent(plistPath, bin string, dryRun bool) error {
+	plist := daemonLaunchAgentPlist(bin)
 	if dryRun {
 		return nil
 	}

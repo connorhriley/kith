@@ -134,6 +134,47 @@ func NormalizeRelPath(repoRoot, rawPath string) (string, error) {
 	return rel, nil
 }
 
+// CommitPaths returns the repo-relative paths a commit of rawPath covers. For a symlink that is the
+// link itself plus the in-repo file it points at, since an edit through the link lands there.
+func CommitPaths(repoRoot, rawPath string) ([]string, error) {
+	root := cleanReal(repoRoot)
+	candidate := strings.TrimSpace(rawPath)
+	if candidate != "" && !filepath.IsAbs(candidate) {
+		candidate = filepath.Join(root, candidate)
+	}
+	if fi, err := os.Lstat(candidate); err == nil && fi.Mode()&os.ModeSymlink != 0 {
+		link := filepath.Join(cleanReal(filepath.Dir(candidate)), filepath.Base(candidate))
+		rel, err := filepath.Rel(root, link)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, "../") {
+			return nil, fmt.Errorf("path %q is outside repository %q", rawPath, root)
+		}
+		paths := []string{filepath.ToSlash(rel)}
+		if target, err := NormalizeRelPath(repoRoot, rawPath); err == nil {
+			if fi, err := os.Stat(candidate); err == nil && fi.Mode().IsRegular() {
+				paths = append(paths, target)
+			}
+		}
+		return paths, nil
+	}
+	rel, err := NormalizeRelPath(repoRoot, rawPath)
+	if err != nil {
+		return nil, err
+	}
+	return []string{rel}, nil
+}
+
+// ClearGitEnv drops Git variables inherited from a hook. Left in place, a daemon started from one
+// repository's hook would run every later Git command against that repository's index.
+func ClearGitEnv() {
+	for _, name := range []string{
+		"GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_PREFIX", "GIT_NAMESPACE",
+		"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES", "GIT_QUARANTINE_PATH",
+		"GIT_LITERAL_PATHSPECS", "GIT_AUTHOR_DATE", "GIT_COMMITTER_DATE",
+	} {
+		_ = os.Unsetenv(name)
+	}
+}
+
 // ReadHead reads the current HEAD commit SHA and branch name directly from .git/HEAD
 // without spawning git. Returns ("", "", false) if unavailable (e.g. unborn branch).
 func ReadHead(layout *Layout) (sha string, branch string, ok bool) {
@@ -162,7 +203,7 @@ func ReadHead(layout *Layout) (sha string, branch string, ok bool) {
 }
 
 // IsIgnored checks whether relPath is ignored by Git. Fast-paths obvious internal/build dirs
-// before falling back to `git check-ignore`.
+// (a tracked file is never ignored, whatever .gitignore says) before falling back to `git check-ignore`.
 func IsIgnored(repoRoot, relPath string) bool {
 	p := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
 	if p == ".git" || strings.HasPrefix(p, ".git/") || p == ".coord" || strings.HasPrefix(p, ".coord/") {
@@ -171,7 +212,7 @@ func IsIgnored(repoRoot, relPath string) bool {
 	if strings.HasPrefix(p, "node_modules/") || strings.Contains(p, "/node_modules/") {
 		return true
 	}
-	cmd := exec.Command("git", "check-ignore", "-q", "--no-index", "--", p)
+	cmd := exec.Command("git", "check-ignore", "-q", "--", p)
 	cmd.Dir = repoRoot
 	err := cmd.Run()
 	return err == nil

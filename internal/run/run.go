@@ -70,6 +70,7 @@ func RunMutex(opts MutexOptions) int {
 			SessionID:  sessID,
 			Action:     "acquire_mutex",
 			Name:       opts.MutexName,
+			Exclusive:  true,
 			TTLSeconds: int(ttl.Seconds()),
 		}, &res)
 		if err != nil {
@@ -126,6 +127,7 @@ func RunMutex(opts MutexOptions) int {
 					SessionID:  sessID,
 					Action:     "acquire_mutex",
 					Name:       opts.MutexName,
+					Token:      token,
 					TTLSeconds: int(ttl.Seconds()),
 				}, &ignored)
 			}

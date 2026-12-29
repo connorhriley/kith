@@ -200,7 +200,7 @@ func TestDaemonSigkillCrashRecoveryAndPersistence(t *testing.T) {
 	deadline := time.Now().Add(5 * time.Second)
 	var ping1 PingResult
 	for time.Now().Before(deadline) {
-		if err := client.callOnce("ping", nil, &ping1); err == nil && ping1.PID > 0 {
+		if err := client.callOnce("ping", defaultTimeout, nil, &ping1); err == nil && ping1.PID > 0 {
 			break
 		}
 		time.Sleep(40 * time.Millisecond)
@@ -212,7 +212,7 @@ func TestDaemonSigkillCrashRecoveryAndPersistence(t *testing.T) {
 
 	// Populate durable state: session + lock + handoff + workflowMode + enforcement.
 	var pre engine.PreHookResponse
-	if err := client.callOnce("hook.pre", engine.PreHookRequest{
+	if err := client.callOnce("hook.pre", defaultTimeout, engine.PreHookRequest{
 		RepoDir: repoDir, Client: "claude", SessionID: "survivor", PID: os.Getpid(),
 		ToolName: "Edit", FilePath: filepath.Join(repoDir, "src", "shared.ts"),
 	}, &pre); err != nil || !pre.Allowed {
@@ -220,17 +220,17 @@ func TestDaemonSigkillCrashRecoveryAndPersistence(t *testing.T) {
 		t.Fatalf("hook.pre failed: %v %+v", err, pre)
 	}
 	var modeRes map[string]string
-	if err := client.callOnce("mode.set", map[string]string{"repoDir": repoDir, "mode": "worktrees"}, &modeRes); err != nil {
+	if err := client.callOnce("mode.set", defaultTimeout, map[string]string{"repoDir": repoDir, "mode": "worktrees"}, &modeRes); err != nil {
 		_ = d1.Process.Kill()
 		t.Fatalf("mode.set failed: %v", err)
 	}
 	var enfRes map[string]string
-	if err := client.callOnce("config.set", map[string]string{"enforcement": "warn"}, &enfRes); err != nil {
+	if err := client.callOnce("config.set", defaultTimeout, map[string]string{"enforcement": "warn"}, &enfRes); err != nil {
 		_ = d1.Process.Kill()
 		t.Fatalf("config.set failed: %v", err)
 	}
 	var ho store.HandoffRecord
-	if err := client.callOnce("handoff.write", engine.HandoffRequest{
+	if err := client.callOnce("handoff.write", defaultTimeout, engine.HandoffRequest{
 		RepoDir: repoDir, SessionID: pre.SessionID, Kind: "note", Summary: "survives sigkill",
 	}, &ho); err != nil {
 		_ = d1.Process.Kill()
@@ -250,7 +250,7 @@ func TestDaemonSigkillCrashRecoveryAndPersistence(t *testing.T) {
 		t.Fatalf("start daemon 2: %v", err)
 	}
 	t.Cleanup(func() {
-		_ = client.callOnce("shutdown", nil, nil)
+		_ = client.callOnce("shutdown", defaultTimeout, nil, nil)
 		_ = d2.Process.Kill()
 		_, _ = d2.Process.Wait()
 	})
@@ -258,7 +258,7 @@ func TestDaemonSigkillCrashRecoveryAndPersistence(t *testing.T) {
 	var ping2 PingResult
 	deadline = time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		if err := client.callOnce("ping", nil, &ping2); err == nil && ping2.PID > 0 && ping2.PID != ping1.PID {
+		if err := client.callOnce("ping", defaultTimeout, nil, &ping2); err == nil && ping2.PID > 0 && ping2.PID != ping1.PID {
 			break
 		}
 		time.Sleep(40 * time.Millisecond)
@@ -269,7 +269,7 @@ func TestDaemonSigkillCrashRecoveryAndPersistence(t *testing.T) {
 
 	// Confirm every piece of durable state survived the crash.
 	var ws engine.WorkspaceStatus
-	if err := client.callOnce("status.all", map[string]string{"focusDir": repoDir}, &ws); err != nil {
+	if err := client.callOnce("status.all", defaultTimeout, map[string]string{"focusDir": repoDir}, &ws); err != nil {
 		t.Fatalf("status.all after recovery: %v", err)
 	}
 	if ws.EnforcementMode != "warn" {

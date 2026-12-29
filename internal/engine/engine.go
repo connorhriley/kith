@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha1"
 	"encoding/hex"
@@ -29,6 +30,7 @@ const (
 	LockRenewWindow   = 60 * time.Second
 	MaxRecentFiles    = 32
 	MaxTouchedFiles   = 128
+	headDiffTimeout   = 1500 * time.Millisecond
 )
 
 // UpdateEvent is broadcast over the daemon socket to live UI subscribers (menubar, kith top).
@@ -87,6 +89,7 @@ type Engine struct {
 	ports           map[string]*PortLease           // repoCommonDir + "\x00" + service
 	commitLocks     map[string]*sync.Mutex          // per-repo commit serializer
 	legacyChecked   map[string]bool                 // per-repo O(1) guard for one-time legacy import
+	caseFolds       map[string]bool                 // per-repo: does the filesystem ignore case?
 	enforcementMode string                          // global default: block | warn | off
 	startedAt       int64
 	ignoreMu        sync.RWMutex
@@ -111,6 +114,7 @@ func New(st *store.Store) (*Engine, error) {
 		ports:           make(map[string]*PortLease),
 		commitLocks:     make(map[string]*sync.Mutex),
 		legacyChecked:   make(map[string]bool),
+		caseFolds:       make(map[string]bool),
 		enforcementMode: "block",
 		startedAt:       time.Now().UnixMilli(),
 		ignoreCache:     make(map[string]ignoreEntry),
@@ -573,13 +577,15 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 		relFile = rel
 	}
 
+	head := e.scanHeadMove(layout, req.SessionID, req.Scope, key)
+
 	e.mu.Lock()
 	e.ensureRepoLocked(layout)
 	worktree := ""
 	if layout.IsLinkedWorktree {
 		worktree = layout.CheckoutRoot
 	}
-	sess, newlyJoined := e.upsertSessionLocked(layout, req.Client, key, req.PID, ephemeral, worktree)
+	sess, newlyJoined := e.hookSessionLocked(layout, req.Client, req.SessionID, req.Scope, key, req.PID, ephemeral, worktree)
 
 	var notices []string
 	peerCount := e.countRepoPeersLocked(layout.CommonGitDir, sess.ID)
@@ -588,13 +594,13 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 	}
 
 	// Check HEAD drift once per new HEAD SHA.
-	if drift := e.consumeHeadDriftLocked(layout, sess, relFile); drift != "" {
+	if drift := e.consumeHeadDriftLocked(head, sess, relFile); drift != "" {
 		notices = append(notices, drift)
 	}
 
 	// 1. Pre-Edit file lock check & auto-acquire.
 	if isEdit && relFile != "" {
-		if conflict := e.findConflictingLockLocked(layout.CommonGitDir, sess.ID, relFile); conflict != nil {
+		if conflict := e.findConflictingLockLocked(layout.CommonGitDir, sess.ID, glob.Literal(relFile)); conflict != nil {
 			owner := e.sessions[conflict.OwnerSessionID]
 			detail := formatLockConflict(relFile, conflict, owner, e.activeTaskForSessionLocked(conflict.OwnerSessionID))
 			_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, sess.ID, "lock_conflict", map[string]any{
@@ -611,7 +617,7 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 		}
 
 		// Acquire exclusive lock unless already held by this session with >60s left.
-		changed := e.ensureFileLockLocked(layout, sess, relFile, "Auto-locked on "+req.ToolName)
+		changed := e.ensureFileLockLocked(layout, sess, glob.Literal(relFile), "Auto-locked on "+req.ToolName)
 		recordFileTouch(sess, relFile)
 		if changed {
 			_ = e.store.UpsertSession(*sess)
@@ -675,20 +681,22 @@ func (e *Engine) HandlePostHook(req PostHookRequest) PostHookResponse {
 		}
 	}
 
+	head := e.scanHeadMove(layout, req.SessionID, req.Scope, key)
+
 	e.mu.Lock()
 	e.ensureRepoLocked(layout)
 	worktree := ""
 	if layout.IsLinkedWorktree {
 		worktree = layout.CheckoutRoot
 	}
-	sess, _ := e.upsertSessionLocked(layout, req.Client, key, req.PID, ephemeral, worktree)
+	sess, _ := e.hookSessionLocked(layout, req.Client, req.SessionID, req.Scope, key, req.PID, ephemeral, worktree)
 	changed := false
 	if relFile != "" {
 		if recordFileTouch(sess, relFile) {
 			changed = true
 		}
 	}
-	drift := e.consumeHeadDriftLocked(layout, sess, relFile)
+	drift := e.consumeHeadDriftLocked(head, sess, relFile)
 	if changed || drift != "" {
 		_ = e.store.UpsertSession(*sess)
 	}
@@ -720,7 +728,7 @@ func (e *Engine) HandleStopHook(req StopHookRequest) {
 	e.mu.Lock()
 	var touchedRepos []string
 	for id, s := range e.sessions {
-		if s.SessionKey != key {
+		if s.SessionKey != key && !(id == req.SessionID && strings.TrimSpace(req.Scope) == "") {
 			continue
 		}
 		hasTask := e.activeTaskForSessionLocked(id) != nil
@@ -788,6 +796,10 @@ func (e *Engine) HandleClaim(req ClaimRequest) (ClaimResponse, error) {
 	if err != nil {
 		return ClaimResponse{}, err
 	}
+	patterns, err := claimPatterns(layout, req.Patterns)
+	if err != nil && !req.Release {
+		return ClaimResponse{}, err
+	}
 	e.mu.Lock()
 	e.ensureRepoLocked(layout)
 	sess := e.resolveOrCreateSessionLocked(layout, req.SessionID, req.Client, req.PID)
@@ -804,8 +816,13 @@ func (e *Engine) HandleClaim(req ClaimRequest) (ClaimResponse, error) {
 			_ = e.store.DeleteLocksForSession(sess.ID)
 		} else {
 			want := make(map[string]bool, len(req.Patterns))
+			for _, p := range patterns {
+				want[p] = true
+			}
 			for _, p := range req.Patterns {
-				want[glob.Normalize(p)] = true
+				// Match as written too, and as a directory that has since been deleted.
+				n := glob.Normalize(p)
+				want[n], want[n+"/**"] = true, true
 			}
 			for id, l := range e.locks {
 				if l.OwnerSessionID == sess.ID && want[l.Pattern] {
@@ -824,11 +841,7 @@ func (e *Engine) HandleClaim(req ClaimRequest) (ClaimResponse, error) {
 
 	normalized := make([]string, 0, len(req.Patterns))
 	var conflicts []ClaimConflict
-	for _, raw := range req.Patterns {
-		p := glob.Normalize(raw)
-		if p == "" {
-			continue
-		}
+	for _, p := range patterns {
 		if c := e.findConflictingLockLocked(layout.CommonGitDir, sess.ID, p); c != nil {
 			conflicts = append(conflicts, ClaimConflict{
 				Requested: p,
@@ -882,6 +895,10 @@ func (e *Engine) HandleBeginWork(req BeginWorkRequest) (BeginWorkResponse, error
 	if err != nil {
 		return BeginWorkResponse{}, err
 	}
+	scopes, err := claimPatterns(layout, req.ScopeGlobs)
+	if err != nil {
+		return BeginWorkResponse{}, err
+	}
 	now := time.Now().UnixMilli()
 	e.mu.Lock()
 	e.ensureRepoLocked(layout)
@@ -889,11 +906,7 @@ func (e *Engine) HandleBeginWork(req BeginWorkRequest) (BeginWorkResponse, error
 
 	var conflicts []ClaimConflict
 	cleanScopes := make([]string, 0, len(req.ScopeGlobs))
-	for _, raw := range req.ScopeGlobs {
-		p := glob.Normalize(raw)
-		if p == "" {
-			continue
-		}
+	for _, p := range scopes {
 		if c := e.findConflictingLockLocked(layout.CommonGitDir, sess.ID, p); c != nil {
 			conflicts = append(conflicts, ClaimConflict{
 				Requested: p,
@@ -1020,10 +1033,17 @@ func (e *Engine) HandleWriteHandoff(req HandoffRequest) (*store.HandoffRecord, e
 	}
 	if req.ReleaseTask && taskID != "" {
 		if t, ok := e.tasks[taskID]; ok {
+			owner := t.OwnerSessionID
 			t.Status = "queued"
 			t.OwnerSessionID = ""
 			t.UpdatedAt = time.Now().UnixMilli()
 			_ = e.store.UpsertTask(*t)
+			for id, l := range e.locks {
+				if l.OwnerSessionID == owner && containsString(t.ScopeGlobs, l.Pattern) {
+					delete(e.locks, id)
+					_ = e.store.DeleteLock(id)
+				}
+			}
 		}
 	}
 	_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, sessID, "handoff_written", map[string]any{
@@ -1176,7 +1196,7 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 		// (shared-PID hosts like Claude Desktop require explicit --session).
 		var matches []string
 		for id, s := range e.sessions {
-			if s.RepoCommonDir == layout.CommonGitDir && s.PID == req.PID && !s.Ephemeral {
+			if s.RepoCommonDir == layout.CommonGitDir && s.PID == req.PID && !s.Ephemeral && !(s.Client == "mcp" && e.linkedSessionLocked(id) != "") {
 				matches = append(matches, id)
 			}
 		}
@@ -1192,18 +1212,24 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 	}
 
 	files := append([]string(nil), req.Files...)
+	linked := e.linkedSessionLocked(callerID)
 	if len(files) == 0 && callerID != "" {
 		// Auto-collect caller's locked and touched files.
 		seen := make(map[string]bool)
 		for _, l := range e.locks {
-			if l.RepoCommonDir == layout.CommonGitDir && l.OwnerSessionID == callerID && glob.IsLiteral(l.Pattern) {
-				if !seen[l.Pattern] {
-					seen[l.Pattern] = true
-					files = append(files, l.Pattern)
+			p, literal := glob.LiteralPath(l.Pattern)
+			if literal && l.RepoCommonDir == layout.CommonGitDir && (l.OwnerSessionID == callerID || l.OwnerSessionID == linked) {
+				if !seen[p] {
+					seen[p] = true
+					files = append(files, p)
 				}
 			}
 		}
-		if s, ok := e.sessions[callerID]; ok {
+		for _, id := range []string{callerID, linked} {
+			s, ok := e.sessions[id]
+			if !ok {
+				continue
+			}
 			for _, f := range s.TouchedFiles {
 				if !seen[f] {
 					seen[f] = true
@@ -1219,16 +1245,21 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 
 	// Refuse any file locked by another active session.
 	for _, raw := range files {
-		rel, err := repo.NormalizeRelPath(layout.CheckoutRoot, raw)
+		rels, err := repo.CommitPaths(layout.CheckoutRoot, raw)
 		if err != nil {
 			e.mu.Unlock()
 			return gitops.CommitResult{OK: false, Error: err.Error()}
 		}
-		if c := e.findConflictingLockLocked(layout.CommonGitDir, callerID, rel); c != nil {
-			e.mu.Unlock()
-			return gitops.CommitResult{
-				OK:    false,
-				Error: fmt.Sprintf("refusing to commit %q: locked by active session %s (%s)", rel, c.OwnerSessionID, c.Pattern),
+		for _, rel := range rels {
+			// The path may be a directory, so look for locks on anything under it too.
+			for _, pattern := range []string{glob.Literal(rel), rel + "/**"} {
+				if c := e.findConflictingLockLocked(layout.CommonGitDir, callerID, pattern); c != nil {
+					e.mu.Unlock()
+					return gitops.CommitResult{
+						OK:    false,
+						Error: fmt.Sprintf("refusing to commit %q: locked by active session %s (%s)", rel, c.OwnerSessionID, c.Pattern),
+					}
+				}
 			}
 		}
 	}
@@ -1241,8 +1272,8 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 	})
 	if res.OK {
 		e.mu.Lock()
-		if callerID != "" {
-			if s, ok := e.sessions[callerID]; ok {
+		for _, id := range []string{callerID, linked} {
+			if s, ok := e.sessions[id]; ok {
 				s.LastSeenHead = res.CommitSHA
 				// Remove committed files from touchedFiles.
 				committedSet := make(map[string]bool, len(res.CommittedFiles))
@@ -1278,6 +1309,7 @@ type ResourceRequest struct {
 	Action      string `json:"action"` // acquire_mutex, release_mutex, acquire_port, release_port, list
 	Name        string `json:"name,omitempty"`
 	Token       string `json:"token,omitempty"`
+	Exclusive   bool   `json:"exclusive,omitempty"` // wait even for a mutex held by the same session
 	BasePort    int    `json:"basePort,omitempty"`
 	TTLSeconds  int    `json:"ttlSeconds,omitempty"`
 }
@@ -1316,8 +1348,13 @@ func (e *Engine) HandleResource(req ResourceRequest) (ResourceResponse, error) {
 			return ResourceResponse{OK: false, Error: "mutex name is required"}, nil
 		}
 		key := layout.CommonGitDir + "\x00" + name
-		if cur, ok := e.mutexes[key]; ok && cur.ExpiresAt > now && cur.OwnerSessionID != req.SessionID {
-			return ResourceResponse{OK: true, Acquired: false, Holder: cur.OwnerSessionID}, nil
+		if cur, ok := e.mutexes[key]; ok && cur.ExpiresAt > now {
+			mine := req.Token == cur.Token || (req.SessionID != "" && req.SessionID == cur.OwnerSessionID && !req.Exclusive)
+			if !mine {
+				return ResourceResponse{OK: true, Acquired: false, Holder: cur.OwnerSessionID}, nil
+			}
+			cur.ExpiresAt = now + ttl.Milliseconds()
+			return ResourceResponse{OK: true, Acquired: true, Token: cur.Token}, nil
 		}
 		tok := shortID("mtx")
 		e.mutexes[key] = &MutexLease{
@@ -1333,9 +1370,15 @@ func (e *Engine) HandleResource(req ResourceRequest) (ResourceResponse, error) {
 	case "release_mutex":
 		key := layout.CommonGitDir + "\x00" + strings.TrimSpace(req.Name)
 		if cur, ok := e.mutexes[key]; ok {
-			if req.Token == "" || cur.Token == req.Token || cur.OwnerSessionID == req.SessionID {
-				delete(e.mutexes, key)
+			// A token names one lease exactly; without one, the session must match.
+			mine := cur.Token == req.Token
+			if req.Token == "" {
+				mine = req.SessionID != "" && cur.OwnerSessionID == req.SessionID
 			}
+			if !mine {
+				return ResourceResponse{OK: false, Holder: cur.OwnerSessionID, Error: fmt.Sprintf("mutex is held by %s", cur.OwnerSessionID)}, nil
+			}
+			delete(e.mutexes, key)
 		}
 		return ResourceResponse{OK: true}, nil
 
@@ -1704,10 +1747,134 @@ func (e *Engine) resolveOrCreateSessionLocked(layout *repo.Layout, rawID, client
 	return s
 }
 
+// linkedSessionLocked returns the other half of an agent that has both a hook session and an MCP
+// session, or "". They share a host process. A host running several agents (a desktop app) is
+// ambiguous, so nothing is linked there.
+func (e *Engine) linkedSessionLocked(sessionID string) string {
+	self, ok := e.sessions[sessionID]
+	if !ok || self.PID <= 0 || self.Ephemeral {
+		return ""
+	}
+	var mcp, hooks []string
+	for id, s := range e.sessions {
+		if s.RepoCommonDir != self.RepoCommonDir || s.PID != self.PID || s.PIDStart != self.PIDStart || s.Ephemeral || s.Status != "active" {
+			continue
+		}
+		if s.Client == "mcp" {
+			mcp = append(mcp, id)
+		} else {
+			hooks = append(hooks, id)
+		}
+	}
+	if len(mcp) != 1 || len(hooks) != 1 {
+		return ""
+	}
+	if self.Client == "mcp" {
+		return hooks[0]
+	}
+	return mcp[0]
+}
+
+// foldsCaseLocked reports whether the repository is on a filesystem where src/a.go and SRC/A.go
+// are one file, as macOS disks are by default.
+func (e *Engine) foldsCaseLocked(repoCommonDir string) bool {
+	if fold, ok := e.caseFolds[repoCommonDir]; ok {
+		return fold
+	}
+	base := filepath.Base(repoCommonDir)
+	other := strings.ToUpper(base)
+	if other == base {
+		other = strings.ToLower(base)
+	}
+	a, errA := os.Stat(repoCommonDir)
+	b, errB := os.Stat(filepath.Join(filepath.Dir(repoCommonDir), other))
+	fold := other != base && errA == nil && errB == nil && os.SameFile(a, b)
+	e.caseFolds[repoCommonDir] = fold
+	return fold
+}
+
+// claimPatterns turns what a caller asked to claim into repo-relative patterns. Absolute paths lose
+// their root and directories cover their contents; otherwise such a claim would protect nothing.
+func claimPatterns(layout *repo.Layout, raws []string) ([]string, error) {
+	out := make([]string, 0, len(raws))
+	for _, raw := range raws {
+		p, err := claimPattern(layout.CheckoutRoot, strings.TrimSpace(raw))
+		if err != nil {
+			return nil, err
+		}
+		if p != "" {
+			out = append(out, p)
+		}
+	}
+	return out, nil
+}
+
+func claimPattern(root, raw string) (string, error) {
+	if raw == "" {
+		return "", nil
+	}
+	if file, sym, ok := glob.ParseSymbol(raw); ok {
+		if strings.HasPrefix(raw, glob.SymbolPrefix+"/") {
+			file = "/" + file
+		}
+		rel, err := repo.NormalizeRelPath(root, file)
+		if err != nil {
+			return "", err
+		}
+		return glob.SymbolPrefix + rel + "#" + sym, nil
+	}
+	if glob.IsSymbol(raw) {
+		return glob.Normalize(raw), nil
+	}
+	literal := strings.HasPrefix(raw, glob.LiteralPrefix)
+	path := strings.TrimPrefix(raw, glob.LiteralPrefix)
+
+	// Split off the glob part; only the fixed directories before it can be resolved on disk.
+	segs := strings.Split(path, "/")
+	fixed := len(segs)
+	for i, s := range segs {
+		if !literal && !glob.IsLiteral(s) {
+			fixed = i
+			break
+		}
+	}
+	rest := strings.Join(segs[fixed:], "/")
+	base := strings.Join(segs[:fixed], "/")
+	if base == "" && filepath.IsAbs(path) {
+		base = "/"
+	}
+	rel := ""
+	if base != "" && filepath.Clean(base) != "." {
+		r, err := repo.NormalizeRelPath(root, base)
+		if err != nil {
+			// The root itself is not a file, but it is a fine directory to claim.
+			abs, evalErr := filepath.EvalSymlinks(base)
+			if evalErr != nil || abs != root {
+				return "", err
+			}
+		}
+		rel = r
+	}
+	if rest != "" {
+		if rel == "" {
+			return glob.Normalize(rest), nil
+		}
+		return glob.Normalize(rel + "/" + rest), nil
+	}
+	if rel == "" {
+		return "**", nil
+	}
+	if fi, err := os.Stat(filepath.Join(root, filepath.FromSlash(rel))); (err == nil && fi.IsDir()) || strings.HasSuffix(raw, "/") {
+		return rel + "/**", nil
+	}
+	return glob.Literal(rel), nil
+}
+
 func (e *Engine) countRepoPeersLocked(repoCommonDir, excludeSessionID string) int {
 	n := 0
+	linked := e.linkedSessionLocked(excludeSessionID)
 	for id, s := range e.sessions {
-		if s.RepoCommonDir == repoCommonDir && id != excludeSessionID && s.Status == "active" {
+		if s.RepoCommonDir == repoCommonDir && id != excludeSessionID && id != linked && s.Status == "active" {
 			n++
 		}
 	}
@@ -1716,11 +1883,23 @@ func (e *Engine) countRepoPeersLocked(repoCommonDir, excludeSessionID string) in
 
 func (e *Engine) findConflictingLockLocked(repoCommonDir, callerSessionID, pattern string) *store.LockRecord {
 	now := time.Now().UnixMilli()
+	linked := e.linkedSessionLocked(callerSessionID)
+	fold := e.foldsCaseLocked(repoCommonDir)
+	if fold {
+		pattern = glob.FoldCase(pattern)
+	}
 	for _, l := range e.locks {
 		if l.RepoCommonDir != repoCommonDir || l.OwnerSessionID == callerSessionID || l.ExpiresAt <= now {
 			continue
 		}
-		if glob.Overlaps(pattern, l.Pattern) {
+		if linked != "" && l.OwnerSessionID == linked {
+			continue
+		}
+		held := l.Pattern
+		if fold {
+			held = glob.FoldCase(held)
+		}
+		if glob.Overlaps(pattern, held) {
 			return l
 		}
 	}
@@ -1778,21 +1957,79 @@ func (e *Engine) activeTaskForSessionLocked(sessionID string) *store.TaskRecord 
 	return nil
 }
 
-func (e *Engine) consumeHeadDriftLocked(layout *repo.Layout, sess *store.SessionRecord, targetFile string) string {
-	headSHA, _, ok := repo.ReadHead(layout)
-	if !ok || headSHA == "" {
+// findHookSessionLocked returns the live session a hook call belongs to, or nil. Under `kith run`
+// and MCP the hook carries a Kith session ID instead of the client's own conversation ID.
+func (e *Engine) findHookSessionLocked(layout *repo.Layout, rawID, scope, key string) *store.SessionRecord {
+	if strings.TrimSpace(scope) == "" {
+		if s, ok := e.sessions[strings.TrimSpace(rawID)]; ok && s.RepoCommonDir == layout.CommonGitDir && s.Status == "active" {
+			return s
+		}
+	}
+	return e.sessions[e.sessionKeys[sessionCompositeKey(layout.CommonGitDir, key)]]
+}
+
+// hookSessionLocked joins the session a hook call belongs to, creating it on first contact.
+func (e *Engine) hookSessionLocked(layout *repo.Layout, client, rawID, scope, key string, pid int, ephemeral bool, worktree string) (*store.SessionRecord, bool) {
+	s := e.findHookSessionLocked(layout, rawID, scope, key)
+	if s == nil || s.SessionKey == key {
+		return e.upsertSessionLocked(layout, client, key, pid, ephemeral, worktree)
+	}
+	// The session already has an owner process; only refresh what the hook can observe.
+	now := time.Now().UnixMilli()
+	s.LastSeenAt = now
+	s.LeaseExpiresAt = now + DefaultLeaseTTL.Milliseconds()
+	headSHA, branch, _ := repo.ReadHead(layout)
+	if branch != "" {
+		s.Branch = branch
+	}
+	if worktree != "" {
+		s.WorktreePath = worktree
+	}
+	if s.LastSeenHead == "" {
+		s.LastSeenHead = headSHA
+	}
+	_ = e.store.UpsertSession(*s)
+	return s, false
+}
+
+// headMove is what Git reported about HEAD since a session last looked.
+type headMove struct {
+	from, to string
+	files    []string
+}
+
+// scanHeadMove asks Git what changed since the session last looked. It must run without e.mu held:
+// one slow `git diff` under that lock would stall every other session's hooks.
+func (e *Engine) scanHeadMove(layout *repo.Layout, rawID, scope, key string) *headMove {
+	to, _, ok := repo.ReadHead(layout)
+	if !ok || to == "" {
+		return nil
+	}
+	e.mu.RLock()
+	from := ""
+	if s := e.findHookSessionLocked(layout, rawID, scope, key); s != nil {
+		from = s.LastSeenHead
+	}
+	e.mu.RUnlock()
+	if from == "" || from == to {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), headDiffTimeout)
+	defer cancel()
+	files, err := gitops.ChangedFilesBetweenContext(ctx, layout.CheckoutRoot, from, to, 20)
+	if errors.Is(err, context.DeadlineExceeded) {
+		return nil // LastSeenHead stays put, so the next hook asks again.
+	}
+	return &headMove{from: from, to: to, files: files}
+}
+
+func (e *Engine) consumeHeadDriftLocked(move *headMove, sess *store.SessionRecord, targetFile string) string {
+	// Another hook for this session may have handled the move while Git was running.
+	if move == nil || sess.LastSeenHead != move.from {
 		return ""
 	}
-	if sess.LastSeenHead == "" {
-		sess.LastSeenHead = headSHA
-		return ""
-	}
-	if sess.LastSeenHead == headSHA {
-		return ""
-	}
-	oldSHA := sess.LastSeenHead
+	headSHA, changed := move.to, move.files
 	sess.LastSeenHead = headSHA
-	changed := gitops.ChangedFilesBetween(layout.CheckoutRoot, oldSHA, headSHA, 20)
 	if len(changed) == 0 {
 		return ""
 	}

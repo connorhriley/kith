@@ -159,15 +159,24 @@ func (e *Engine) HandleIntegrate(req IntegrateRequest) (merge.Result, error) {
 	if err != nil {
 		return merge.Result{}, err
 	}
-	// Resolve primary checkout root if called from inside a linked worktree.
+	// Resolve the primary checkout if called from inside a linked worktree. Ask Git: the stored root
+	// is the linked worktree itself when that is where Kith first saw the repository, and merging a
+	// branch into its own worktree reports success without merging anything.
 	primaryRoot := layout.CheckoutRoot
-	e.mu.Lock()
-	rec := e.ensureRepoLocked(layout)
-	if !layout.IsLinkedWorktree {
-		primaryRoot = layout.CheckoutRoot
-	} else if rec.CheckoutRoot != "" {
-		primaryRoot = rec.CheckoutRoot
+	if layout.IsLinkedWorktree {
+		trees, err := worktree.List(layout)
+		if err != nil {
+			return merge.Result{}, err
+		}
+		for _, t := range trees {
+			if t.IsPrimary {
+				primaryRoot = t.Path
+				break
+			}
+		}
 	}
+	e.mu.Lock()
+	e.ensureRepoLocked(layout)
 	cLock, ok := e.commitLocks[layout.CommonGitDir]
 	if !ok {
 		cLock = &sync.Mutex{}

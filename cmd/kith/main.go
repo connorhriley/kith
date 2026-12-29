@@ -21,6 +21,7 @@ import (
 	"github.com/connorhriley/kith/internal/install"
 	"github.com/connorhriley/kith/internal/mcp"
 	"github.com/connorhriley/kith/internal/proc"
+	"github.com/connorhriley/kith/internal/repo"
 	"github.com/connorhriley/kith/internal/store"
 	"github.com/connorhriley/kith/internal/version"
 )
@@ -120,6 +121,7 @@ func cmdDaemon(args []string) int {
 	if err := parseFlags(fs, args); err != nil {
 		return 2
 	}
+	repo.ClearGitEnv()
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, syscall.SIGINT)
 	defer stop()
 
@@ -344,6 +346,9 @@ func cmdCommit(args []string) int {
 			short = short[:7]
 		}
 		fmt.Printf("Committed %s on %s (%d file(s)): %s\n", short, res.Branch, len(res.CommittedFiles), strings.Join(res.CommittedFiles, ", "))
+		if res.Warning != "" {
+			fmt.Fprintf(os.Stderr, "kith commit: %s\n", res.Warning)
+		}
 	}
 	if !res.OK {
 		return 1
@@ -354,6 +359,7 @@ func cmdCommit(args []string) int {
 func cmdClaim(args []string) int {
 	fs := flag.NewFlagSet("claim", flag.ContinueOnError)
 	session := fs.String("session", "", "Session ID")
+	fs.StringVar(session, "agent", "", "Alias for --session")
 	reason := fs.String("reason", "", "Claim reason")
 	release := fs.Bool("release", false, "Release specified claims (or all if omitted)")
 	repoDir := fs.String("repo", "", "Repository path")
