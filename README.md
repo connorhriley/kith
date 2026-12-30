@@ -12,6 +12,7 @@
   <a href="https://github.com/connorhriley/kith/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/connorhriley/kith/ci.yml?label=CI" alt="CI"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-22C55E" alt="MIT licence"></a>
   <a href="https://registry.modelcontextprotocol.io/v0.1/servers/io.github.connorhriley%2Fkith/versions/latest"><img src="https://img.shields.io/badge/MCP%20Registry-io.github.connorhriley%2Fkith-6b4fbb" alt="MCP Registry"></a>
+  <a href="https://glama.ai/mcp/servers/connorhriley/kith"><img src="https://glama.ai/mcp/servers/connorhriley/kith/badges/score.svg" alt="connorhriley/kith MCP server"></a>
 </p>
 
 <p align="center">
@@ -19,6 +20,11 @@
 </p>
 
 If you run two or three coding agents in the same repo, you already know what happens. Two sessions edit the same file and whoever writes last clobbers the other. One agent commits with `git add .` and sweeps someone else's half-finished work into its diff. Another keeps editing against an old `HEAD` after a peer pushed a commit, or two sessions trip over `npm install` and port `3000` at once.
+
+<p align="center">
+  <img src="https://connorhriley.com/kith-demo/kith-short.gif" alt="Two agents try to edit src/auth.js. Kith refuses the second edit before anything is written and names the session that holds the file." width="92%">
+</p>
+<p align="center"><sub>Real Kith 0.5.1 hook output from a throwaway test repo, slowed down so you can read it. Edits are scripted through <code>kith hook pre</code>.</sub></p>
 
 Kith runs locally in the background so you can run Claude Code, Cursor, Codex, Antigravity, Gemini, or any MCP client in parallel on the same codebase. Overlapping edits get blocked in ~3 ms before a write lands, commits stay scoped to one session's files, sessions get a one-time heads-up if `HEAD` changes under them, ports and installs queue cleanly, worktree merges are tested before updating `main`, and handoff notes carry over between runs.
 
@@ -28,15 +34,20 @@ Everything runs on your machine.
 
 Requires Git 2.38+ on macOS, Linux, or WSL.
 
+Check whether your repo actually has cross-branch file overlaps first (read-only, no hooks or daemon added to your clients):
+
+```sh
+npx -y kith-coord audit
+```
+
+If it does, install Kith:
+
 ```sh
 # Homebrew (macOS / Linux)
 brew install connorhriley/tap/kith
 
 # Or curl (macOS / Linux, SHA-256 verified)
 curl -fsSL https://raw.githubusercontent.com/connorhriley/kith/main/install.sh | bash
-
-# Or try without installing (audits recent collisions and file churn in your repo)
-npx -y kith-coord audit
 ```
 
 Connect your installed agents, hooks, and menu bar:
@@ -56,7 +67,7 @@ Other installs:
   /plugin install kith@kith
   ```
 - **VS Code and Cursor (`kith-coord.kith`):**
-  Available on the VS Code Marketplace, Open VSX, or as `kith-editor.vsix` under [Releases](https://github.com/connorhriley/kith/releases). See [extensions/editor](extensions/editor/README.md).
+  Download the current `kith-editor.vsix` from [Releases](https://github.com/connorhriley/kith/releases) (VS Code Marketplace and Open VSX can trail by a patch). See [extensions/editor](extensions/editor/README.md).
 
 ## Example
 
