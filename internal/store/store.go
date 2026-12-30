@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -100,13 +102,13 @@ type EventRecord struct {
 
 // WorktreeRecord tracks Kith-created and adopted linked worktrees.
 type WorktreeRecord struct {
-	Path           string `json:"path"`
-	RepoCommonDir  string `json:"repoCommonDir"`
-	SessionID      string `json:"sessionId,omitempty"`
-	Branch         string `json:"branch,omitempty"`
-	Provenance     string `json:"provenance"` // created | adopted
-	BaseSHA        string `json:"baseSha,omitempty"`
-	CreatedAt      int64  `json:"createdAt"`
+	Path          string `json:"path"`
+	RepoCommonDir string `json:"repoCommonDir"`
+	SessionID     string `json:"sessionId,omitempty"`
+	Branch        string `json:"branch,omitempty"`
+	Provenance    string `json:"provenance"` // created | adopted
+	BaseSHA       string `json:"baseSha,omitempty"`
+	CreatedAt     int64  `json:"createdAt"`
 }
 
 // IntegrationRecord stores a verified merge queue entry and its outcome.
@@ -130,7 +132,7 @@ type Store struct {
 	db         *sql.DB
 	path       string
 	machineID  string
-	eventCount int64
+	eventCount atomic.Int64
 }
 
 // Open opens or initializes the single machine-local SQLite state store.
@@ -527,6 +529,155 @@ FROM handoffs WHERE repo_common_dir = ? ORDER BY created_at DESC LIMIT ?`, repoC
 	return out, rows.Err()
 }
 
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
+
+func stringArgs(vals []string) []any {
+	args := make([]any, len(vals))
+	for i, v := range vals {
+		args[i] = v
+	}
+	return args
+}
+
+// ListHandoffsBatch loads up to limitPerRepo recent handoffs per repository in a single query.
+func (s *Store) ListHandoffsBatch(repoCommonDirs []string, limitPerRepo int) (map[string][]HandoffRecord, error) {
+	out := make(map[string][]HandoffRecord, len(repoCommonDirs))
+	if len(repoCommonDirs) == 0 {
+		return out, nil
+	}
+	if limitPerRepo <= 0 || limitPerRepo > 200 {
+		limitPerRepo = 20
+	}
+	args := append(stringArgs(repoCommonDirs), limitPerRepo)
+	q := fmt.Sprintf(`
+SELECT id, repo_common_dir, session_id, task_id, kind, summary, details_json, files_json, branch, created_at
+FROM (
+	SELECT id, repo_common_dir, session_id, task_id, kind, summary, details_json, files_json, branch, created_at,
+	       ROW_NUMBER() OVER (PARTITION BY repo_common_dir ORDER BY created_at DESC) AS rn
+	FROM handoffs
+	WHERE repo_common_dir IN (%s)
+)
+WHERE rn <= ?
+ORDER BY repo_common_dir, created_at DESC`, placeholders(len(repoCommonDirs)))
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var h HandoffRecord
+		var detailsJSON, filesJSON string
+		if err := rows.Scan(&h.ID, &h.RepoCommonDir, &h.SessionID, &h.TaskID, &h.Kind, &h.Summary, &detailsJSON, &filesJSON, &h.Branch, &h.CreatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(detailsJSON), &h.Details)
+		_ = json.Unmarshal([]byte(filesJSON), &h.Files)
+		out[h.RepoCommonDir] = append(out[h.RepoCommonDir], h)
+	}
+	return out, rows.Err()
+}
+
+// QueryRecentEventsBatch returns the newest limit events across repoCommonDirs in a single query.
+func (s *Store) QueryRecentEventsBatch(repoCommonDirs []string, limit int) ([]EventRecord, error) {
+	if len(repoCommonDirs) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 || limit > 200 {
+		limit = 16
+	}
+	args := append(stringArgs(repoCommonDirs), limit)
+	q := fmt.Sprintf(`
+SELECT id, repo_common_dir, repo_id, machine_id, session_id, event_type, payload_json, timestamp
+FROM events
+WHERE repo_common_dir IN (%s)
+ORDER BY timestamp DESC, id DESC
+LIMIT ?`, placeholders(len(repoCommonDirs)))
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []EventRecord
+	for rows.Next() {
+		var e EventRecord
+		var payloadJSON string
+		if err := rows.Scan(&e.ID, &e.RepoCommonDir, &e.RepoID, &e.MachineID, &e.SessionID, &e.EventType, &payloadJSON, &e.Timestamp); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(payloadJSON), &e.Payload)
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// LoadWorktreesBatch loads worktree records for all requested repositories in a single query.
+func (s *Store) LoadWorktreesBatch(repoCommonDirs []string) (map[string][]WorktreeRecord, error) {
+	out := make(map[string][]WorktreeRecord, len(repoCommonDirs))
+	if len(repoCommonDirs) == 0 {
+		return out, nil
+	}
+	q := fmt.Sprintf(`
+SELECT path, repo_common_dir, session_id, branch, provenance, base_sha, created_at
+FROM worktrees
+WHERE repo_common_dir IN (%s)
+ORDER BY created_at DESC`, placeholders(len(repoCommonDirs)))
+	rows, err := s.db.Query(q, stringArgs(repoCommonDirs)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var w WorktreeRecord
+		if err := rows.Scan(&w.Path, &w.RepoCommonDir, &w.SessionID, &w.Branch, &w.Provenance, &w.BaseSHA, &w.CreatedAt); err != nil {
+			return nil, err
+		}
+		out[w.RepoCommonDir] = append(out[w.RepoCommonDir], w)
+	}
+	return out, rows.Err()
+}
+
+// ListIntegrationsBatch loads up to limitPerRepo recent integrations per repository in a single query.
+func (s *Store) ListIntegrationsBatch(repoCommonDirs []string, limitPerRepo int) (map[string][]IntegrationRecord, error) {
+	out := make(map[string][]IntegrationRecord, len(repoCommonDirs))
+	if len(repoCommonDirs) == 0 {
+		return out, nil
+	}
+	if limitPerRepo <= 0 || limitPerRepo > 100 {
+		limitPerRepo = 10
+	}
+	args := append(stringArgs(repoCommonDirs), limitPerRepo)
+	q := fmt.Sprintf(`
+SELECT id, repo_common_dir, session_id, source_branch, target_branch, status, verify_cmd, result_commit, changed_files_json, diagnostics, created_at, updated_at
+FROM (
+	SELECT id, repo_common_dir, session_id, source_branch, target_branch, status, verify_cmd, result_commit, changed_files_json, diagnostics, created_at, updated_at,
+	       ROW_NUMBER() OVER (PARTITION BY repo_common_dir ORDER BY updated_at DESC) AS rn
+	FROM integrations
+	WHERE repo_common_dir IN (%s)
+)
+WHERE rn <= ?
+ORDER BY repo_common_dir, updated_at DESC`, placeholders(len(repoCommonDirs)))
+	rows, err := s.db.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r IntegrationRecord
+		var filesJSON string
+		if err := rows.Scan(&r.ID, &r.RepoCommonDir, &r.SessionID, &r.SourceBranch, &r.TargetBranch, &r.Status, &r.VerifyCmd, &r.ResultCommit, &filesJSON, &r.Diagnostics, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(filesJSON), &r.ChangedFiles)
+		out[r.RepoCommonDir] = append(out[r.RepoCommonDir], r)
+	}
+	return out, rows.Err()
+}
+
 func (s *Store) AppendEvent(repoCommonDir, repoID, sessionID, eventType string, payload map[string]any) (int64, error) {
 	if payload == nil {
 		payload = map[string]any{}
@@ -547,8 +698,7 @@ VALUES(?, ?, ?, ?, ?, ?, ?)`,
 		return 0, err
 	}
 	id, _ := res.LastInsertId()
-	s.eventCount++
-	if s.eventCount%EventPruneInterval == 0 {
+	if s.eventCount.Add(1)%EventPruneInterval == 0 {
 		_, _ = s.db.Exec(`
 DELETE FROM events WHERE repo_common_dir = ? AND id <= (
 	SELECT COALESCE(MAX(id), 0) - ? FROM events WHERE repo_common_dir = ?
@@ -658,6 +808,36 @@ DELETE FROM events WHERE repo_common_dir = ? AND (timestamp < ? OR id <= (
 	_, _ = s.db.Exec("PRAGMA incremental_vacuum(256)")
 	_, _ = s.db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	return stats, nil
+}
+
+// GCPreview counts rows that GC would prune without deleting or compacting anything.
+func (s *Store) GCPreview(repoCommonDir string, staleBeforeMs int64) (GCStats, error) {
+	var stats GCStats
+	now := time.Now().UnixMilli()
+	handoffCutoff := now - 30*24*3600*1000
+
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM locks WHERE (? = '' OR repo_common_dir = ?) AND expires_at <= ?`, repoCommonDir, repoCommonDir, now).Scan(&stats.PrunedLocks); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM sessions WHERE (? = '' OR repo_common_dir = ?) AND status != 'active' AND last_seen_at < ?`, repoCommonDir, repoCommonDir, staleBeforeMs).Scan(&stats.PrunedSessions); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM tasks WHERE (? = '' OR repo_common_dir = ?) AND status = 'done' AND updated_at < ?`, repoCommonDir, repoCommonDir, staleBeforeMs).Scan(&stats.PrunedTasks); err != nil {
+		return stats, err
+	}
+	if err := s.db.QueryRow(`SELECT COUNT(*) FROM handoffs WHERE (? = '' OR repo_common_dir = ?) AND created_at < ?`, repoCommonDir, repoCommonDir, handoffCutoff).Scan(&stats.PrunedHandoffs); err != nil {
+		return stats, err
+	}
+	var err error
+	if repoCommonDir != "" {
+		err = s.db.QueryRow(`
+SELECT COUNT(*) FROM events WHERE repo_common_dir = ? AND (timestamp < ? OR id <= (
+	SELECT COALESCE(MAX(id), 0) - ? FROM events WHERE repo_common_dir = ?
+))`, repoCommonDir, staleBeforeMs, MaxRetainedEventsPerRepo, repoCommonDir).Scan(&stats.PrunedEvents)
+	} else {
+		err = s.db.QueryRow(`SELECT COUNT(*) FROM events WHERE timestamp < ?`, staleBeforeMs).Scan(&stats.PrunedEvents)
+	}
+	return stats, err
 }
 
 // GCStats summarizes rows reclaimed during garbage collection.

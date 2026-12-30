@@ -1,13 +1,25 @@
 package audit
 
 import (
+	"cmp"
+	"context"
 	"fmt"
+	"os"
 	"os/exec"
-	"sort"
+	"slices"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/connorhriley/kith/internal/repo"
 	"github.com/connorhriley/kith/internal/store"
+)
+
+const (
+	auditTotalTimeout  = 15 * time.Second
+	auditGitTimeout    = 3 * time.Second
+	auditMaxBranches   = 20
+	auditParallelScans = 4
 )
 
 // FileCount ranks a file by occurrence count.
@@ -42,6 +54,9 @@ func Run(repoDir string, events []store.EventRecord, days int) (Report, error) {
 		return Report{}, err
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), auditTotalTimeout)
+	defer cancel()
+
 	conflictCounts := make(map[string]int)
 	totalConflicts := 0
 	for _, ev := range events {
@@ -56,54 +71,89 @@ func Run(repoDir string, events []store.EventRecord, days int) (Report, error) {
 		}
 	}
 
+	// Run churn scan concurrently with branch listing + per-branch overlap scans.
+	var churnCounts map[string]int
+	var churnWG sync.WaitGroup
+	churnWG.Go(func() {
+		churnOut, _ := runGitContext(ctx, layout.CheckoutRoot, "log", fmt.Sprintf("--since=%d days ago", days), "--name-only", "--pretty=format:")
+		counts := make(map[string]int)
+		for _, f := range nonEmptyLines(churnOut) {
+			counts[f]++
+		}
+		churnCounts = counts
+	})
+
 	// Cross-branch overlap using distinct branch commits (`HEAD..<branch>`), never shared main ancestors.
-	branchOut, _ := runGit(layout.CheckoutRoot, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads/")
+	branchOut, _ := runGitContext(ctx, layout.CheckoutRoot, "for-each-ref", "--sort=-committerdate", "--format=%(refname:short)", "refs/heads/")
 	_, currentBranch, _ := repo.ReadHead(layout)
-	fileBranches := make(map[string][]string)
-	checked := 0
+	var branches []string
 	for _, b := range nonEmptyLines(branchOut) {
 		if b == currentBranch {
 			continue
 		}
-		if checked >= 20 {
+		branches = append(branches, b)
+		if len(branches) >= auditMaxBranches {
 			break
 		}
-		checked++
-		diffOut, err := runGit(layout.CheckoutRoot, "log", "--name-only", "--pretty=format:", "HEAD.."+b)
-		if err != nil {
-			continue
+	}
+
+	perBranchFiles := make([][]string, len(branches))
+	if len(branches) > 0 {
+		sem := make(chan struct{}, auditParallelScans)
+		var wg sync.WaitGroup
+		for i, b := range branches {
+			wg.Add(1)
+			go func(idx int, branch string) {
+				defer wg.Done()
+				select {
+				case sem <- struct{}{}:
+					defer func() { <-sem }()
+				case <-ctx.Done():
+					return
+				}
+				diffOut, err := runGitContext(ctx, layout.CheckoutRoot, "log", "--name-only", "--pretty=format:", "HEAD.."+branch)
+				if err != nil {
+					return
+				}
+				seen := make(map[string]bool)
+				var files []string
+				for _, f := range nonEmptyLines(diffOut) {
+					if !seen[f] {
+						seen[f] = true
+						files = append(files, f)
+					}
+				}
+				perBranchFiles[idx] = files
+			}(i, b)
 		}
-		seen := make(map[string]bool)
-		for _, f := range nonEmptyLines(diffOut) {
-			if !seen[f] {
-				seen[f] = true
-				fileBranches[f] = append(fileBranches[f], b)
-			}
+		wg.Wait()
+	}
+
+	fileBranches := make(map[string][]string)
+	for i, files := range perBranchFiles {
+		b := branches[i]
+		for _, f := range files {
+			fileBranches[f] = append(fileBranches[f], b)
 		}
 	}
 	var cross []CrossBranchOverlap
 	for f, brs := range fileBranches {
 		if len(brs) >= 2 {
-			sort.Strings(brs)
+			slices.Sort(brs)
 			cross = append(cross, CrossBranchOverlap{File: f, Branches: brs})
 		}
 	}
-	sort.Slice(cross, func(i, j int) bool {
-		if len(cross[i].Branches) != len(cross[j].Branches) {
-			return len(cross[i].Branches) > len(cross[j].Branches)
+	slices.SortFunc(cross, func(a, b CrossBranchOverlap) int {
+		if c := cmp.Compare(len(b.Branches), len(a.Branches)); c != 0 {
+			return c
 		}
-		return cross[i].File < cross[j].File
+		return cmp.Compare(a.File, b.File)
 	})
 	if len(cross) > 15 {
 		cross = cross[:15]
 	}
 
-	// Commit churn hotspots over the last N days.
-	churnOut, _ := runGit(layout.CheckoutRoot, "log", fmt.Sprintf("--since=%d days ago", days), "--name-only", "--pretty=format:")
-	churnCounts := make(map[string]int)
-	for _, f := range nonEmptyLines(churnOut) {
-		churnCounts[f]++
-	}
+	churnWG.Wait()
 
 	return Report{
 		Repository:       layout.CheckoutRoot,
@@ -120,11 +170,11 @@ func topN(counts map[string]int, limit int) []FileCount {
 	for f, c := range counts {
 		out = append(out, FileCount{File: f, Count: c})
 	}
-	sort.Slice(out, func(i, j int) bool {
-		if out[i].Count != out[j].Count {
-			return out[i].Count > out[j].Count
+	slices.SortFunc(out, func(a, b FileCount) int {
+		if c := cmp.Compare(b.Count, a.Count); c != 0 {
+			return c
 		}
-		return out[i].File < out[j].File
+		return cmp.Compare(a.File, b.File)
 	})
 	if len(out) > limit {
 		out = out[:limit]
@@ -139,16 +189,21 @@ func nonNilCross(in []CrossBranchOverlap) []CrossBranchOverlap {
 	return in
 }
 
-func runGit(dir string, args ...string) (string, error) {
-	cmd := exec.Command("git", append([]string{"-c", "core.quotePath=false"}, args...)...)
+func runGitContext(parent context.Context, dir string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(parent, auditGitTimeout)
+	defer cancel()
+	fullArgs := append([]string{"-c", "core.quotePath=false", "-c", "core.fsmonitor=false"}, args...)
+	cmd := exec.CommandContext(ctx, "git", fullArgs...)
 	cmd.Dir = dir
+	cmd.WaitDelay = 300 * time.Millisecond
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	out, err := cmd.Output()
 	return string(out), err
 }
 
 func nonEmptyLines(s string) []string {
 	var out []string
-	for _, line := range strings.Split(s, "\n") {
+	for line := range strings.SplitSeq(s, "\n") {
 		if t := strings.TrimSpace(line); t != "" {
 			out = append(out, t)
 		}

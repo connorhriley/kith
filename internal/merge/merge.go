@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,12 +20,15 @@ import (
 
 // Params configures a staged, verified integration of SourceBranch into the primary checkout.
 type Params struct {
-	PrimaryRoot  string
-	SourceBranch string
-	TargetBranch string
-	VerifyCmd    string
+	PrimaryRoot   string
+	SourceBranch  string
+	TargetBranch  string
+	VerifyCmd     string
 	VerifyTimeout time.Duration
-	SessionID    string
+	SessionID     string
+	// PromoteLock, when set, is acquired ONLY during the short final ref/checkout promotion
+	// step so long verification commands in the disposable worktree never stall concurrent commits.
+	PromoteLock *sync.Mutex
 }
 
 // Result summarizes the verified integration outcome.
@@ -169,6 +173,12 @@ func Integrate(p Params) Result {
 			res.Diagnostics = fmt.Sprintf("verification failed (%s): %s", p.VerifyCmd, trimDiag(out))
 			return res
 		}
+	}
+
+	// Serialize only the brief promotion critical section against concurrent scoped commits.
+	if p.PromoteLock != nil {
+		p.PromoteLock.Lock()
+		defer p.PromoteLock.Unlock()
 	}
 
 	// Look again: files or the checked-out branch may have changed while verification ran.

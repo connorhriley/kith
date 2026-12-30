@@ -19,10 +19,11 @@ import (
 	"github.com/connorhriley/kith/internal/version"
 )
 
+var listenUmaskMu sync.Mutex
+
 // Server runs the single-owner Unix-socket daemon (`kithd`).
 type Server struct {
 	sockPath  string
-	lockPath  string
 	dbPath    string
 	engine    *engine.Engine
 	store     *store.Store
@@ -83,20 +84,30 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 		return nil, err
 	}
 
-	// Remove any stale socket file after acquiring the exclusive flock.
+	// Remove any stale socket file after acquiring the exclusive flock, and bind with a restrictive
+	// umask so there is never a permissive bind-before-chmod window even in shared directories.
 	_ = os.Remove(sockPath)
+	listenUmaskMu.Lock()
+	prevMask := unix.Umask(0o177)
 	ln, err := net.Listen("unix", sockPath)
+	unix.Umask(prevMask)
+	listenUmaskMu.Unlock()
 	if err != nil {
 		st.Close()
 		lf.Close()
 		return nil, fmt.Errorf("listen %s: %w", sockPath, err)
 	}
-	_ = os.Chmod(sockPath, 0o600)
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		_ = ln.Close()
+		_ = os.Remove(sockPath)
+		st.Close()
+		lf.Close()
+		return nil, fmt.Errorf("chmod socket %s: %w", sockPath, err)
+	}
 
 	runCtx, cancel := context.WithCancel(ctx)
 	s := &Server{
 		sockPath:  sockPath,
-		lockPath:  lockPath,
 		dbPath:    dbPath,
 		engine:    eng,
 		store:     st,
@@ -107,9 +118,7 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 	}
 
 	// Periodic background reaper and passive WAL checkpointer (zero work on hot hook path).
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		reapTicker := time.NewTicker(15 * time.Second)
 		walTicker := time.NewTicker(5 * time.Minute)
 		defer reapTicker.Stop()
@@ -124,12 +133,10 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 				s.engine.CheckpointWAL()
 			}
 		}
-	}()
+	})
 
 	// Accept loop.
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
+	s.wg.Go(func() {
 		for {
 			conn, err := ln.Accept()
 			if err != nil {
@@ -149,7 +156,7 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 				s.handleConn(runCtx, c)
 			}(conn)
 		}
-	}()
+	})
 
 	go func() {
 		<-runCtx.Done()
@@ -162,6 +169,7 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 // Wait blocks until the server stops and cleans up socket, lock, and SQLite.
 func (s *Server) Wait() {
 	s.wg.Wait()
+	s.engine.FlushSessions()
 	_ = os.Remove(s.sockPath)
 	_ = s.store.Close()
 	if s.lockFile != nil {
@@ -181,6 +189,9 @@ func (s *Server) Engine() *engine.Engine { return s.engine }
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 	defer conn.Close()
+	if err := verifyPeerUID(conn); err != nil {
+		return
+	}
 	sc := bufio.NewScanner(conn)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(conn)
@@ -237,6 +248,30 @@ func (s *Server) handleSubscribe(ctx context.Context, conn net.Conn, enc *json.E
 	}
 }
 
+func rpcCall[Req any, Resp any](raw json.RawMessage, fn func(Req) (Resp, error)) Response {
+	var p Req
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return errResp(err)
+		}
+	}
+	res, err := fn(p)
+	if err != nil {
+		return errResp(err)
+	}
+	return okResp(res)
+}
+
+func rpcCallVal[Req any, Resp any](raw json.RawMessage, fn func(Req) Resp) Response {
+	var p Req
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &p); err != nil {
+			return errResp(err)
+		}
+	}
+	return okResp(fn(p))
+}
+
 func (s *Server) dispatch(req Request) Response {
 	switch req.Method {
 	case "ping":
@@ -247,260 +282,120 @@ func (s *Server) dispatch(req Request) Response {
 			DBPath:         s.dbPath,
 			StartedAt:      s.startedAt,
 		})
-
 	case "shutdown":
 		return okResp(map[string]bool{"stopping": true})
-
 	case "hook.pre":
-		var p engine.PreHookRequest
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		return okResp(s.engine.HandlePreHook(p))
-
+		return rpcCallVal(req.Params, s.engine.HandlePreHook)
 	case "hook.post":
-		var p engine.PostHookRequest
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		return okResp(s.engine.HandlePostHook(p))
-
+		return rpcCallVal(req.Params, s.engine.HandlePostHook)
 	case "hook.stop":
-		var p engine.StopHookRequest
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		s.engine.HandleStopHook(p)
-		return okResp(map[string]bool{"ok": true})
-
+		return rpcCallVal(req.Params, func(p engine.StopHookRequest) map[string]bool {
+			s.engine.HandleStopHook(p)
+			return map[string]bool{"ok": true}
+		})
 	case "claim":
-		var p engine.ClaimRequest
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		res, err := s.engine.HandleClaim(p)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(res)
-
+		return rpcCall(req.Params, s.engine.HandleClaim)
 	case "work.begin":
-		var p engine.BeginWorkRequest
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		res, err := s.engine.HandleBeginWork(p)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(res)
-
+		return rpcCall(req.Params, s.engine.HandleBeginWork)
 	case "work.finish":
-		var p engine.FinishWorkRequest
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		res, err := s.engine.HandleFinishWork(p)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(res)
-
+		return rpcCall(req.Params, s.engine.HandleFinishWork)
 	case "handoff.write":
-		var p engine.HandoffRequest
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		res, err := s.engine.HandleWriteHandoff(p)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(res)
-
+		return rpcCall(req.Params, s.engine.HandleWriteHandoff)
 	case "commit":
-		var p engine.CommitRequest
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		return okResp(s.engine.HandleCommit(p))
-
+		return rpcCallVal(req.Params, s.engine.HandleCommit)
 	case "resource":
-		var p engine.ResourceRequest
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		res, err := s.engine.HandleResource(p)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(res)
-
+		return rpcCall(req.Params, s.engine.HandleResource)
 	case "status":
-		var p struct {
+		return rpcCall(req.Params, func(p struct {
 			TargetDir string `json:"targetDir"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		res, err := s.engine.GetStatus(p.TargetDir)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(res)
-
+		}) (engine.WorkspaceStatus, error) {
+			return s.engine.GetStatus(p.TargetDir)
+		})
 	case "status.all":
-		var p struct {
+		return rpcCallVal(req.Params, func(p struct {
 			FocusDir string `json:"focusDir"`
-		}
-		_ = json.Unmarshal(req.Params, &p)
-		return okResp(s.engine.GetAllStatus(p.FocusDir))
-
+		}) engine.WorkspaceStatus {
+			return s.engine.GetAllStatus(p.FocusDir)
+		})
 	case "mode.set":
-		var p struct {
+		return rpcCall(req.Params, func(p struct {
 			RepoDir string `json:"repoDir"`
 			Mode    string `json:"mode"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		m, err := s.engine.SetWorkflowMode(p.RepoDir, p.Mode)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(map[string]string{"workflowMode": m})
-
+		}) (map[string]string, error) {
+			m, err := s.engine.SetWorkflowMode(p.RepoDir, p.Mode)
+			return map[string]string{"workflowMode": m}, err
+		})
 	case "worktree.create":
-		var p struct {
+		return rpcCall(req.Params, func(p struct {
 			RepoDir   string `json:"repoDir"`
 			SessionID string `json:"sessionId"`
 			BaseRef   string `json:"baseRef"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		rec, err := s.engine.CreateWorktree(p.RepoDir, p.SessionID, p.BaseRef)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(rec)
-
+		}) (*store.WorktreeRecord, error) {
+			return s.engine.CreateWorktree(p.RepoDir, p.SessionID, p.BaseRef)
+		})
 	case "worktree.list":
-		var p struct {
+		return rpcCall(req.Params, func(p struct {
 			RepoDir string `json:"repoDir"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		entries, recs, err := s.engine.ListWorktrees(p.RepoDir)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(map[string]any{"worktrees": entries, "managed": recs})
-
+		}) (map[string]any, error) {
+			entries, recs, err := s.engine.ListWorktrees(p.RepoDir)
+			return map[string]any{"worktrees": entries, "managed": recs}, err
+		})
 	case "worktree.remove":
-		var p struct {
+		return rpcCall(req.Params, func(p struct {
 			RepoDir string `json:"repoDir"`
 			Path    string `json:"path"`
 			Force   bool   `json:"force"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		if err := s.engine.RemoveWorktree(p.RepoDir, p.Path, p.Force); err != nil {
-			return errResp(err)
-		}
-		return okResp(map[string]bool{"ok": true})
-
+		}) (map[string]bool, error) {
+			err := s.engine.RemoveWorktree(p.RepoDir, p.Path, p.Force)
+			return map[string]bool{"ok": true}, err
+		})
 	case "integrate":
-		var p engine.IntegrateRequest
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		res, err := s.engine.HandleIntegrate(p)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(res)
-
+		return rpcCall(req.Params, s.engine.HandleIntegrate)
 	case "audit":
-		var p struct {
+		return rpcCall(req.Params, func(p struct {
 			RepoDir string `json:"repoDir"`
 			Days    int    `json:"days"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		rep, err := s.engine.HandleAudit(p.RepoDir, p.Days)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(rep)
-
+		}) (any, error) {
+			return s.engine.HandleAudit(p.RepoDir, p.Days)
+		})
 	case "session.clear":
-		var p struct {
+		return rpcCallVal(req.Params, func(p struct {
 			RepoDir string `json:"repoDir"`
 			Target  string `json:"target"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		n := s.engine.ClearSession(p.RepoDir, p.Target)
-		return okResp(map[string]int{"cleared": n})
-
+		}) map[string]int {
+			return map[string]int{"cleared": s.engine.ClearSession(p.RepoDir, p.Target)}
+		})
 	case "lock.release":
-		var p struct {
-			RepoDir string `json:"repoDir"`
-			LockID  string `json:"lockId"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		ok := s.engine.ForceReleaseLock(p.RepoDir, p.LockID)
-		return okResp(map[string]bool{"released": ok})
-
+		return rpcCallVal(req.Params, func(p struct {
+			LockID string `json:"lockId"`
+		}) map[string]bool {
+			return map[string]bool{"released": s.engine.ForceReleaseLock(p.LockID)}
+		})
 	case "config.set":
-		var p struct {
+		return rpcCall(req.Params, func(p struct {
 			Enforcement string `json:"enforcement"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		m, err := s.engine.SetEnforcementMode(p.Enforcement)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(map[string]string{"enforcementMode": m})
-
+		}) (map[string]string, error) {
+			m, err := s.engine.SetEnforcementMode(p.Enforcement)
+			return map[string]string{"enforcementMode": m}, err
+		})
 	case "events":
-		var p struct {
+		return rpcCall(req.Params, func(p struct {
 			RepoDir string `json:"repoDir"`
 			SinceID int64  `json:"sinceId"`
 			Prefix  string `json:"prefix"`
 			Limit   int    `json:"limit"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		ev, err := s.engine.QueryEvents(p.RepoDir, p.SinceID, p.Prefix, p.Limit)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(ev)
-
+		}) ([]store.EventRecord, error) {
+			return s.engine.QueryEvents(p.RepoDir, p.SinceID, p.Prefix, p.Limit)
+		})
 	case "gc":
-		var p struct {
+		return rpcCall(req.Params, func(p struct {
 			RepoDir   string `json:"repoDir"`
 			StaleDays int    `json:"staleDays"`
-		}
-		if err := json.Unmarshal(req.Params, &p); err != nil {
-			return errResp(err)
-		}
-		stats, reaped, err := s.engine.RunGC(p.RepoDir, p.StaleDays)
-		if err != nil {
-			return errResp(err)
-		}
-		return okResp(map[string]any{"reaped": reaped, "stats": stats})
-
+			DryRun    bool   `json:"dryRun"`
+		}) (map[string]any, error) {
+			stats, reaped, err := s.engine.RunGC(p.RepoDir, p.StaleDays, p.DryRun)
+			return map[string]any{"dryRun": p.DryRun, "reaped": reaped, "stats": stats}, err
+		})
 	default:
 		return Response{OK: false, Error: "unknown method: " + req.Method}
 	}

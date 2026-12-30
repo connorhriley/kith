@@ -7,9 +7,8 @@ import (
 )
 
 const (
-	Version         = "0.5.2"
-	ProtocolVersion = "1.6.0"
-	DaemonProtocol  = 1
+	Version        = "0.5.3"
+	DaemonProtocol = 1
 )
 
 // HomeDir resolves the effective user home directory, honoring KITH_HOME for isolated tests.

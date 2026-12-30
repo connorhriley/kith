@@ -81,7 +81,7 @@ func TestInstallPreservesNonKithConfigsAndUninstallCleansUp(t *testing.T) {
 	}
 
 	// Uninstall removes kith while preserving "other".
-	if err := removeJSONMCP(claudeJSON, false); err != nil {
+	if _, err := removeJSONMCP(claudeJSON, "mcpServers", false); err != nil {
 		t.Fatal(err)
 	}
 	rawAfter, _ := os.ReadFile(claudeJSON)
@@ -122,10 +122,110 @@ func TestEnsureMacAppBundleCreatesValidBundle(t *testing.T) {
 }
 
 func TestDaemonLaunchAgentIsNotThrottled(t *testing.T) {
+	t.Setenv("KITH_STATE_DIR", filepath.Join(t.TempDir(), "state"))
 	plist := daemonLaunchAgentPlist("/opt/homebrew/bin/kith")
 	for _, want := range []string{"<key>ProcessType</key>\n  <string>Interactive</string>", "<string>/opt/homebrew/bin/kith</string>"} {
 		if !strings.Contains(plist, want) {
 			t.Fatalf("LaunchAgent missing %q:\n%s", want, plist)
 		}
+	}
+	if strings.Contains(plist, "/tmp/kith-daemon.log") {
+		t.Fatalf("LaunchAgent should not log to shared /tmp:\n%s", plist)
+	}
+}
+
+func TestShellQuoteAndXMLEscaping(t *testing.T) {
+	if got := shellQuote("/opt/homebrew/bin/kith"); got != "/opt/homebrew/bin/kith" {
+		t.Fatalf("expected safe path unquoted, got %q", got)
+	}
+	for _, dangerous := range []string{
+		"/tmp/a;touch pwn/kith",
+		"/tmp/a`id`/kith",
+		"/tmp/a|cat/kith",
+		"/tmp/a(b)/kith",
+		"/tmp/a&b/kith",
+		"/tmp/a'b/kith",
+		"/tmp/a b/kith",
+	} {
+		q := shellQuote(dangerous)
+		if !strings.HasPrefix(q, "'") || !strings.HasSuffix(q, "'") {
+			t.Fatalf("expected %q to be single-quoted, got %q", dangerous, q)
+		}
+	}
+
+	evil := `/tmp/<string>pwn</string>&"x"/kith`
+	dPlist := daemonLaunchAgentPlist(evil)
+	if strings.Contains(dPlist, "<string>pwn</string>") {
+		t.Fatalf("daemon plist failed to XML-escape path:\n%s", dPlist)
+	}
+	rPlist := radarLaunchAgentPlist(evil, evil, evil)
+	if strings.Contains(rPlist, "<string>pwn</string>") {
+		t.Fatalf("radar plist failed to XML-escape path:\n%s", rPlist)
+	}
+}
+
+func TestUninstallRemovesHooksAndCodexAndDryRunDoesNotMutate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("KITH_HOME", home)
+	t.Setenv("KITH_STATE_DIR", filepath.Join(home, ".local/share/kith"))
+
+	claudeSettings := filepath.Join(home, ".claude", "settings.json")
+	cursorHooks := filepath.Join(home, ".cursor", "hooks.json")
+	codexToml := filepath.Join(home, ".codex", "config.toml")
+	if err := os.MkdirAll(filepath.Dir(claudeSettings), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(cursorHooks), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(codexToml), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_ = os.WriteFile(claudeSettings, []byte(`{"hooks":{"PreToolUse":[{"matcher":"Read","hooks":[{"type":"command","command":"echo keep"}]}]}}`), 0o600)
+	_ = os.WriteFile(cursorHooks, []byte(`{"version":1,"hooks":{"preToolUse":[{"command":"echo keep-cursor"}]}}`), 0o600)
+	_ = os.WriteFile(codexToml, []byte("[mcp_servers.other]\ncommand = \"other\"\n"), 0o600)
+
+	bin := "/opt/homebrew/bin/kith"
+	if err := upsertClaudeHooks(claudeSettings, bin, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertCursorHooks(cursorHooks, bin, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertCodexTOML(codexToml, bin, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Dry-run uninstall reports planned removals without modifying files.
+	dryRep := Uninstall(true)
+	if !dryRep.OK {
+		t.Fatalf("dry-run uninstall failed: %+v", dryRep)
+	}
+	for _, c := range dryRep.Checks {
+		if !strings.Contains(c.Detail, "would ") {
+			t.Fatalf("expected dry-run detail to say 'would ...', got %+v", c)
+		}
+	}
+	rawClaudeDry, _ := os.ReadFile(claudeSettings)
+	if !strings.Contains(string(rawClaudeDry), "hook pre") {
+		t.Fatalf("dry-run uninstall modified claude settings")
+	}
+
+	// Real uninstall removes Kith hooks and Codex section while preserving user entries.
+	rep := Uninstall(false)
+	if !rep.OK {
+		t.Fatalf("uninstall failed: %+v", rep)
+	}
+	rawClaude, _ := os.ReadFile(claudeSettings)
+	if strings.Contains(string(rawClaude), "hook pre") || !strings.Contains(string(rawClaude), "echo keep") {
+		t.Fatalf("claude hooks not cleaned cleanly:\n%s", string(rawClaude))
+	}
+	rawCursor, _ := os.ReadFile(cursorHooks)
+	if strings.Contains(string(rawCursor), "hook pre") || !strings.Contains(string(rawCursor), "echo keep-cursor") {
+		t.Fatalf("cursor hooks not cleaned cleanly:\n%s", string(rawCursor))
+	}
+	rawCodex, _ := os.ReadFile(codexToml)
+	if strings.Contains(string(rawCodex), "mcp_servers.kith") || !strings.Contains(string(rawCodex), "[mcp_servers.other]") {
+		t.Fatalf("codex config not cleaned cleanly:\n%s", string(rawCodex))
 	}
 }

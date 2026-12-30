@@ -267,7 +267,11 @@ func (s *Server) callTool(name string, args map[string]any) (any, bool) {
 		if err := s.client.Call("resource", req, &res); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}, true
 		}
-		return res, !res.OK
+		isErr := !res.OK
+		if (req.Action == "acquire_mutex" || req.Action == "acquire_port") && !res.Acquired {
+			isErr = true
+		}
+		return res, isErr
 
 	default:
 		return map[string]any{"ok": false, "error": fmt.Sprintf("unknown tool: %s", name)}, true
@@ -282,7 +286,7 @@ func compactToolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo": map[string]any{"type": "string", "description": "Optional repository or parent workspace path."},
+					"repo": map[string]any{"type": "string", "description": "Optional repository or parent workspace directory (defaults to MCP working directory)."},
 				},
 			},
 		},
@@ -293,11 +297,11 @@ func compactToolDefinitions() []map[string]any {
 				"type":     "object",
 				"required": []string{"title"},
 				"properties": map[string]any{
-					"repo":            map[string]any{"type": "string"},
-					"sessionId":       map[string]any{"type": "string"},
-					"title":           map[string]any{"type": "string"},
-					"intentSummary":   map[string]any{"type": "string"},
-					"scopeGlobs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+					"repo":            map[string]any{"type": "string", "description": "Repository directory (defaults to MCP working directory)."},
+					"sessionId":       map[string]any{"type": "string", "description": "Existing session ID to reuse (optional; auto-generated if omitted)."},
+					"title":           map[string]any{"type": "string", "description": "Short human-readable task title shown to peer agents and UIs."},
+					"intentSummary":   map[string]any{"type": "string", "description": "Optional summary of planned changes to help peers avoid duplicate work."},
+					"scopeGlobs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional file paths, globs, directories, or symbol:<file>#<name> claims to lock immediately."},
 					"isolateWorktree": map[string]any{"type": "boolean", "description": "Create an isolated Git worktree when repo is in worktrees mode."},
 				},
 			},
@@ -309,11 +313,11 @@ func compactToolDefinitions() []map[string]any {
 				"type":     "object",
 				"required": []string{"patterns"},
 				"properties": map[string]any{
-					"repo":      map[string]any{"type": "string"},
-					"sessionId": map[string]any{"type": "string"},
-					"patterns":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"reason":    map[string]any{"type": "string"},
-					"release":   map[string]any{"type": "boolean"},
+					"repo":      map[string]any{"type": "string", "description": "Repository directory (defaults to MCP working directory)."},
+					"sessionId": map[string]any{"type": "string", "description": "Session ID owning the claims (defaults to this MCP connection's session)."},
+					"patterns":  map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Repo-relative paths, globs, directories, `file:<literal>`, or `symbol:<file>#<name>` patterns. Empty array with release=true releases all claims."},
+					"reason":    map[string]any{"type": "string", "description": "Optional reason shown to peers if a claim conflict occurs."},
+					"release":   map[string]any{"type": "boolean", "description": "Set true to release the matching claims instead of acquiring them."},
 				},
 			},
 		},
@@ -324,13 +328,13 @@ func compactToolDefinitions() []map[string]any {
 				"type":     "object",
 				"required": []string{"summary"},
 				"properties": map[string]any{
-					"repo":        map[string]any{"type": "string"},
-					"sessionId":   map[string]any{"type": "string"},
-					"taskId":      map[string]any{"type": "string"},
-					"kind":        map[string]any{"type": "string", "enum": []string{"progress", "blocked", "done", "abandoned"}},
-					"summary":     map[string]any{"type": "string"},
-					"files":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"releaseTask": map[string]any{"type": "boolean"},
+					"repo":        map[string]any{"type": "string", "description": "Repository directory (defaults to MCP working directory)."},
+					"sessionId":   map[string]any{"type": "string", "description": "Session ID authoring the handoff (defaults to this MCP connection's session)."},
+					"taskId":      map[string]any{"type": "string", "description": "Optional task ID to attach this handoff to (defaults to session's active task)."},
+					"kind":        map[string]any{"type": "string", "enum": []string{"progress", "blocked", "done", "abandoned"}, "description": "Handoff status kind (defaults to `progress`)."},
+					"summary":     map[string]any{"type": "string", "description": "Concise summary of what was done, what remains, or what is blocked."},
+					"files":       map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional list of relevant files (defaults to files recently touched by this session)."},
+					"releaseTask": map[string]any{"type": "boolean", "description": "Set true to return the active task to the queue and release its scope locks."},
 				},
 			},
 		},
@@ -340,12 +344,12 @@ func compactToolDefinitions() []map[string]any {
 			"inputSchema": map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"repo":          map[string]any{"type": "string"},
-					"sessionId":     map[string]any{"type": "string"},
-					"summary":       map[string]any{"type": "string"},
-					"commitMessage": map[string]any{"type": "string"},
-					"commitFiles":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-					"abandon":       map[string]any{"type": "boolean"},
+					"repo":          map[string]any{"type": "string", "description": "Repository directory (defaults to MCP working directory)."},
+					"sessionId":     map[string]any{"type": "string", "description": "Session ID to finish (defaults to this MCP connection's session from kith_work)."},
+					"summary":       map[string]any{"type": "string", "description": "Optional completion or abandonment handoff summary."},
+					"commitMessage": map[string]any{"type": "string", "description": "Optional commit message to create a safe scoped Git commit before releasing locks."},
+					"commitFiles":   map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional file list for the scoped commit (defaults to files locked or touched by this session)."},
+					"abandon":       map[string]any{"type": "boolean", "description": "Set true to mark the session abandoned and requeue its active task without committing."},
 				},
 			},
 		},
@@ -356,13 +360,13 @@ func compactToolDefinitions() []map[string]any {
 				"type":     "object",
 				"required": []string{"action"},
 				"properties": map[string]any{
-					"repo":       map[string]any{"type": "string"},
-					"sessionId":  map[string]any{"type": "string"},
-					"action":     map[string]any{"type": "string", "enum": []string{"acquire_mutex", "release_mutex", "acquire_port", "release_port", "list"}},
-					"name":       map[string]any{"type": "string"},
-					"token":      map[string]any{"type": "string"},
-					"basePort":   map[string]any{"type": "integer"},
-					"ttlSeconds": map[string]any{"type": "integer"},
+					"repo":       map[string]any{"type": "string", "description": "Repository directory (defaults to MCP working directory)."},
+					"sessionId":  map[string]any{"type": "string", "description": "Lease owner session ID (defaults to this MCP connection's session)."},
+					"action":     map[string]any{"type": "string", "enum": []string{"acquire_mutex", "release_mutex", "acquire_port", "release_port", "list"}, "description": "Resource operation to perform."},
+					"name":       map[string]any{"type": "string", "description": "Mutex name or service name (required for acquire_mutex/release_mutex; defaults to `default` for ports)."},
+					"token":      map[string]any{"type": "string", "description": "Lease token returned by acquire_mutex for renewal or release."},
+					"basePort":   map[string]any{"type": "integer", "description": "Starting localhost TCP port for acquire_port (defaults to 3100)."},
+					"ttlSeconds": map[string]any{"type": "integer", "description": "Lease duration in seconds (1-3600, defaults to 300)."},
 				},
 			},
 		},

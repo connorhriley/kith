@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"crypto/rand"
 	"crypto/sha1"
@@ -11,7 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -25,12 +26,15 @@ import (
 )
 
 const (
-	DefaultLeaseTTL   = 30 * time.Minute
-	EphemeralLeaseTTL = 5 * time.Minute
-	LockRenewWindow   = 60 * time.Second
-	MaxRecentFiles    = 32
-	MaxTouchedFiles   = 128
-	headDiffTimeout   = 1500 * time.Millisecond
+	DefaultLeaseTTL        = 30 * time.Minute
+	EphemeralLeaseTTL      = 5 * time.Minute
+	LockRenewWindow        = 60 * time.Second
+	SessionPersistInterval = 30 * time.Second
+	MaxRecentFiles         = 32
+	MaxTouchedFiles        = 128
+	headDiffTimeout        = 1500 * time.Millisecond
+	ignoreCacheCap         = 4096
+	giMtimeCacheTTL        = 2 * time.Second
 )
 
 // UpdateEvent is broadcast over the daemon socket to live UI subscribers (menubar, kith top).
@@ -66,6 +70,11 @@ type ignoreEntry struct {
 	giMtime   int64
 }
 
+type giMtimeEntry struct {
+	mtime     int64
+	checkedAt int64
+}
+
 type gitInspectEntry struct {
 	dirtyCount int
 	dirtyFiles []repo.DirtyFile
@@ -78,54 +87,131 @@ type gitInspectEntry struct {
 
 // Engine is the single-owner in-memory coordination engine backed by store.Store.
 type Engine struct {
-	mu              sync.RWMutex
-	store           *store.Store
-	repos           map[string]*store.RepoRecord
-	sessions        map[string]*store.SessionRecord // by session ID
-	sessionKeys     map[string]string               // repoCommonDir + "\x00" + sessionKey -> session ID
-	locks           map[string]*store.LockRecord    // by lock ID
-	tasks           map[string]*store.TaskRecord    // by task ID
-	mutexes         map[string]*MutexLease          // repoCommonDir + "\x00" + name
-	ports           map[string]*PortLease           // repoCommonDir + "\x00" + service
-	commitLocks     map[string]*sync.Mutex          // per-repo commit serializer
-	legacyChecked   map[string]bool                 // per-repo O(1) guard for one-time legacy import
-	caseFolds       map[string]bool                 // per-repo: does the filesystem ignore case?
-	enforcementMode string                          // global default: block | warn | off
-	startedAt       int64
-	ignoreMu        sync.RWMutex
-	ignoreCache     map[string]ignoreEntry
-	gitCacheMu      sync.Mutex
-	gitCache        map[string]*gitInspectEntry
-	gitCacheTTL     time.Duration
-	subsMu          sync.Mutex
-	subs            map[chan UpdateEvent]struct{}
+	mu               sync.RWMutex
+	store            *store.Store
+	repos            map[string]*store.RepoRecord
+	sessions         map[string]*store.SessionRecord            // by session ID
+	sessionsByRepo   map[string]map[string]*store.SessionRecord // repoCommonDir -> session ID -> record
+	sessionKeys      map[string]string                          // repoCommonDir + "\x00" + sessionKey -> session ID
+	sessionPersisted map[string]int64                           // session ID -> last SQLite upsert unix ms
+	locks            map[string]*store.LockRecord               // by lock ID
+	locksByRepo      map[string]map[string]*store.LockRecord    // repoCommonDir -> lock ID -> record
+	tasks            map[string]*store.TaskRecord               // by task ID
+	tasksByRepo      map[string]map[string]*store.TaskRecord    // repoCommonDir -> task ID -> record
+	mutexes          map[string]*MutexLease                     // repoCommonDir + "\x00" + name
+	ports            map[string]*PortLease                      // repoCommonDir + "\x00" + service
+	commitLocks      map[string]*sync.Mutex                     // per-repo commit & merge promotion serializer
+	integrateLocks   map[string]*sync.Mutex                     // per-repo merge-queue serializer
+	legacyChecked    map[string]bool                            // per-repo O(1) guard for one-time legacy import
+	caseFolds        map[string]bool                            // per-repo: does the filesystem ignore case?
+	enforcementMode  string                                     // global default: block | warn | off
+	startedAt        int64
+	ignoreMu         sync.RWMutex
+	ignoreCache      map[string]ignoreEntry
+	ignorePrev       map[string]ignoreEntry
+	giMtimeCache     map[string]giMtimeEntry
+	gitCacheMu       sync.Mutex
+	gitCache         map[string]*gitInspectEntry
+	gitCacheTTL      time.Duration
+	subsMu           sync.Mutex
+	subs             map[chan UpdateEvent]struct{}
 }
 
 // New initializes the in-memory engine and hydrates active state from SQLite.
 func New(st *store.Store) (*Engine, error) {
 	e := &Engine{
-		store:           st,
-		repos:           make(map[string]*store.RepoRecord),
-		sessions:        make(map[string]*store.SessionRecord),
-		sessionKeys:     make(map[string]string),
-		locks:           make(map[string]*store.LockRecord),
-		tasks:           make(map[string]*store.TaskRecord),
-		mutexes:         make(map[string]*MutexLease),
-		ports:           make(map[string]*PortLease),
-		commitLocks:     make(map[string]*sync.Mutex),
-		legacyChecked:   make(map[string]bool),
-		caseFolds:       make(map[string]bool),
-		enforcementMode: "block",
-		startedAt:       time.Now().UnixMilli(),
-		ignoreCache:     make(map[string]ignoreEntry),
-		gitCache:        make(map[string]*gitInspectEntry),
-		gitCacheTTL:     15 * time.Second,
-		subs:            make(map[chan UpdateEvent]struct{}),
+		store:            st,
+		repos:            make(map[string]*store.RepoRecord),
+		sessions:         make(map[string]*store.SessionRecord),
+		sessionsByRepo:   make(map[string]map[string]*store.SessionRecord),
+		sessionKeys:      make(map[string]string),
+		sessionPersisted: make(map[string]int64),
+		locks:            make(map[string]*store.LockRecord),
+		locksByRepo:      make(map[string]map[string]*store.LockRecord),
+		tasks:            make(map[string]*store.TaskRecord),
+		tasksByRepo:      make(map[string]map[string]*store.TaskRecord),
+		mutexes:          make(map[string]*MutexLease),
+		ports:            make(map[string]*PortLease),
+		commitLocks:      make(map[string]*sync.Mutex),
+		integrateLocks:   make(map[string]*sync.Mutex),
+		legacyChecked:    make(map[string]bool),
+		caseFolds:        make(map[string]bool),
+		enforcementMode:  "block",
+		startedAt:        time.Now().UnixMilli(),
+		ignoreCache:      make(map[string]ignoreEntry),
+		ignorePrev:       make(map[string]ignoreEntry),
+		giMtimeCache:     make(map[string]giMtimeEntry),
+		gitCache:         make(map[string]*gitInspectEntry),
+		gitCacheTTL:      15 * time.Second,
+		subs:             make(map[chan UpdateEvent]struct{}),
 	}
 	if err := e.hydrate(); err != nil {
 		return nil, err
 	}
 	return e, nil
+}
+
+func (e *Engine) putSessionLocked(s *store.SessionRecord) {
+	e.sessions[s.ID] = s
+	e.sessionKeys[sessionCompositeKey(s.RepoCommonDir, s.SessionKey)] = s.ID
+	byRepo := e.sessionsByRepo[s.RepoCommonDir]
+	if byRepo == nil {
+		byRepo = make(map[string]*store.SessionRecord)
+		e.sessionsByRepo[s.RepoCommonDir] = byRepo
+	}
+	byRepo[s.ID] = s
+}
+
+func (e *Engine) deleteSessionLocked(s *store.SessionRecord) {
+	delete(e.sessions, s.ID)
+	delete(e.sessionKeys, sessionCompositeKey(s.RepoCommonDir, s.SessionKey))
+	delete(e.sessionPersisted, s.ID)
+	if byRepo := e.sessionsByRepo[s.RepoCommonDir]; byRepo != nil {
+		delete(byRepo, s.ID)
+		if len(byRepo) == 0 {
+			delete(e.sessionsByRepo, s.RepoCommonDir)
+		}
+	}
+}
+
+func (e *Engine) putLockLocked(l *store.LockRecord) {
+	e.locks[l.ID] = l
+	byRepo := e.locksByRepo[l.RepoCommonDir]
+	if byRepo == nil {
+		byRepo = make(map[string]*store.LockRecord)
+		e.locksByRepo[l.RepoCommonDir] = byRepo
+	}
+	byRepo[l.ID] = l
+}
+
+func (e *Engine) deleteLockLocked(l *store.LockRecord) {
+	delete(e.locks, l.ID)
+	if byRepo := e.locksByRepo[l.RepoCommonDir]; byRepo != nil {
+		delete(byRepo, l.ID)
+		if len(byRepo) == 0 {
+			delete(e.locksByRepo, l.RepoCommonDir)
+		}
+	}
+}
+
+func (e *Engine) putTaskLocked(t *store.TaskRecord) {
+	e.tasks[t.ID] = t
+	byRepo := e.tasksByRepo[t.RepoCommonDir]
+	if byRepo == nil {
+		byRepo = make(map[string]*store.TaskRecord)
+		e.tasksByRepo[t.RepoCommonDir] = byRepo
+	}
+	byRepo[t.ID] = t
+}
+
+func (e *Engine) deleteTaskLocked(t *store.TaskRecord) {
+	delete(e.tasks, t.ID)
+	if byRepo := e.tasksByRepo[t.RepoCommonDir]; byRepo != nil {
+		delete(byRepo, t.ID)
+		if len(byRepo) == 0 {
+			delete(e.tasksByRepo, t.RepoCommonDir)
+		}
+	}
 }
 
 func (e *Engine) hydrate() error {
@@ -144,8 +230,8 @@ func (e *Engine) hydrate() error {
 	}
 	for i := range sessions {
 		s := sessions[i]
-		e.sessions[s.ID] = &s
-		e.sessionKeys[sessionCompositeKey(s.RepoCommonDir, s.SessionKey)] = s.ID
+		e.putSessionLocked(&s)
+		e.sessionPersisted[s.ID] = s.LastSeenAt
 	}
 	locks, err := e.store.LoadActiveLocks(now)
 	if err != nil {
@@ -154,7 +240,7 @@ func (e *Engine) hydrate() error {
 	for i := range locks {
 		l := locks[i]
 		if _, ok := e.sessions[l.OwnerSessionID]; ok {
-			e.locks[l.ID] = &l
+			e.putLockLocked(&l)
 		} else {
 			_ = e.store.DeleteLock(l.ID)
 		}
@@ -165,7 +251,7 @@ func (e *Engine) hydrate() error {
 	}
 	for i := range tasks {
 		t := tasks[i]
-		e.tasks[t.ID] = &t
+		e.putTaskLocked(&t)
 	}
 	if mode, ok := e.store.GetMeta("enforcement_mode"); ok {
 		switch strings.ToLower(strings.TrimSpace(mode)) {
@@ -205,7 +291,7 @@ func (e *Engine) SetEnforcementMode(mode string) (string, error) {
 }
 
 // ForceReleaseLock releases a single active file/glob lock by ID without clearing the owning session.
-func (e *Engine) ForceReleaseLock(repoDir, lockID string) bool {
+func (e *Engine) ForceReleaseLock(lockID string) bool {
 	e.mu.Lock()
 	l, ok := e.locks[lockID]
 	if !ok {
@@ -215,7 +301,7 @@ func (e *Engine) ForceReleaseLock(repoDir, lockID string) bool {
 	commonDir := l.RepoCommonDir
 	pat := l.Pattern
 	owner := l.OwnerSessionID
-	delete(e.locks, lockID)
+	e.deleteLockLocked(l)
 	_ = e.store.DeleteLock(lockID)
 	if r, ok := e.repos[commonDir]; ok {
 		_, _ = e.store.AppendEvent(commonDir, r.RepoID, owner, "lock_released", map[string]any{
@@ -348,7 +434,7 @@ func (e *Engine) ensureRepoLocked(layout *repo.Layout) *store.RepoRecord {
 	return rec
 }
 
-func (e *Engine) upsertSessionLocked(layout *repo.Layout, client, sessionKey string, pid int, ephemeral bool, worktreePath string) (*store.SessionRecord, bool) {
+func (e *Engine) upsertSessionLocked(layout *repo.Layout, client, sessionKey string, pid int, ephemeral bool, worktreePath string) (sess *store.SessionRecord, newlyJoined bool, needsPersist bool) {
 	now := time.Now().UnixMilli()
 	ttl := DefaultLeaseTTL
 	if ephemeral {
@@ -358,23 +444,28 @@ func (e *Engine) upsertSessionLocked(layout *repo.Layout, client, sessionKey str
 	ck := sessionCompositeKey(layout.CommonGitDir, sessionKey)
 	if id, ok := e.sessionKeys[ck]; ok {
 		if s, ok := e.sessions[id]; ok {
+			metaChanged := false
 			s.LastSeenAt = now
 			s.LeaseExpiresAt = now + ttl.Milliseconds()
 			if pid > 0 && pid != s.PID {
 				s.PID = pid
 				s.PIDStart = proc.StartTime(pid)
+				metaChanged = true
 			}
-			if branch != "" {
+			if branch != "" && branch != s.Branch {
 				s.Branch = branch
+				metaChanged = true
 			}
-			if worktreePath != "" {
+			if worktreePath != "" && worktreePath != s.WorktreePath {
 				s.WorktreePath = worktreePath
+				metaChanged = true
 			}
 			if s.LastSeenHead == "" && headSHA != "" {
 				s.LastSeenHead = headSHA
+				metaChanged = true
 			}
-			_ = e.store.UpsertSession(*s)
-			return s, false
+			dirty := metaChanged || now-e.sessionPersisted[s.ID] >= SessionPersistInterval.Milliseconds()
+			return s, false, dirty
 		}
 	}
 
@@ -409,30 +500,59 @@ func (e *Engine) upsertSessionLocked(layout *repo.Layout, client, sessionKey str
 		LastSeenAt:     now,
 		LeaseExpiresAt: now + ttl.Milliseconds(),
 	}
-	e.sessions[s.ID] = s
-	e.sessionKeys[ck] = s.ID
+	e.putSessionLocked(s)
 	_ = e.store.UpsertSession(*s)
+	e.sessionPersisted[s.ID] = now
 	_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, s.ID, "session_joined", map[string]any{
 		"client":    s.Client,
 		"pid":       s.PID,
 		"ephemeral": s.Ephemeral,
 	})
-	return s, true
+	return s, true, false
+}
+
+func cloneSessionRecord(s *store.SessionRecord) store.SessionRecord {
+	cp := *s
+	cp.TouchedFiles = slices.Clone(s.TouchedFiles)
+	cp.RecentFiles = slices.Clone(s.RecentFiles)
+	return cp
+}
+
+func cloneTaskRecord(t *store.TaskRecord) store.TaskRecord {
+	cp := *t
+	cp.ScopeGlobs = slices.Clone(t.ScopeGlobs)
+	return cp
+}
+
+// FlushSessions persists any active session heartbeats that were debounced in memory.
+func (e *Engine) FlushSessions() {
+	e.mu.Lock()
+	var toPersist []store.SessionRecord
+	for id, s := range e.sessions {
+		if s.LastSeenAt > e.sessionPersisted[id] {
+			toPersist = append(toPersist, cloneSessionRecord(s))
+			e.sessionPersisted[id] = s.LastSeenAt
+		}
+	}
+	e.mu.Unlock()
+	for _, s := range toPersist {
+		_ = e.store.UpsertSession(s)
+	}
 }
 
 // ReapExpired removes dead OS processes and expired leases. Called periodically by the daemon
 // background loop so hot-path hooks never stall on process table scans.
 func (e *Engine) ReapExpired() int {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	now := time.Now().UnixMilli()
 	reaped := 0
 	var changedRepos []string
+	var dirtyHeartbeats []store.SessionRecord
 
 	// 1. Prune expired locks.
 	for id, l := range e.locks {
 		if l.ExpiresAt <= now {
-			delete(e.locks, id)
+			e.deleteLockLocked(l)
 			_ = e.store.DeleteLock(id)
 			changedRepos = append(changedRepos, l.RepoCommonDir)
 		}
@@ -450,7 +570,7 @@ func (e *Engine) ReapExpired() int {
 		}
 	}
 
-	// 3. Reap dead or expired sessions.
+	// 3. Reap dead or expired sessions and flush periodic heartbeats.
 	for id, s := range e.sessions {
 		if s.Status != "active" {
 			continue
@@ -465,10 +585,14 @@ func (e *Engine) ReapExpired() int {
 				// Long-lived live host (e.g. Claude running a 40m test command): extend lease
 				// while the host process is alive and not ephemeral.
 				s.LeaseExpiresAt = now + DefaultLeaseTTL.Milliseconds()
-				_ = e.store.UpsertSession(*s)
+				dirtyHeartbeats = append(dirtyHeartbeats, cloneSessionRecord(s))
+				e.sessionPersisted[id] = now
 			} else {
 				dead = true
 			}
+		} else if s.LastSeenAt > e.sessionPersisted[id] && now-e.sessionPersisted[id] >= SessionPersistInterval.Milliseconds() {
+			dirtyHeartbeats = append(dirtyHeartbeats, cloneSessionRecord(s))
+			e.sessionPersisted[id] = s.LastSeenAt
 		}
 		if dead {
 			e.retireSessionLocked(id, "dead")
@@ -476,11 +600,33 @@ func (e *Engine) ReapExpired() int {
 			reaped++
 		}
 	}
+	e.mu.Unlock()
 
+	for _, s := range dirtyHeartbeats {
+		_ = e.store.UpsertSession(s)
+	}
 	if len(changedRepos) > 0 {
 		e.broadcast("state_changed", changedRepos[0])
 	}
 	return reaped
+}
+
+func (e *Engine) countReapableSessions() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	now := time.Now().UnixMilli()
+	count := 0
+	for _, s := range e.sessions {
+		if s.Status != "active" {
+			continue
+		}
+		if s.PID > 0 && !proc.IsAlive(s.PID, s.PIDStart) {
+			count++
+		} else if s.LeaseExpiresAt <= now && (s.Ephemeral || s.PID <= 0 || !proc.IsAlive(s.PID, s.PIDStart)) {
+			count++
+		}
+	}
+	return count
 }
 
 func (e *Engine) retireSessionLocked(sessionID, newStatus string) {
@@ -492,12 +638,11 @@ func (e *Engine) retireSessionLocked(sessionID, newStatus string) {
 	s.Status = newStatus
 	s.LastSeenAt = now
 	_ = e.store.UpsertSession(*s)
-	delete(e.sessionKeys, sessionCompositeKey(s.RepoCommonDir, s.SessionKey))
-	delete(e.sessions, sessionID)
+	e.deleteSessionLocked(s)
 
-	for lockID, l := range e.locks {
+	for _, l := range e.locksByRepo[s.RepoCommonDir] {
 		if l.OwnerSessionID == sessionID {
-			delete(e.locks, lockID)
+			e.deleteLockLocked(l)
 		}
 	}
 	_ = e.store.DeleteLocksForSession(sessionID)
@@ -523,14 +668,14 @@ func (e *Engine) retireSessionLocked(sessionID, newStatus string) {
 
 // PreHookRequest is sent by `kith hook pre` over the Unix socket.
 type PreHookRequest struct {
-	RepoDir    string `json:"repoDir"`
-	Client     string `json:"client"`
-	SessionID  string `json:"sessionId"`
-	Scope      string `json:"scope,omitempty"`
-	PID        int    `json:"pid"`
-	ToolName   string `json:"toolName"`
-	FilePath   string `json:"filePath,omitempty"`
-	Command    string `json:"command,omitempty"`
+	RepoDir     string `json:"repoDir"`
+	Client      string `json:"client"`
+	SessionID   string `json:"sessionId"`
+	Scope       string `json:"scope,omitempty"`
+	PID         int    `json:"pid"`
+	ToolName    string `json:"toolName"`
+	FilePath    string `json:"filePath,omitempty"`
+	Command     string `json:"command,omitempty"`
 	Enforcement string `json:"enforcement,omitempty"`
 }
 
@@ -585,30 +730,45 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 	if layout.IsLinkedWorktree {
 		worktree = layout.CheckoutRoot
 	}
-	sess, newlyJoined := e.hookSessionLocked(layout, req.Client, req.SessionID, req.Scope, key, req.PID, ephemeral, worktree)
+	sess, newlyJoined, sessDirty := e.hookSessionLocked(layout, req.Client, req.SessionID, req.Scope, key, req.PID, ephemeral, worktree)
 
 	var notices []string
-	peerCount := e.countRepoPeersLocked(layout.CommonGitDir, sess.ID)
+	linked := e.linkedSessionLocked(sess.ID)
+	peerCount := e.countRepoPeersWithLinkedLocked(layout.CommonGitDir, sess.ID, linked)
 	if newlyJoined && peerCount > 0 {
 		notices = append(notices, fmt.Sprintf("[kith] %d sessions active in %s; enforcing file locks.", peerCount+1, filepath.Base(layout.CheckoutRoot)))
 	}
 
 	// Check HEAD drift once per new HEAD SHA.
-	if drift := e.consumeHeadDriftLocked(head, sess, relFile); drift != "" {
-		notices = append(notices, drift)
+	if drift, headUpdated := e.consumeHeadDriftLocked(head, sess, relFile); drift != "" || headUpdated {
+		if headUpdated {
+			sessDirty = true
+		}
+		if drift != "" {
+			notices = append(notices, drift)
+		}
 	}
 
 	// 1. Pre-Edit file lock check & auto-acquire.
 	if isEdit && relFile != "" {
-		if conflict := e.findConflictingLockLocked(layout.CommonGitDir, sess.ID, glob.Literal(relFile)); conflict != nil {
+		if conflict := e.findConflictingLockWithLinkedLocked(layout.CommonGitDir, sess.ID, linked, glob.Literal(relFile)); conflict != nil {
 			owner := e.sessions[conflict.OwnerSessionID]
-			detail := formatLockConflict(relFile, conflict, owner, e.activeTaskForSessionLocked(conflict.OwnerSessionID))
+			detail := formatLockConflict(relFile, conflict, owner, e.activeTaskForSessionLocked(layout.CommonGitDir, conflict.OwnerSessionID))
+			var persistSnap *store.SessionRecord
+			if sessDirty {
+				cp := cloneSessionRecord(sess)
+				persistSnap = &cp
+				e.sessionPersisted[sess.ID] = sess.LastSeenAt
+			}
+			e.mu.Unlock()
+			if persistSnap != nil {
+				_ = e.store.UpsertSession(*persistSnap)
+			}
 			_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, sess.ID, "lock_conflict", map[string]any{
 				"filePath": relFile,
 				"owner":    conflict.OwnerSessionID,
 				"pattern":  conflict.Pattern,
 			})
-			e.mu.Unlock()
 			e.broadcast("lock_conflict", layout.CommonGitDir)
 			if enforcement == "warn" {
 				return PreHookResponse{Allowed: true, ExitCode: 0, Message: "[KITH WARNING] " + detail, SessionID: sess.ID}
@@ -617,34 +777,71 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 		}
 
 		// Acquire exclusive lock unless already held by this session with >60s left.
-		changed := e.ensureFileLockLocked(layout, sess, glob.Literal(relFile), "Auto-locked on "+req.ToolName)
-		recordFileTouch(sess, relFile)
-		if changed {
-			_ = e.store.UpsertSession(*sess)
-			e.mu.Unlock()
-			e.broadcast("lock_acquired", layout.CommonGitDir)
-			return PreHookResponse{Allowed: true, ExitCode: 0, Message: strings.Join(notices, "\n"), SessionID: sess.ID}
+		lockChanged, newLock, lockType := e.ensureFileLockInMemLocked(layout, sess, glob.Literal(relFile), "Auto-locked on "+req.ToolName)
+		touched := recordFileTouch(sess, relFile)
+		var persistSnap *store.SessionRecord
+		if sessDirty || touched {
+			cp := cloneSessionRecord(sess)
+			persistSnap = &cp
+			e.sessionPersisted[sess.ID] = sess.LastSeenAt
 		}
+		sessID := sess.ID
 		e.mu.Unlock()
-		return PreHookResponse{Allowed: true, ExitCode: 0, Message: strings.Join(notices, "\n"), SessionID: sess.ID}
+
+		if newLock != nil {
+			_ = e.store.UpsertLock(*newLock)
+			if lockType != "" {
+				_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, sessID, "lock_acquired", map[string]any{
+					"pattern":  newLock.Pattern,
+					"lockType": lockType,
+				})
+			}
+		}
+		if persistSnap != nil {
+			_ = e.store.UpsertSession(*persistSnap)
+		}
+		if lockChanged {
+			e.broadcast("lock_acquired", layout.CommonGitDir)
+		}
+		return PreHookResponse{Allowed: true, ExitCode: 0, Message: strings.Join(notices, "\n"), SessionID: sessID}
 	}
 
 	// 2. Pre-Bash destructive shared-checkout guard (fast pattern check, zero whole-repo hashing!).
 	if isBash {
-		safe, reason := gitops.CheckSharedBashSafety(req.Command, peerCount > 0, layout.IsLinkedWorktree, sess.ID)
+		sessID := sess.ID
+		var persistSnap *store.SessionRecord
+		if sessDirty {
+			cp := cloneSessionRecord(sess)
+			persistSnap = &cp
+			e.sessionPersisted[sess.ID] = sess.LastSeenAt
+		}
+		safe, reason := gitops.CheckSharedBashSafety(req.Command, peerCount > 0, layout.IsLinkedWorktree, sessID)
 		e.mu.Unlock()
+		if persistSnap != nil {
+			_ = e.store.UpsertSession(*persistSnap)
+		}
 		if !safe {
 			msg := "[KITH BASH GUARD] " + reason
 			if enforcement == "warn" {
-				return PreHookResponse{Allowed: true, ExitCode: 0, Message: msg, SessionID: sess.ID}
+				return PreHookResponse{Allowed: true, ExitCode: 0, Message: msg, SessionID: sessID}
 			}
-			return PreHookResponse{Allowed: false, ExitCode: 2, Message: msg, SessionID: sess.ID}
+			return PreHookResponse{Allowed: false, ExitCode: 2, Message: msg, SessionID: sessID}
 		}
-		return PreHookResponse{Allowed: true, ExitCode: 0, Message: strings.Join(notices, "\n"), SessionID: sess.ID}
+		return PreHookResponse{Allowed: true, ExitCode: 0, Message: strings.Join(notices, "\n"), SessionID: sessID}
 	}
 
+	var persistSnap *store.SessionRecord
+	if sessDirty {
+		cp := cloneSessionRecord(sess)
+		persistSnap = &cp
+		e.sessionPersisted[sess.ID] = sess.LastSeenAt
+	}
+	sessID := sess.ID
 	e.mu.Unlock()
-	return PreHookResponse{Allowed: true, ExitCode: 0, Message: strings.Join(notices, "\n"), SessionID: sess.ID}
+	if persistSnap != nil {
+		_ = e.store.UpsertSession(*persistSnap)
+	}
+	return PreHookResponse{Allowed: true, ExitCode: 0, Message: strings.Join(notices, "\n"), SessionID: sessID}
 }
 
 // PostHookRequest is sent by `kith hook post`.
@@ -689,23 +886,30 @@ func (e *Engine) HandlePostHook(req PostHookRequest) PostHookResponse {
 	if layout.IsLinkedWorktree {
 		worktree = layout.CheckoutRoot
 	}
-	sess, _ := e.hookSessionLocked(layout, req.Client, req.SessionID, req.Scope, key, req.PID, ephemeral, worktree)
+	sess, _, sessDirty := e.hookSessionLocked(layout, req.Client, req.SessionID, req.Scope, key, req.PID, ephemeral, worktree)
 	changed := false
 	if relFile != "" {
 		if recordFileTouch(sess, relFile) {
 			changed = true
 		}
 	}
-	drift := e.consumeHeadDriftLocked(head, sess, relFile)
-	if changed || drift != "" {
-		_ = e.store.UpsertSession(*sess)
+	drift, headUpdated := e.consumeHeadDriftLocked(head, sess, relFile)
+	var persistSnap *store.SessionRecord
+	if sessDirty || changed || headUpdated {
+		cp := cloneSessionRecord(sess)
+		persistSnap = &cp
+		e.sessionPersisted[sess.ID] = sess.LastSeenAt
 	}
+	sessID := sess.ID
 	e.mu.Unlock()
 
+	if persistSnap != nil {
+		_ = e.store.UpsertSession(*persistSnap)
+	}
 	if changed {
 		e.broadcast("file_touched", layout.CommonGitDir)
 	}
-	return PostHookResponse{Message: drift, SessionID: sess.ID}
+	return PostHookResponse{Message: drift, SessionID: sessID}
 }
 
 // StopHookRequest is sent by `kith hook stop` at the end of a turn.
@@ -731,7 +935,7 @@ func (e *Engine) HandleStopHook(req StopHookRequest) {
 		if s.SessionKey != key && !(id == req.SessionID && strings.TrimSpace(req.Scope) == "") {
 			continue
 		}
-		hasTask := e.activeTaskForSessionLocked(id) != nil
+		hasTask := e.activeTaskForSessionLocked(s.RepoCommonDir, id) != nil
 		if ephemeral && !hasTask {
 			e.retireSessionLocked(id, "completed")
 			touchedRepos = append(touchedRepos, s.RepoCommonDir)
@@ -741,11 +945,12 @@ func (e *Engine) HandleStopHook(req StopHookRequest) {
 		s.LeaseExpiresAt = now + DefaultLeaseTTL.Milliseconds()
 		s.TouchedFiles = []string{}
 		_ = e.store.UpsertSession(*s)
+		e.sessionPersisted[id] = now
 		if !hasTask {
 			released := false
-			for lockID, l := range e.locks {
+			for _, l := range e.locksByRepo[s.RepoCommonDir] {
 				if l.OwnerSessionID == id {
-					delete(e.locks, lockID)
+					e.deleteLockLocked(l)
 					released = true
 				}
 			}
@@ -807,9 +1012,9 @@ func (e *Engine) HandleClaim(req ClaimRequest) (ClaimResponse, error) {
 	if req.Release {
 		released := 0
 		if len(req.Patterns) == 0 {
-			for id, l := range e.locks {
+			for _, l := range e.locksByRepo[layout.CommonGitDir] {
 				if l.OwnerSessionID == sess.ID {
-					delete(e.locks, id)
+					e.deleteLockLocked(l)
 					released++
 				}
 			}
@@ -824,10 +1029,10 @@ func (e *Engine) HandleClaim(req ClaimRequest) (ClaimResponse, error) {
 				n := glob.Normalize(p)
 				want[n], want[n+"/**"] = true, true
 			}
-			for id, l := range e.locks {
+			for _, l := range e.locksByRepo[layout.CommonGitDir] {
 				if l.OwnerSessionID == sess.ID && want[l.Pattern] {
-					delete(e.locks, id)
-					_ = e.store.DeleteLock(id)
+					e.deleteLockLocked(l)
+					_ = e.store.DeleteLock(l.ID)
 					released++
 				}
 			}
@@ -919,9 +1124,11 @@ func (e *Engine) HandleBeginWork(req BeginWorkRequest) (BeginWorkResponse, error
 		}
 	}
 	if len(conflicts) > 0 {
-		status := e.repoStatusLocked(layout)
+		status := e.repoStatusMemoryLocked(layout, now)
 		e.mu.Unlock()
-		return BeginWorkResponse{OK: false, SessionID: sess.ID, Conflicts: conflicts, Brief: status}, nil
+		statuses := []RepoStatus{status}
+		e.hydrateRepoStatuses([]*repo.Layout{layout}, statuses)
+		return BeginWorkResponse{OK: false, SessionID: sess.ID, Conflicts: conflicts, Brief: statuses[0]}, nil
 	}
 
 	title := strings.TrimSpace(req.Title)
@@ -939,7 +1146,7 @@ func (e *Engine) HandleBeginWork(req BeginWorkRequest) (BeginWorkResponse, error
 		CreatedAt:      now,
 		UpdatedAt:      now,
 	}
-	e.tasks[task.ID] = task
+	e.putTaskLocked(task)
 	_ = e.store.UpsertTask(*task)
 
 	for _, p := range cleanScopes {
@@ -952,7 +1159,7 @@ func (e *Engine) HandleBeginWork(req BeginWorkRequest) (BeginWorkResponse, error
 	})
 	wantWT := req.IsolateWorktree && e.repos[layout.CommonGitDir].WorkflowMode == "worktrees" && sess.WorktreePath == ""
 	sessID := sess.ID
-	status := e.repoStatusLocked(layout)
+	status := e.repoStatusMemoryLocked(layout, now)
 	e.mu.Unlock()
 
 	var wtRec *store.WorktreeRecord
@@ -960,12 +1167,14 @@ func (e *Engine) HandleBeginWork(req BeginWorkRequest) (BeginWorkResponse, error
 		if created, wtErr := e.CreateWorktree(layout.CheckoutRoot, sessID, ""); wtErr == nil {
 			wtRec = created
 			e.mu.RLock()
-			status = e.repoStatusLocked(layout)
+			status = e.repoStatusMemoryLocked(layout, time.Now().UnixMilli())
 			e.mu.RUnlock()
 		}
 	}
+	statuses := []RepoStatus{status}
+	e.hydrateRepoStatuses([]*repo.Layout{layout}, statuses)
 	e.broadcast("task_started", layout.CommonGitDir)
-	return BeginWorkResponse{OK: true, SessionID: sessID, Task: task, Worktree: wtRec, Brief: status}, nil
+	return BeginWorkResponse{OK: true, SessionID: sessID, Task: task, Worktree: wtRec, Brief: statuses[0]}, nil
 }
 
 // HandoffRequest records a structured handoff note.
@@ -1011,7 +1220,7 @@ func (e *Engine) HandleWriteHandoff(req HandoffRequest) (*store.HandoffRecord, e
 	}
 	taskID := strings.TrimSpace(req.TaskID)
 	if taskID == "" {
-		if t := e.activeTaskForSessionLocked(sessID); t != nil {
+		if t := e.activeTaskForSessionLocked(layout.CommonGitDir, sessID); t != nil {
 			taskID = t.ID
 		}
 	}
@@ -1038,10 +1247,10 @@ func (e *Engine) HandleWriteHandoff(req HandoffRequest) (*store.HandoffRecord, e
 			t.OwnerSessionID = ""
 			t.UpdatedAt = time.Now().UnixMilli()
 			_ = e.store.UpsertTask(*t)
-			for id, l := range e.locks {
+			for _, l := range e.locksByRepo[layout.CommonGitDir] {
 				if l.OwnerSessionID == owner && containsString(t.ScopeGlobs, l.Pattern) {
-					delete(e.locks, id)
-					_ = e.store.DeleteLock(id)
+					e.deleteLockLocked(l)
+					_ = e.store.DeleteLock(l.ID)
 				}
 			}
 		}
@@ -1100,8 +1309,8 @@ func (e *Engine) HandleFinishWork(req FinishWorkRequest) (FinishWorkResponse, er
 	e.ensureRepoLocked(layout)
 	now := time.Now().UnixMilli()
 	var completedTaskID string
-	for id, t := range e.tasks {
-		if t.RepoCommonDir == layout.CommonGitDir && t.OwnerSessionID == req.SessionID && t.Status == "active" {
+	for id, t := range e.tasksByRepo[layout.CommonGitDir] {
+		if t.OwnerSessionID == req.SessionID && t.Status == "active" {
 			completedTaskID = id
 			if req.Abandon {
 				t.Status = "queued"
@@ -1112,7 +1321,7 @@ func (e *Engine) HandleFinishWork(req FinishWorkRequest) (FinishWorkResponse, er
 			t.UpdatedAt = now
 			_ = e.store.UpsertTask(*t)
 			if t.Status == "done" {
-				delete(e.tasks, id)
+				e.deleteTaskLocked(t)
 			}
 		}
 	}
@@ -1195,8 +1404,8 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 		// Only auto-match by PID when strictly 1 active session owns that PID in this repo
 		// (shared-PID hosts like Claude Desktop require explicit --session).
 		var matches []string
-		for id, s := range e.sessions {
-			if s.RepoCommonDir == layout.CommonGitDir && s.PID == req.PID && !s.Ephemeral && !(s.Client == "mcp" && e.linkedSessionLocked(id) != "") {
+		for id, s := range e.sessionsByRepo[layout.CommonGitDir] {
+			if s.PID == req.PID && !s.Ephemeral && !(s.Client == "mcp" && e.linkedSessionLocked(id) != "") {
 				matches = append(matches, id)
 			}
 		}
@@ -1216,9 +1425,9 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 	if len(files) == 0 && callerID != "" {
 		// Auto-collect caller's locked and touched files.
 		seen := make(map[string]bool)
-		for _, l := range e.locks {
+		for _, l := range e.locksByRepo[layout.CommonGitDir] {
 			p, literal := glob.LiteralPath(l.Pattern)
-			if literal && l.RepoCommonDir == layout.CommonGitDir && (l.OwnerSessionID == callerID || l.OwnerSessionID == linked) {
+			if literal && (l.OwnerSessionID == callerID || l.OwnerSessionID == linked) {
 				if !seen[p] {
 					seen[p] = true
 					files = append(files, p)
@@ -1280,7 +1489,7 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 				for _, f := range res.CommittedFiles {
 					committedSet[f] = true
 				}
-				kept := s.TouchedFiles[:0]
+				kept := make([]string, 0, len(s.TouchedFiles))
 				for _, f := range s.TouchedFiles {
 					if !committedSet[f] {
 						kept = append(kept, f)
@@ -1288,6 +1497,7 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 				}
 				s.TouchedFiles = kept
 				_ = e.store.UpsertSession(*s)
+				e.sessionPersisted[s.ID] = s.LastSeenAt
 			}
 		}
 		_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, callerID, "scoped_commit", map[string]any{
@@ -1304,14 +1514,14 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 
 // ResourceRequest manages lightweight in-memory mutexes and port leases (`kith_resource`).
 type ResourceRequest struct {
-	RepoDir     string `json:"repoDir"`
-	SessionID   string `json:"sessionId,omitempty"`
-	Action      string `json:"action"` // acquire_mutex, release_mutex, acquire_port, release_port, list
-	Name        string `json:"name,omitempty"`
-	Token       string `json:"token,omitempty"`
-	Exclusive   bool   `json:"exclusive,omitempty"` // wait even for a mutex held by the same session
-	BasePort    int    `json:"basePort,omitempty"`
-	TTLSeconds  int    `json:"ttlSeconds,omitempty"`
+	RepoDir    string `json:"repoDir"`
+	SessionID  string `json:"sessionId,omitempty"`
+	Action     string `json:"action"` // acquire_mutex, release_mutex, acquire_port, release_port, list
+	Name       string `json:"name,omitempty"`
+	Token      string `json:"token,omitempty"`
+	Exclusive  bool   `json:"exclusive,omitempty"` // wait even for a mutex held by the same session
+	BasePort   int    `json:"basePort,omitempty"`
+	TTLSeconds int    `json:"ttlSeconds,omitempty"`
 }
 
 // ResourceResponse returns mutex/port allocation state.
@@ -1431,7 +1641,7 @@ func (e *Engine) HandleResource(req ResourceRequest) (ResourceResponse, error) {
 		delete(e.ports, key)
 		return ResourceResponse{OK: true}, nil
 
-	default:
+	case "list":
 		var mutexes []MutexLease
 		for _, m := range e.mutexes {
 			if m.RepoCommonDir == layout.CommonGitDir && m.ExpiresAt > now {
@@ -1445,6 +1655,12 @@ func (e *Engine) HandleResource(req ResourceRequest) (ResourceResponse, error) {
 			}
 		}
 		return ResourceResponse{OK: true, Mutexes: mutexes, Ports: ports}, nil
+
+	default:
+		return ResourceResponse{
+			OK:    false,
+			Error: fmt.Sprintf("unknown resource action %q (expected acquire_mutex, release_mutex, acquire_port, release_port, or list)", req.Action),
+		}, nil
 	}
 }
 
@@ -1533,17 +1749,20 @@ type WorkspaceStatus struct {
 	ObservedAt      int64           `json:"observedAt"`
 }
 
-// GetStatus returns the live in-memory status for a repository or multi-repo workspace directory.
+// GetStatus returns the live status for a repository or multi-repo workspace directory
+// without holding the engine lock across disk or SQLite reads.
 func (e *Engine) GetStatus(targetDir string) (WorkspaceStatus, error) {
 	now := time.Now().UnixMilli()
 	if layout, err := repo.Discover(targetDir); err == nil {
 		e.mu.RLock()
-		st := e.repoStatusLocked(layout)
+		st := e.repoStatusMemoryLocked(layout, now)
 		e.mu.RUnlock()
+		statuses := []RepoStatus{st}
+		e.hydrateRepoStatuses([]*repo.Layout{layout}, statuses)
 		return WorkspaceStatus{
 			TargetDir:  layout.CheckoutRoot,
 			MultiRepo:  false,
-			Repos:      []RepoStatus{st},
+			Repos:      statuses,
 			ObservedAt: now,
 		}, nil
 	}
@@ -1559,10 +1778,11 @@ func (e *Engine) GetStatus(targetDir string) (WorkspaceStatus, error) {
 	e.mu.RLock()
 	out := make([]RepoStatus, 0, len(children))
 	for _, child := range children {
-		out = append(out, e.repoStatusLocked(child))
+		out = append(out, e.repoStatusMemoryLocked(child, now))
 	}
 	e.mu.RUnlock()
-	sort.Slice(out, func(i, j int) bool { return out[i].CheckoutRoot < out[j].CheckoutRoot })
+	e.hydrateRepoStatuses(children, out)
+	slices.SortFunc(out, func(a, b RepoStatus) int { return cmp.Compare(a.CheckoutRoot, b.CheckoutRoot) })
 	return WorkspaceStatus{
 		TargetDir:  targetDir,
 		MultiRepo:  true,
@@ -1573,25 +1793,30 @@ func (e *Engine) GetStatus(targetDir string) (WorkspaceStatus, error) {
 
 // ClearSession removes a session (by ID or sessionKey, including scoped children) and releases its locks.
 func (e *Engine) ClearSession(repoDir, target string) int {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	var commonDir string
 	if layout, err := repo.Discover(repoDir); err == nil {
 		commonDir = layout.CommonGitDir
 	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
 	cleared := 0
-	for id, s := range e.sessions {
-		if commonDir != "" && s.RepoCommonDir != commonDir {
-			continue
-		}
+	candidates := e.sessions
+	if commonDir != "" {
+		candidates = e.sessionsByRepo[commonDir]
+	}
+	var toRetire []string
+	for id, s := range candidates {
 		match := target == "" ||
 			id == target ||
 			s.SessionKey == target ||
 			strings.HasPrefix(s.SessionKey, target+"::")
 		if match {
-			e.retireSessionLocked(id, "cleared")
-			cleared++
+			toRetire = append(toRetire, id)
 		}
+	}
+	for _, id := range toRetire {
+		e.retireSessionLocked(id, "cleared")
+		cleared++
 	}
 	if cleared > 0 {
 		e.broadcast("session_cleared", commonDir)
@@ -1605,17 +1830,14 @@ func (e *Engine) QueryEvents(repoDir string, sinceID int64, prefix string, limit
 	if err != nil {
 		return nil, err
 	}
-	e.mu.RLock()
-	defer e.mu.RUnlock()
 	return e.store.QueryEvents(layout.CommonGitDir, sinceID, prefix, limit)
 }
 
-// RunGC reaps expired sessions/locks and compacts the durable SQLite store.
-func (e *Engine) RunGC(repoDir string, staleDays int) (store.GCStats, int, error) {
+// RunGC reaps expired sessions/locks and compacts the durable SQLite store (or previews when dryRun is true).
+func (e *Engine) RunGC(repoDir string, staleDays int, dryRun bool) (store.GCStats, int, error) {
 	if staleDays <= 0 {
 		staleDays = 14
 	}
-	reaped := e.ReapExpired()
 	var commonDir string
 	if repoDir != "" {
 		if layout, err := repo.Discover(repoDir); err == nil {
@@ -1623,62 +1845,53 @@ func (e *Engine) RunGC(repoDir string, staleDays int) (store.GCStats, int, error
 		}
 	}
 	cutoff := time.Now().Add(-time.Duration(staleDays) * 24 * time.Hour).UnixMilli()
-	e.mu.Lock()
+	if dryRun {
+		reaped := e.countReapableSessions()
+		stats, err := e.store.GCPreview(commonDir, cutoff)
+		return stats, reaped, err
+	}
+	reaped := e.ReapExpired()
 	stats, err := e.store.GC(commonDir, cutoff)
-	e.mu.Unlock()
 	return stats, reaped, err
 }
 
 // StorePath returns the SQLite database path.
 func (e *Engine) StorePath() string { return e.store.Path() }
 
-// CheckpointWAL performs a periodic passive WAL checkpoint under the engine lock.
+// CheckpointWAL performs a periodic passive WAL checkpoint without holding the engine mutex.
 func (e *Engine) CheckpointWAL() {
-	e.mu.Lock()
-	defer e.mu.Unlock()
 	_ = e.store.CheckpointPassive()
 }
 
 // --- Internal locked helpers ---
 
-func (e *Engine) repoStatusLocked(layout *repo.Layout) RepoStatus {
-	now := time.Now().UnixMilli()
+func (e *Engine) repoStatusMemoryLocked(layout *repo.Layout, now int64) RepoStatus {
 	mode := "main"
 	if r, ok := e.repos[layout.CommonGitDir]; ok && r.WorkflowMode != "" {
 		mode = r.WorkflowMode
 	}
-	headSHA, branch, _ := repo.ReadHead(layout)
 
 	var sessions []store.SessionRecord
-	for _, s := range e.sessions {
-		if s.RepoCommonDir == layout.CommonGitDir && s.Status == "active" {
-			sessions = append(sessions, *s)
+	for _, s := range e.sessionsByRepo[layout.CommonGitDir] {
+		if s.Status == "active" {
+			sessions = append(sessions, cloneSessionRecord(s))
 		}
 	}
-	sort.Slice(sessions, func(i, j int) bool { return sessions[i].LastSeenAt > sessions[j].LastSeenAt })
+	slices.SortFunc(sessions, func(a, b store.SessionRecord) int { return cmp.Compare(b.LastSeenAt, a.LastSeenAt) })
 
 	var locks []store.LockRecord
-	for _, l := range e.locks {
-		if l.RepoCommonDir == layout.CommonGitDir && l.ExpiresAt > now {
+	for _, l := range e.locksByRepo[layout.CommonGitDir] {
+		if l.ExpiresAt > now {
 			locks = append(locks, *l)
 		}
 	}
-	sort.Slice(locks, func(i, j int) bool { return locks[i].Pattern < locks[j].Pattern })
+	slices.SortFunc(locks, func(a, b store.LockRecord) int { return cmp.Compare(a.Pattern, b.Pattern) })
 
 	var tasks []store.TaskRecord
-	for _, t := range e.tasks {
-		if t.RepoCommonDir == layout.CommonGitDir {
-			tasks = append(tasks, *t)
-		}
+	for _, t := range e.tasksByRepo[layout.CommonGitDir] {
+		tasks = append(tasks, cloneTaskRecord(t))
 	}
-	sort.Slice(tasks, func(i, j int) bool { return tasks[i].UpdatedAt > tasks[j].UpdatedAt })
-
-	handoffs, _ := e.store.ListHandoffs(layout.CommonGitDir, 20)
-	if handoffs == nil {
-		handoffs = []store.HandoffRecord{}
-	}
-	worktrees, _ := e.store.LoadWorktrees(layout.CommonGitDir)
-	integrations, _ := e.store.ListIntegrations(layout.CommonGitDir, 10)
+	slices.SortFunc(tasks, func(a, b store.TaskRecord) int { return cmp.Compare(b.UpdatedAt, a.UpdatedAt) })
 
 	var mutexes []MutexLease
 	for _, m := range e.mutexes {
@@ -1708,17 +1921,39 @@ func (e *Engine) repoStatusLocked(layout *repo.Layout) RepoStatus {
 		CommonGitDir: layout.CommonGitDir,
 		RepoID:       layout.RepoID,
 		WorkflowMode: mode,
-		Branch:       branch,
-		HeadSHA:      headSHA,
 		Sessions:     sessions,
 		Locks:        locks,
 		Tasks:        tasks,
-		Handoffs:     handoffs,
-		Worktrees:    worktrees,
-		Integrations: integrations,
+		Handoffs:     []store.HandoffRecord{},
 		Mutexes:      mutexes,
 		Ports:        ports,
 		ObservedAt:   now,
+	}
+}
+
+// hydrateRepoStatuses fills HEAD metadata and batched SQLite records outside e.mu.
+func (e *Engine) hydrateRepoStatuses(layouts []*repo.Layout, statuses []RepoStatus) {
+	if len(layouts) == 0 {
+		return
+	}
+	commonDirs := make([]string, len(layouts))
+	for i, l := range layouts {
+		commonDirs[i] = l.CommonGitDir
+		headSHA, branch, _ := repo.ReadHead(l)
+		statuses[i].HeadSHA = headSHA
+		statuses[i].Branch = branch
+	}
+	handoffsByRepo, _ := e.store.ListHandoffsBatch(commonDirs, 20)
+	worktreesByRepo, _ := e.store.LoadWorktreesBatch(commonDirs)
+	integrationsByRepo, _ := e.store.ListIntegrationsBatch(commonDirs, 10)
+	for i, common := range commonDirs {
+		if hs := handoffsByRepo[common]; hs != nil {
+			statuses[i].Handoffs = hs
+		} else {
+			statuses[i].Handoffs = []store.HandoffRecord{}
+		}
+		statuses[i].Worktrees = worktreesByRepo[common]
+		statuses[i].Integrations = integrationsByRepo[common]
 	}
 }
 
@@ -1728,6 +1963,7 @@ func (e *Engine) resolveOrCreateSessionLocked(layout *repo.Layout, rawID, client
 			s.LastSeenAt = time.Now().UnixMilli()
 			s.LeaseExpiresAt = s.LastSeenAt + DefaultLeaseTTL.Milliseconds()
 			_ = e.store.UpsertSession(*s)
+			e.sessionPersisted[s.ID] = s.LastSeenAt
 			return s
 		}
 	}
@@ -1743,7 +1979,11 @@ func (e *Engine) resolveOrCreateSessionLocked(layout *repo.Layout, rawID, client
 	if layout.IsLinkedWorktree {
 		worktree = layout.CheckoutRoot
 	}
-	s, _ := e.upsertSessionLocked(layout, client, key, pid, eph, worktree)
+	s, _, needsPersist := e.upsertSessionLocked(layout, client, key, pid, eph, worktree)
+	if needsPersist {
+		_ = e.store.UpsertSession(*s)
+		e.sessionPersisted[s.ID] = s.LastSeenAt
+	}
 	return s
 }
 
@@ -1756,8 +1996,8 @@ func (e *Engine) linkedSessionLocked(sessionID string) string {
 		return ""
 	}
 	var mcp, hooks []string
-	for id, s := range e.sessions {
-		if s.RepoCommonDir != self.RepoCommonDir || s.PID != self.PID || s.PIDStart != self.PIDStart || s.Ephemeral || s.Status != "active" {
+	for id, s := range e.sessionsByRepo[self.RepoCommonDir] {
+		if s.PID != self.PID || s.PIDStart != self.PIDStart || s.Ephemeral || s.Status != "active" {
 			continue
 		}
 		if s.Client == "mcp" {
@@ -1812,6 +2052,9 @@ func claimPatterns(layout *repo.Layout, raws []string) ([]string, error) {
 func claimPattern(root, raw string) (string, error) {
 	if raw == "" {
 		return "", nil
+	}
+	if err := glob.Validate(raw); err != nil {
+		return "", err
 	}
 	if file, sym, ok := glob.ParseSymbol(raw); ok {
 		if strings.HasPrefix(raw, glob.SymbolPrefix+"/") {
@@ -1870,11 +2113,10 @@ func claimPattern(root, raw string) (string, error) {
 	return glob.Literal(rel), nil
 }
 
-func (e *Engine) countRepoPeersLocked(repoCommonDir, excludeSessionID string) int {
+func (e *Engine) countRepoPeersWithLinkedLocked(repoCommonDir, excludeSessionID, linked string) int {
 	n := 0
-	linked := e.linkedSessionLocked(excludeSessionID)
-	for id, s := range e.sessions {
-		if s.RepoCommonDir == repoCommonDir && id != excludeSessionID && id != linked && s.Status == "active" {
+	for id, s := range e.sessionsByRepo[repoCommonDir] {
+		if id != excludeSessionID && id != linked && s.Status == "active" {
 			n++
 		}
 	}
@@ -1882,14 +2124,17 @@ func (e *Engine) countRepoPeersLocked(repoCommonDir, excludeSessionID string) in
 }
 
 func (e *Engine) findConflictingLockLocked(repoCommonDir, callerSessionID, pattern string) *store.LockRecord {
+	return e.findConflictingLockWithLinkedLocked(repoCommonDir, callerSessionID, e.linkedSessionLocked(callerSessionID), pattern)
+}
+
+func (e *Engine) findConflictingLockWithLinkedLocked(repoCommonDir, callerSessionID, linked, pattern string) *store.LockRecord {
 	now := time.Now().UnixMilli()
-	linked := e.linkedSessionLocked(callerSessionID)
 	fold := e.foldsCaseLocked(repoCommonDir)
 	if fold {
 		pattern = glob.FoldCase(pattern)
 	}
-	for _, l := range e.locks {
-		if l.RepoCommonDir != repoCommonDir || l.OwnerSessionID == callerSessionID || l.ExpiresAt <= now {
+	for _, l := range e.locksByRepo[repoCommonDir] {
+		if l.OwnerSessionID == callerSessionID || l.ExpiresAt <= now {
 			continue
 		}
 		if linked != "" && l.OwnerSessionID == linked {
@@ -1906,21 +2151,21 @@ func (e *Engine) findConflictingLockLocked(repoCommonDir, callerSessionID, patte
 	return nil
 }
 
-func (e *Engine) ensureFileLockLocked(layout *repo.Layout, sess *store.SessionRecord, pattern, reason string) bool {
+func (e *Engine) ensureFileLockInMemLocked(layout *repo.Layout, sess *store.SessionRecord, pattern, reason string) (changed bool, toUpsert *store.LockRecord, newLockType string) {
 	now := time.Now().UnixMilli()
 	norm := glob.Normalize(pattern)
 	ttl := DefaultLeaseTTL
 	if sess.Ephemeral {
 		ttl = EphemeralLeaseTTL
 	}
-	for _, l := range e.locks {
-		if l.RepoCommonDir == layout.CommonGitDir && l.OwnerSessionID == sess.ID && l.Pattern == norm {
+	for _, l := range e.locksByRepo[layout.CommonGitDir] {
+		if l.OwnerSessionID == sess.ID && l.Pattern == norm {
 			if l.ExpiresAt > now+LockRenewWindow.Milliseconds() {
-				return false // Already held with fresh lease: skip redundant DB write!
+				return false, nil, "" // Already held with fresh lease: skip redundant DB write!
 			}
 			l.ExpiresAt = now + ttl.Milliseconds()
-			_ = e.store.UpsertLock(*l)
-			return true
+			cp := *l
+			return true, &cp, ""
 		}
 	}
 	lockType := "file"
@@ -1939,17 +2184,27 @@ func (e *Engine) ensureFileLockLocked(layout *repo.Layout, sess *store.SessionRe
 		AcquiredAt:     now,
 		ExpiresAt:      now + ttl.Milliseconds(),
 	}
-	e.locks[l.ID] = l
-	_ = e.store.UpsertLock(*l)
-	_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, sess.ID, "lock_acquired", map[string]any{
-		"pattern":  norm,
-		"lockType": lockType,
-	})
-	return true
+	e.putLockLocked(l)
+	cp := *l
+	return true, &cp, lockType
 }
 
-func (e *Engine) activeTaskForSessionLocked(sessionID string) *store.TaskRecord {
-	for _, t := range e.tasks {
+func (e *Engine) ensureFileLockLocked(layout *repo.Layout, sess *store.SessionRecord, pattern, reason string) bool {
+	changed, toUpsert, newLockType := e.ensureFileLockInMemLocked(layout, sess, pattern, reason)
+	if toUpsert != nil {
+		_ = e.store.UpsertLock(*toUpsert)
+		if newLockType != "" {
+			_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, sess.ID, "lock_acquired", map[string]any{
+				"pattern":  toUpsert.Pattern,
+				"lockType": newLockType,
+			})
+		}
+	}
+	return changed
+}
+
+func (e *Engine) activeTaskForSessionLocked(repoCommonDir, sessionID string) *store.TaskRecord {
+	for _, t := range e.tasksByRepo[repoCommonDir] {
 		if t.OwnerSessionID == sessionID && t.Status == "active" {
 			return t
 		}
@@ -1969,27 +2224,31 @@ func (e *Engine) findHookSessionLocked(layout *repo.Layout, rawID, scope, key st
 }
 
 // hookSessionLocked joins the session a hook call belongs to, creating it on first contact.
-func (e *Engine) hookSessionLocked(layout *repo.Layout, client, rawID, scope, key string, pid int, ephemeral bool, worktree string) (*store.SessionRecord, bool) {
+func (e *Engine) hookSessionLocked(layout *repo.Layout, client, rawID, scope, key string, pid int, ephemeral bool, worktree string) (*store.SessionRecord, bool, bool) {
 	s := e.findHookSessionLocked(layout, rawID, scope, key)
 	if s == nil || s.SessionKey == key {
 		return e.upsertSessionLocked(layout, client, key, pid, ephemeral, worktree)
 	}
 	// The session already has an owner process; only refresh what the hook can observe.
 	now := time.Now().UnixMilli()
+	metaChanged := false
 	s.LastSeenAt = now
 	s.LeaseExpiresAt = now + DefaultLeaseTTL.Milliseconds()
 	headSHA, branch, _ := repo.ReadHead(layout)
-	if branch != "" {
+	if branch != "" && branch != s.Branch {
 		s.Branch = branch
+		metaChanged = true
 	}
-	if worktree != "" {
+	if worktree != "" && worktree != s.WorktreePath {
 		s.WorktreePath = worktree
+		metaChanged = true
 	}
-	if s.LastSeenHead == "" {
+	if s.LastSeenHead == "" && headSHA != "" {
 		s.LastSeenHead = headSHA
+		metaChanged = true
 	}
-	_ = e.store.UpsertSession(*s)
-	return s, false
+	dirty := metaChanged || now-e.sessionPersisted[s.ID] >= SessionPersistInterval.Milliseconds()
+	return s, false, dirty
 }
 
 // headMove is what Git reported about HEAD since a session last looked.
@@ -2023,15 +2282,15 @@ func (e *Engine) scanHeadMove(layout *repo.Layout, rawID, scope, key string) *he
 	return &headMove{from: from, to: to, files: files}
 }
 
-func (e *Engine) consumeHeadDriftLocked(move *headMove, sess *store.SessionRecord, targetFile string) string {
+func (e *Engine) consumeHeadDriftLocked(move *headMove, sess *store.SessionRecord, targetFile string) (notice string, headUpdated bool) {
 	// Another hook for this session may have handled the move while Git was running.
 	if move == nil || sess.LastSeenHead != move.from {
-		return ""
+		return "", false
 	}
 	headSHA, changed := move.to, move.files
 	sess.LastSeenHead = headSHA
 	if len(changed) == 0 {
-		return ""
+		return "", true
 	}
 	// Highlight overlap with the file being edited or files this session recently touched.
 	relevant := make([]string, 0, 5)
@@ -2048,7 +2307,7 @@ func (e *Engine) consumeHeadDriftLocked(move *headMove, sess *store.SessionRecor
 		}
 	}
 	if len(relevant) == 0 {
-		return ""
+		return "", true
 	}
 	if len(relevant) > 5 {
 		relevant = relevant[:5]
@@ -2057,7 +2316,7 @@ func (e *Engine) consumeHeadDriftLocked(move *headMove, sess *store.SessionRecor
 	if len(short) > 7 {
 		short = short[:7]
 	}
-	return fmt.Sprintf("[kith] HEAD moved (%s): %s changed since your last turn; re-read before editing.", short, strings.Join(relevant, ", "))
+	return fmt.Sprintf("[kith] HEAD moved (%s): %s changed since your last turn; re-read before editing.", short, strings.Join(relevant, ", ")), true
 }
 
 func recordFileTouch(sess *store.SessionRecord, relFile string) bool {
@@ -2074,12 +2333,7 @@ func recordFileTouch(sess *store.SessionRecord, relFile string) bool {
 }
 
 func containsString(list []string, target string) bool {
-	for _, v := range list {
-		if v == target {
-			return true
-		}
-	}
-	return false
+	return slices.Contains(list, target)
 }
 
 func appendCapped(list []string, item string, max int) []string {
@@ -2104,25 +2358,51 @@ func moveToEndCapped(list []string, item string, max int) []string {
 	return out
 }
 
-func (e *Engine) isIgnoredCached(repoRoot, relPath string) bool {
-	var giMtime int64
-	if fi, err := os.Stat(filepath.Join(repoRoot, ".gitignore")); err == nil {
-		giMtime = fi.ModTime().UnixNano()
+func (e *Engine) gitignoreMtime(repoRoot string, now int64) int64 {
+	e.ignoreMu.RLock()
+	if ent, ok := e.giMtimeCache[repoRoot]; ok && now-ent.checkedAt < giMtimeCacheTTL.Milliseconds() {
+		e.ignoreMu.RUnlock()
+		return ent.mtime
 	}
-	key := repoRoot + "\x00" + relPath
+	e.ignoreMu.RUnlock()
+
+	var mtime int64
+	if fi, err := os.Stat(filepath.Join(repoRoot, ".gitignore")); err == nil {
+		mtime = fi.ModTime().UnixNano()
+	}
+	e.ignoreMu.Lock()
+	e.giMtimeCache[repoRoot] = giMtimeEntry{mtime: mtime, checkedAt: now}
+	e.ignoreMu.Unlock()
+	return mtime
+}
+
+func (e *Engine) isIgnoredCached(repoRoot, relPath string) bool {
 	now := time.Now().UnixMilli()
+	giMtime := e.gitignoreMtime(repoRoot, now)
+	key := repoRoot + "\x00" + relPath
 
 	e.ignoreMu.RLock()
 	ent, ok := e.ignoreCache[key]
-	e.ignoreMu.RUnlock()
 	if ok && ent.expiresAt > now && ent.giMtime == giMtime {
+		e.ignoreMu.RUnlock()
 		return ent.ignored
+	}
+	prevEnt, prevOK := e.ignorePrev[key]
+	e.ignoreMu.RUnlock()
+	if prevOK && prevEnt.expiresAt > now && prevEnt.giMtime == giMtime {
+		// Promote warm entry from previous generation without spawning git.
+		e.ignoreMu.Lock()
+		e.ignoreCache[key] = prevEnt
+		e.ignoreMu.Unlock()
+		return prevEnt.ignored
 	}
 
 	ignored := repo.IsIgnored(repoRoot, relPath)
 	e.ignoreMu.Lock()
-	if len(e.ignoreCache) > 4096 {
-		e.ignoreCache = make(map[string]ignoreEntry)
+	if len(e.ignoreCache) >= ignoreCacheCap {
+		// Rotate two generations instead of wiping every cached entry at once.
+		e.ignorePrev = e.ignoreCache
+		e.ignoreCache = make(map[string]ignoreEntry, ignoreCacheCap/2)
 	}
 	e.ignoreCache[key] = ignoreEntry{
 		ignored:   ignored,
@@ -2135,7 +2415,9 @@ func (e *Engine) isIgnoredCached(repoRoot, relPath string) bool {
 
 func formatLockConflict(file string, lock *store.LockRecord, owner *store.SessionRecord, task *store.TaskRecord) string {
 	who := lock.OwnerSessionID
+	ownerID := lock.OwnerSessionID
 	if owner != nil {
+		ownerID = owner.ID
 		if owner.Branch != "" {
 			who = fmt.Sprintf("%s (%s, branch %s)", owner.ID, owner.Client, owner.Branch)
 		} else {
@@ -2145,6 +2427,9 @@ func formatLockConflict(file string, lock *store.LockRecord, owner *store.Sessio
 	extra := ""
 	if task != nil && task.Title != "" {
 		extra = fmt.Sprintf(" working on %q", task.Title)
+	} else if lock.Reason != "" {
+		extra = fmt.Sprintf(" (%s)", lock.Reason)
 	}
-	return fmt.Sprintf("[KITH LOCK GUARD] Write to %q conflicts with %s%s (claim: %s). Edit an uncontested file or run `kith brief`.", file, who, extra, lock.Pattern)
+	displayPat := strings.TrimPrefix(lock.Pattern, glob.LiteralPrefix)
+	return fmt.Sprintf("[KITH LOCK GUARD] Write to %q conflicts with %s%s (claim: %s). Edit an uncontested file, inspect peers with `kith brief`, or clear a stale session with `kith session clear %s`.", file, who, extra, displayPat, ownerID)
 }

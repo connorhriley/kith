@@ -1,6 +1,10 @@
 package glob
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 func TestOverlapsAndMatch(t *testing.T) {
 	cases := []struct {
@@ -31,5 +35,25 @@ func TestOverlapsAndMatch(t *testing.T) {
 		if got := Overlaps(tc.b, tc.a); got != tc.want {
 			t.Errorf("Overlaps(%q, %q) (symmetric) = %v, want %v", tc.b, tc.a, got, tc.want)
 		}
+	}
+}
+
+func TestBraceExpansionBoundedAndNoDoS(t *testing.T) {
+	pathological := strings.Repeat("{a,b}", 20) + "z"
+	if err := Validate(pathological); err == nil {
+		t.Fatalf("expected Validate to reject 20 brace groups")
+	}
+	if err := Validate("{a,{b,c}}"); err == nil {
+		t.Fatalf("expected Validate to reject nested braces")
+	}
+	if err := Validate("src/*.{ts,tsx,js,jsx}"); err != nil {
+		t.Fatalf("unexpected error for normal brace pattern: %v", err)
+	}
+	start := time.Now()
+	if Match(pathological, strings.Repeat("a", 20)) {
+		t.Fatalf("expected mismatch")
+	}
+	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
+		t.Fatalf("brace matching took %v (expected linear time <100ms)", elapsed)
 	}
 }

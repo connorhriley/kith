@@ -161,17 +161,9 @@ func CommitScopedFiles(p CommitParams) CommitResult {
 	}
 }
 
-// ChangedFilesBetween returns paths modified between oldSHA and newSHA (capped at limit).
-func ChangedFilesBetween(repoRoot, oldSHA, newSHA string, limit int) []string {
-	if oldSHA == "" || newSHA == "" || oldSHA == newSHA {
-		return nil
-	}
-	files, _ := ChangedFilesBetweenContext(context.Background(), repoRoot, oldSHA, newSHA, limit)
-	return files
-}
-
-// ChangedFilesBetweenContext is ChangedFilesBetween bounded by ctx. The error wraps ctx.Err()
-// when Git was cut off, so callers can tell "nothing changed" from "ran out of time".
+// ChangedFilesBetweenContext returns paths modified between oldSHA and newSHA (capped at limit),
+// bounded by ctx. The error wraps ctx.Err() when Git was cut off, so callers can tell
+// "nothing changed" from "ran out of time".
 func ChangedFilesBetweenContext(ctx context.Context, repoRoot, oldSHA, newSHA string, limit int) ([]string, error) {
 	cmd := exec.CommandContext(ctx, "git", "diff", "--name-only", "-z", oldSHA+".."+newSHA)
 	cmd.Dir = repoRoot
@@ -227,7 +219,7 @@ func RetryIndexLock(run func() (string, error)) (string, error) {
 // SplitNul splits the output of a Git command run with -z.
 func SplitNul(s string) []string {
 	var out []string
-	for _, p := range strings.Split(s, "\x00") {
+	for p := range strings.SplitSeq(s, "\x00") {
 		if p != "" {
 			out = append(out, p)
 		}

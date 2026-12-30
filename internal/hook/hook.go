@@ -236,7 +236,7 @@ func runAdvisoryPreCommit(opts Options) int {
 		return 0
 	}
 	var staged []string
-	for _, line := range strings.Split(string(out), "\n") {
+	for line := range strings.SplitSeq(string(out), "\n") {
 		if t := strings.TrimSpace(line); t != "" {
 			staged = append(staged, t)
 		}

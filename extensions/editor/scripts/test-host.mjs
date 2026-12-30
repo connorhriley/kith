@@ -10,7 +10,8 @@ try{
  const workspace=path.join(temp,'fixture'),profile=path.join(temp,'profile'),home=path.join(temp,'home');
  for(const p of [workspace,path.join(profile,'User'),home])fs.mkdirSync(p,{recursive:true});
  execFileSync('git',['init','-q'],{cwd:workspace});
- fs.writeFileSync(path.join(profile,'User/settings.json'),JSON.stringify({'kith.nodePath':process.execPath,'telemetry.telemetryLevel':'off','extensions.autoCheckUpdates':false,'extensions.autoUpdate':false}));
+ const kithBin=path.join(extension,'../../bin',process.platform==='win32'?'kith.exe':'kith');
+ fs.writeFileSync(path.join(profile,'User/settings.json'),JSON.stringify({'kith.binaryPath':kithBin,'telemetry.telemetryLevel':'off','extensions.autoCheckUpdates':false,'extensions.autoUpdate':false}));
  const report=path.resolve(process.env.KITH_EDITOR_HOST_REPORT??path.join(extension,'../../artifacts/editor-host.json'));fs.mkdirSync(path.dirname(report),{recursive:true});
  fs.rmSync(report,{force:true});
  // Only this empty test profile uses Electron's mock Keychain. Never sign in

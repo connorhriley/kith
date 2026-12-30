@@ -1,6 +1,6 @@
 {
   "name": "kith-coord",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "description": "Local coordination for parallel coding agents at scale: single-binary Go daemon, exclusive file claims, isolated worktrees, verified merges, and native macOS menu bar control plane.",
   "type": "module",
   "bin": {
@@ -18,16 +18,17 @@
     "SECURITY.md",
     "CODE_OF_CONDUCT.md",
     "CHANGELOG.md",
-    "assets/brand",
-    "assets/demo"
+    "assets/brand"
   ],
   "engines": {
     "node": ">=20.0.0"
   },
   "scripts": {
     "build": "go build -ldflags=\"-s -w\" -o bin/kith ./cmd/kith",
+    "fmt": "gofmt -w .",
+    "fmt:check": "sh -c 'u=\"$(gofmt -l .)\"; if [ -n \"$u\" ]; then echo \"Unformatted Go files:\"; echo \"$u\"; exit 1; fi'",
     "test": "go vet ./... && go test -race ./...",
-    "check": "go vet ./... && go test -race ./... && npm --prefix extensions/editor run check && node scripts/check-release-manifest.mjs",
+    "check": "npm run fmt:check && go vet ./... && go test -race ./... && npm run build && npm --prefix extensions/editor run check && node scripts/check-release-manifest.mjs",
     "editor:check": "npm --prefix extensions/editor run check",
     "editor:package": "npm --prefix extensions/editor run package",
     "release:check": "node scripts/check-release-manifest.mjs",

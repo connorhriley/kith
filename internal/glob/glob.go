@@ -1,9 +1,67 @@
 package glob
 
 import (
+	"fmt"
 	"path"
+	"regexp"
 	"strings"
+	"sync"
 )
+
+const (
+	MaxPatternBytes      = 512
+	MaxBraceGroups       = 8
+	MaxBraceCombinations = 64
+)
+
+var (
+	braceRegexMu    sync.RWMutex
+	braceRegexCache = make(map[string]*regexp.Regexp)
+)
+
+// Validate rejects pathological claim patterns that could cause excessive matching work.
+func Validate(raw string) error {
+	s := strings.TrimSpace(raw)
+	if len(s) > MaxPatternBytes {
+		return fmt.Errorf("claim pattern exceeds %d bytes", MaxPatternBytes)
+	}
+	if strings.HasPrefix(s, LiteralPrefix) || IsSymbol(s) {
+		return nil
+	}
+	groups := 0
+	for seg := range strings.SplitSeq(cleanPath(s), "/") {
+		combos := 1
+		inBrace := false
+		alts := 0
+		for i := 0; i < len(seg); i++ {
+			switch seg[i] {
+			case '{':
+				if inBrace {
+					return fmt.Errorf("nested brace groups are not supported in claim pattern %q", raw)
+				}
+				inBrace = true
+				alts = 1
+			case ',':
+				if inBrace {
+					alts++
+				}
+			case '}':
+				if inBrace {
+					inBrace = false
+					groups++
+					if groups > MaxBraceGroups {
+						return fmt.Errorf("claim pattern has too many brace groups (max %d)", MaxBraceGroups)
+					}
+					if alts > MaxBraceCombinations || combos > MaxBraceCombinations/alts {
+						return fmt.Errorf("claim pattern brace expansion exceeds limit (%d)", MaxBraceCombinations)
+					}
+					combos *= alts
+				}
+			}
+		}
+	}
+	return nil
+}
 
 const SymbolPrefix = "symbol:"
 
@@ -24,8 +82,8 @@ func Literal(path string) string {
 
 // LiteralPath returns the single file path a pattern names, or false for globs and symbols.
 func LiteralPath(pattern string) (string, bool) {
-	if strings.HasPrefix(pattern, LiteralPrefix) {
-		return cleanPath(strings.TrimPrefix(pattern, LiteralPrefix)), true
+	if after, ok := strings.CutPrefix(pattern, LiteralPrefix); ok {
+		return cleanPath(after), true
 	}
 	if IsSymbol(pattern) || strings.ContainsAny(pattern, metaChars) {
 		return "", false
@@ -75,8 +133,8 @@ func Normalize(raw string) string {
 		}
 		return s
 	}
-	if strings.HasPrefix(s, LiteralPrefix) {
-		return Literal(strings.TrimPrefix(s, LiteralPrefix))
+	if after, ok := strings.CutPrefix(s, LiteralPrefix); ok {
+		return Literal(after)
 	}
 	return cleanPath(s)
 }
@@ -156,18 +214,13 @@ func matchSegment(pat, name string) bool {
 	if pat == "*" || pat == name {
 		return true
 	}
-	// Expand simple single-level `{a,b}` brace alternation if present.
-	if open := strings.IndexByte(pat, '{'); open >= 0 {
-		if closeIdx := strings.IndexByte(pat[open:], '}'); closeIdx > 0 {
-			closePos := open + closeIdx
-			prefix := pat[:open]
-			suffix := pat[closePos+1:]
-			for _, alt := range strings.Split(pat[open+1:closePos], ",") {
-				if matchSegment(prefix+alt+suffix, name) {
-					return true
-				}
-			}
-			return false
+	if len(pat) > MaxPatternBytes*2 {
+		return pat == name
+	}
+	// Match `{a,b}` brace alternation in linear time using Go's RE2 engine (no exponential recursion).
+	if strings.IndexByte(pat, '{') >= 0 && strings.IndexByte(pat, '}') >= 0 {
+		if re := compileBraceSegment(pat); re != nil {
+			return re.MatchString(name)
 		}
 	}
 	ok, err := path.Match(strings.ReplaceAll(pat, "[", "\\["), name)
@@ -175,6 +228,67 @@ func matchSegment(pat, name string) bool {
 		return pat == name
 	}
 	return ok
+}
+
+func compileBraceSegment(pat string) *regexp.Regexp {
+	braceRegexMu.RLock()
+	if re, ok := braceRegexCache[pat]; ok {
+		braceRegexMu.RUnlock()
+		return re
+	}
+	braceRegexMu.RUnlock()
+
+	var b strings.Builder
+	b.WriteString("(?s)^")
+	writeGlobFragment := func(s string) {
+		for i := 0; i < len(s); i++ {
+			switch s[i] {
+			case '*':
+				b.WriteString(".*")
+			case '?':
+				b.WriteByte('.')
+			default:
+				b.WriteString(regexp.QuoteMeta(s[i : i+1]))
+			}
+		}
+	}
+
+	i := 0
+	for i < len(pat) {
+		if pat[i] == '{' {
+			closeRel := strings.IndexByte(pat[i+1:], '}')
+			if closeRel >= 0 {
+				body := pat[i+1 : i+1+closeRel]
+				if strings.IndexByte(body, '{') < 0 {
+					b.WriteString("(?:")
+					for idx, alt := range strings.Split(body, ",") {
+						if idx > 0 {
+							b.WriteByte('|')
+						}
+						writeGlobFragment(alt)
+					}
+					b.WriteByte(')')
+					i += closeRel + 2
+					continue
+				}
+			}
+		}
+		writeGlobFragment(pat[i : i+1])
+		i++
+	}
+	b.WriteByte('$')
+
+	re, err := regexp.Compile(b.String())
+	if err != nil {
+		return nil
+	}
+	braceRegexMu.Lock()
+	if len(braceRegexCache) >= 512 {
+		clear(braceRegexCache)
+	}
+	braceRegexCache[pat] = re
+	braceRegexMu.Unlock()
+	return re
 }
 
 // Overlaps reports whether two Kith claim patterns (files, globs, or symbol scopes) can collide.
@@ -263,17 +377,11 @@ func segmentsCanOverlap(a, b string) bool {
 	// Check literal prefix and suffix compatibility for two wildcard segments (e.g. `*.ts` vs `*.py`).
 	preA, sufA := literalAffixes(a)
 	preB, sufB := literalAffixes(b)
-	minPre := len(preA)
-	if len(preB) < minPre {
-		minPre = len(preB)
-	}
+	minPre := min(len(preB), len(preA))
 	if preA[:minPre] != preB[:minPre] {
 		return false
 	}
-	minSuf := len(sufA)
-	if len(sufB) < minSuf {
-		minSuf = len(sufB)
-	}
+	minSuf := min(len(sufB), len(sufA))
 	if sufA[len(sufA)-minSuf:] != sufB[len(sufB)-minSuf:] {
 		return false
 	}

@@ -1,6 +1,6 @@
 # Install
 
-Kith 0.5.0 ships as a single static Go binary (`kith`) with **zero Node.js runtime dependency**. It requires **Git 2.38+** on **macOS (Apple Silicon / Intel), Linux (amd64 / arm64), or WSL on Windows**.
+Kith 0.5 ships as a single static Go binary (`kith`) with **zero Node.js runtime dependency**. It requires **Git 2.38+** on **macOS (Apple Silicon / Intel), Linux (amd64 / arm64), or WSL on Windows**.
 
 Git commits and worktree integrations require a configured Git identity (`user.name` and `user.email`). Kith does not modify your global Git identity.
 
@@ -32,7 +32,7 @@ Verify everything with `kith doctor`. Remove all Kith client entries, hooks, and
 
 ## Upgrading from 0.3.x
 
-1. Install the 0.5.0 Go binary via Homebrew, `install.sh`, or `npm i -g kith-coord@0.5.0`.
+1. Install the latest Go binary via Homebrew, `install.sh`, or `npm i -g kith-coord@latest`.
 2. Run `kith install` to update client MCP entries, hooks, and macOS LaunchAgents to point directly at the Go binary.
 3. Verify with `kith doctor`.
 

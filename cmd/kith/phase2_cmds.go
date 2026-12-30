@@ -106,10 +106,14 @@ func cmdWorktree(args []string) int {
 		return 0
 
 	case "create", "add":
+		sessID := strings.TrimSpace(*session)
+		if sessID == "" && fs.NArg() > 0 {
+			sessID = strings.TrimSpace(fs.Arg(0))
+		}
 		var rec store.WorktreeRecord
 		if err := dc.Call("worktree.create", map[string]string{
 			"repoDir":   target,
-			"sessionId": *session,
+			"sessionId": sessID,
 			"baseRef":   *baseRef,
 		}, &rec); err != nil {
 			fmt.Fprintf(os.Stderr, "kith worktree create: %v\n", err)

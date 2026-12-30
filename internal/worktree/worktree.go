@@ -38,10 +38,10 @@ type Entry struct {
 
 // Created describes a newly created Kith-managed isolated worktree.
 type Created struct {
-	Path         string   `json:"path"`
-	Branch       string   `json:"branch"`
-	BaseSHA      string   `json:"baseSha"`
-	CopiedEnv    []string `json:"copiedEnv,omitempty"`
+	Path      string   `json:"path"`
+	Branch    string   `json:"branch"`
+	BaseSHA   string   `json:"baseSha"`
+	CopiedEnv []string `json:"copiedEnv,omitempty"`
 }
 
 var unsafeNameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -141,8 +141,15 @@ func Create(layout *repo.Layout, sessionID, baseRef string) (*Created, error) {
 	if _, err := os.Stat(wtPath); err == nil {
 		return nil, fmt.Errorf("worktree path already exists: %s", wtPath)
 	}
-	if strings.TrimSpace(baseRef) == "" {
+	baseRef = strings.TrimSpace(baseRef)
+	if baseRef == "" {
 		baseRef = headSHA
+	} else {
+		resolvedBase, err := resolveCommitRef(layout.CheckoutRoot, baseRef)
+		if err != nil {
+			return nil, err
+		}
+		baseRef = resolvedBase
 	}
 
 	// Ensure branch name is unique if an old branch with the same name still exists.
@@ -156,8 +163,9 @@ func Create(layout *repo.Layout, sessionID, baseRef string) (*Created, error) {
 		}
 	}
 
-	cmd := exec.Command("git", "worktree", "add", "-b", branch, wtPath, baseRef)
+	cmd := exec.Command("git", "worktree", "add", "-b", branch, "--", wtPath, baseRef)
 	cmd.Dir = layout.CheckoutRoot
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return nil, fmt.Errorf("git worktree add failed: %s", strings.TrimSpace(string(out)))
 	}
@@ -191,12 +199,40 @@ func IsDirty(wtPath string) (bool, error) {
 
 // IsMerged reports whether commitOrBranch is an ancestor of targetRef (typically HEAD of primary checkout).
 func IsMerged(repoRoot, commitOrBranch, targetRef string) bool {
+	if strings.HasPrefix(strings.TrimSpace(commitOrBranch), "-") {
+		return false
+	}
 	if targetRef == "" {
 		targetRef = "HEAD"
 	}
-	cmd := exec.Command("git", "merge-base", "--is-ancestor", commitOrBranch, targetRef)
+	if strings.HasPrefix(strings.TrimSpace(targetRef), "-") {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "merge-base", "--is-ancestor", commitOrBranch, targetRef)
 	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	return cmd.Run() == nil
+}
+
+// CanonicalPath resolves a worktree path consistently with worktree.List/Create (absolute + symlinks).
+func CanonicalPath(wtPath string) (string, error) {
+	trimmed := strings.TrimSpace(wtPath)
+	if trimmed == "" {
+		return "", errors.New("worktree path is required")
+	}
+	if strings.HasPrefix(trimmed, "-") {
+		return "", fmt.Errorf("invalid worktree path %q: must not start with '-'", wtPath)
+	}
+	abs, err := filepath.Abs(trimmed)
+	if err != nil {
+		return "", err
+	}
+	if r, err := filepath.EvalSymlinks(abs); err == nil {
+		return filepath.Clean(r), nil
+	}
+	return filepath.Clean(abs), nil
 }
 
 // Remove safely removes a Kith-managed worktree and optionally deletes its kith/* branch.
@@ -205,9 +241,9 @@ func Remove(layout *repo.Layout, wtPath, branch string, force bool) error {
 	if layout == nil {
 		return errors.New("nil repository layout")
 	}
-	realWT := wtPath
-	if r, err := filepath.EvalSymlinks(wtPath); err == nil {
-		realWT = filepath.Clean(r)
+	realWT, err := CanonicalPath(wtPath)
+	if err != nil {
+		return err
 	}
 	if realWT == layout.CheckoutRoot {
 		return errors.New("refusing to remove primary repository checkout")
@@ -226,24 +262,52 @@ func Remove(layout *repo.Layout, wtPath, branch string, force bool) error {
 	if force {
 		args = append(args, "--force")
 	}
-	args = append(args, realWT)
+	args = append(args, "--", realWT)
 	cmd := exec.Command("git", args...)
 	cmd.Dir = layout.CheckoutRoot
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("git worktree remove failed: %s", strings.TrimSpace(string(out)))
 	}
 
-	if strings.HasPrefix(branch, "kith/") && (force || IsMerged(layout.CheckoutRoot, branch, "HEAD")) {
-		del := exec.Command("git", "branch", "-D", branch)
+	if strings.HasPrefix(branch, "kith/") && !strings.HasPrefix(branch, "-") && (force || IsMerged(layout.CheckoutRoot, branch, "HEAD")) {
+		del := exec.Command("git", "branch", "-D", "--", branch)
 		del.Dir = layout.CheckoutRoot
+		del.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
 		_ = del.Run()
 	}
 	return nil
 }
 
-func branchExists(repoRoot, branch string) bool {
-	cmd := exec.Command("git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+func resolveCommitRef(repoRoot, ref string) (string, error) {
+	if strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\x00\r\n") {
+		return "", fmt.Errorf("invalid base ref %q", ref)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--verify", "--end-of-options", ref+"^{commit}")
 	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		return "", fmt.Errorf("invalid base ref %q: %s", ref, strings.TrimSpace(string(out)))
+	}
+	sha := strings.TrimSpace(string(out))
+	if sha == "" || strings.HasPrefix(sha, "-") {
+		return "", fmt.Errorf("invalid resolved commit for base ref %q", ref)
+	}
+	return sha, nil
+}
+
+func branchExists(repoRoot, branch string) bool {
+	if strings.HasPrefix(branch, "-") {
+		return false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "show-ref", "--verify", "--quiet", "--", "refs/heads/"+branch)
+	cmd.Dir = repoRoot
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	return cmd.Run() == nil
 }
 

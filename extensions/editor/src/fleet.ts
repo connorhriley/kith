@@ -1,7 +1,7 @@
 import * as vscode from 'vscode';
 import fs from 'node:fs';
 import path from 'node:path';
-import { runJson } from './runtime';
+import { callDaemonRpc, runJson } from './runtime';
 
 export interface FleetLock { owner_agent_id: string; pattern: string; mode?: string; expires_at?: number }
 export interface FleetConflict { agent_a: string; agent_b: string; file_path: string; severity?: string }
@@ -596,140 +596,132 @@ export function buildFleetViewModel(snapshot: FleetSnapshot): FleetViewModelRepo
   };
 }
 
-export function summarizeFleet(snapshots: FleetSnapshot[]): FleetSummary {
+export function emptyFleetSnapshot(root: string, state: string, error?: string): FleetSnapshot {
+  return {
+    root,
+    state,
+    workflowMode: 'main',
+    observedAt: Date.now(),
+    ...(error ? { error } : {}),
+    agents: [],
+    ephemeralAgentIds: [],
+    presencePeers: [],
+    locks: [],
+    conflicts: [],
+    mergeQueue: [],
+    resources: [],
+    tasks: [],
+    worktrees: [],
+    healthAdvisories: [],
+  };
+}
+
+export function summarizeFleet(snapshots: FleetSnapshot[], precomputedModels?: FleetViewModelRepo[]): FleetSummary {
   let activeAgents = 0;
   let soloPeers = 0;
   let liveLocks = 0;
   let conflicts = 0;
   let pendingMerges = 0;
   let blockedAgents = 0;
-  for (const s of snapshots) {
+  for (let i = 0; i < snapshots.length; i++) {
+    const s = snapshots[i];
     const active = activeAgentsFor(s);
     activeAgents += active.length;
     soloPeers += soloPeersFor(s, active).length;
     liveLocks += liveLocksFor(s).length;
     conflicts += s.conflicts.length;
     pendingMerges += s.mergeQueue.filter(m => m.status !== 'merged').length;
-    const repo = buildFleetViewModel(s);
+    const repo = precomputedModels?.[i] ?? buildFleetViewModel(s);
     blockedAgents += repo.agents.filter(a => a.sessionState === 'blocked').length;
   }
   return { activeAgents, soloPeers, liveLocks, conflicts, pendingMerges, blockedAgents };
 }
 
+export function workspaceStatusToFleetSnapshot(result: Record<string, any>, folder: string): FleetSnapshot {
+  const observedAt = typeof result.observedAt === 'number' ? result.observedAt : Date.now();
+  const first = Array.isArray(result.repos) ? (result.repos[0] as Record<string, any> | undefined) : undefined;
+  if (!first) {
+    return { ...emptyFleetSnapshot(folder, 'missing'), observedAt };
+  }
+  const sessions = Array.isArray(first.sessions) ? first.sessions : [];
+  const ephemeralAgentIds = sessions.filter((s: any) => s?.ephemeral).map((s: any) => String(s.id));
+  const agents: FleetAgent[] = sessions.map((s: any) => ({
+    id: String(s.id),
+    client: typeof s.client === 'string' ? s.client : undefined,
+    status: String(s.status ?? 'active'),
+    pid: typeof s.pid === 'number' ? s.pid : undefined,
+    worktree_path: typeof s.worktreePath === 'string' && s.worktreePath ? s.worktreePath : undefined,
+    branch: typeof s.branch === 'string' && s.branch ? s.branch : undefined,
+    lease_expires_at: typeof s.leaseExpiresAt === 'number' ? s.leaseExpiresAt : undefined,
+    last_heartbeat_at: typeof s.lastSeenAt === 'number' ? s.lastSeenAt : undefined,
+  }));
+  const locks: FleetLock[] = (Array.isArray(first.locks) ? first.locks : []).map((l: any) => ({
+    owner_agent_id: String(l.ownerSessionId ?? ''),
+    pattern: String(l.pattern ?? ''),
+    mode: 'exclusive',
+    expires_at: typeof l.expiresAt === 'number' ? l.expiresAt : undefined,
+  }));
+  const tasks: FleetTask[] = (Array.isArray(first.tasks) ? first.tasks : []).map((t: any) => ({
+    id: String(t.id ?? ''),
+    title: String(t.title ?? ''),
+    status: String(t.status ?? 'active'),
+    owner_agent_id: t.ownerSessionId ? String(t.ownerSessionId) : null,
+  }));
+  const mergeQueue: FleetMerge[] = (Array.isArray(first.integrations) ? first.integrations : []).map((m: any) => ({
+    agent_id: m.sessionId ? String(m.sessionId) : undefined,
+    branch: m.sourceBranch ? String(m.sourceBranch) : undefined,
+    status: m.status ? String(m.status) : undefined,
+    diagnostics_output: m.diagnostics ? String(m.diagnostics) : undefined,
+  }));
+  const resources: FleetResource[] = [
+    ...(Array.isArray(first.mutexes) ? first.mutexes : []).map((m: any) => ({
+      type: 'mutex',
+      name: String(m.name ?? ''),
+      value: 'locked',
+      owner_agent_id: String(m.ownerSessionId ?? ''),
+    })),
+    ...(Array.isArray(first.ports) ? first.ports : []).map((p: any) => ({
+      type: 'port',
+      name: String(p.serviceName ?? ''),
+      value: String(p.port ?? ''),
+      owner_agent_id: String(p.ownerSessionId ?? ''),
+    })),
+  ];
+  const worktrees: FleetWorktree[] = (Array.isArray(first.worktrees) ? first.worktrees : []).map((w: any) => ({
+    path: String(w.path ?? ''),
+    label: typeof w.branch === 'string' && w.branch ? w.branch : String(w.path ?? ''),
+    activity: w.sessionId ? 'active' : 'retained',
+    agentIds: w.sessionId ? [String(w.sessionId)] : [],
+  }));
+  return {
+    root: String(first.checkoutRoot ?? folder),
+    state: 'ready',
+    workflowMode: first.workflowMode === 'worktrees' ? 'worktrees' : 'main',
+    workflowModeConfigured: true,
+    observedAt,
+    agents,
+    ephemeralAgentIds,
+    presencePeers: [],
+    locks,
+    conflicts: [],
+    mergeQueue,
+    resources,
+    tasks,
+    worktrees,
+    healthAdvisories: [],
+  };
+}
+
 /**
- * Read-only `kith status --offline --coordination-only --json`: a private snapshot that never
- * creates or migrates state and skips redundant Git worktree scans already performed by `watch`.
+ * Fetches live Go daemon status directly over kithd.sock (zero process spawn), falling back
+ * to a single `kith status --json` invocation when the daemon needs to auto-start.
  */
 export async function fetchFleetStatus(
-  executable: string, launcher: string, folder: string, signal: AbortSignal
-): Promise<FleetSnapshot> {
-  const result = await runJson(
-    executable,
-    launcher,
-    ['status', '--offline', '--coordination-only', '--json', '--repo', folder],
-    signal
-  ) as Record<string, any>;
-  const observedAt = typeof result.observedAt === 'number' ? result.observedAt : Date.now();
-  if (Array.isArray(result.repos)) {
-    const first = result.repos[0] as Record<string, any> | undefined;
-    if (!first) {
-      return {
-        root: folder,
-        state: 'missing',
-        workflowMode: 'main',
-        observedAt,
-        agents: [],
-        locks: [],
-        conflicts: [],
-        mergeQueue: [],
-        resources: [],
-        tasks: [],
-      };
-    }
-    const sessions = Array.isArray(first.sessions) ? first.sessions : [];
-    const ephemeralAgentIds = sessions.filter((s: any) => s?.ephemeral).map((s: any) => String(s.id));
-    const agents: FleetAgent[] = sessions.map((s: any) => ({
-      id: String(s.id),
-      client: typeof s.client === 'string' ? s.client : undefined,
-      status: String(s.status ?? 'active'),
-      pid: typeof s.pid === 'number' ? s.pid : undefined,
-      worktree_path: typeof s.worktreePath === 'string' && s.worktreePath ? s.worktreePath : undefined,
-      branch: typeof s.branch === 'string' && s.branch ? s.branch : undefined,
-      lease_expires_at: typeof s.leaseExpiresAt === 'number' ? s.leaseExpiresAt : undefined,
-      last_heartbeat_at: typeof s.lastSeenAt === 'number' ? s.lastSeenAt : undefined,
-    }));
-    const locks: FleetLock[] = (Array.isArray(first.locks) ? first.locks : []).map((l: any) => ({
-      owner_agent_id: String(l.ownerSessionId ?? ''),
-      pattern: String(l.pattern ?? ''),
-      mode: 'exclusive',
-      expires_at: typeof l.expiresAt === 'number' ? l.expiresAt : undefined,
-    }));
-    const tasks: FleetTask[] = (Array.isArray(first.tasks) ? first.tasks : []).map((t: any) => ({
-      id: String(t.id ?? ''),
-      title: String(t.title ?? ''),
-      status: String(t.status ?? 'active'),
-      owner_agent_id: t.ownerSessionId ? String(t.ownerSessionId) : null,
-    }));
-    const mergeQueue: FleetMerge[] = (Array.isArray(first.integrations) ? first.integrations : []).map((m: any) => ({
-      agent_id: m.sessionId ? String(m.sessionId) : undefined,
-      branch: m.sourceBranch ? String(m.sourceBranch) : undefined,
-      status: m.status ? String(m.status) : undefined,
-      diagnostics_output: m.diagnostics ? String(m.diagnostics) : undefined,
-    }));
-    const resources: FleetResource[] = [
-      ...(Array.isArray(first.mutexes) ? first.mutexes : []).map((m: any) => ({
-        type: 'mutex',
-        name: String(m.name ?? ''),
-        value: 'locked',
-        owner_agent_id: String(m.ownerSessionId ?? ''),
-      })),
-      ...(Array.isArray(first.ports) ? first.ports : []).map((p: any) => ({
-        type: 'port',
-        name: String(p.serviceName ?? ''),
-        value: String(p.port ?? ''),
-        owner_agent_id: String(p.ownerSessionId ?? ''),
-      })),
-    ];
-    return {
-      root: String(first.checkoutRoot ?? folder),
-      state: 'ready',
-      workflowMode: first.workflowMode === 'worktrees' ? 'worktrees' : 'main',
-      workflowModeConfigured: true,
-      observedAt,
-      agents,
-      ephemeralAgentIds,
-      presencePeers: [],
-      locks,
-      conflicts: [],
-      mergeQueue,
-      resources,
-      tasks,
-      healthAdvisories: [],
-    };
-  }
-  const ephemeralAgentIds = Array.isArray(result.ephemeralAgentIds)
-    ? result.ephemeralAgentIds.filter((id: unknown): id is string => typeof id === 'string')
-    : [];
-  const rawLocks: FleetLock[] = Array.isArray(result.locks) ? result.locks : [];
-  const liveLocks = rawLocks.filter(l => typeof l.expires_at !== 'number' || l.expires_at > observedAt);
-  return {
-    root: String(result.repository?.root ?? folder),
-    state: String(result.state ?? 'unavailable'),
-    workflowMode: result.workflowMode === 'main' ? 'main' : 'worktrees',
-    workflowModeConfigured: typeof result.workflowModeConfigured === 'boolean' ? result.workflowModeConfigured : undefined,
-    observedAt,
-    ...(result.error ? { error: String(result.error) } : {}),
-    agents: Array.isArray(result.agents) ? result.agents : [],
-    ephemeralAgentIds,
-    presencePeers: Array.isArray(result.presencePeers) ? result.presencePeers : [],
-    locks: liveLocks,
-    conflicts: Array.isArray(result.conflicts) ? result.conflicts : [],
-    mergeQueue: Array.isArray(result.mergeQueue) ? result.mergeQueue : [],
-    resources: Array.isArray(result.resources) ? result.resources : [],
-    tasks: Array.isArray(result.tasks) ? result.tasks : [],
-    worktreeRegistrations: Array.isArray(result.worktreeRegistrations) ? result.worktreeRegistrations : [],
-    healthAdvisories: Array.isArray(result.healthAdvisories) ? result.healthAdvisories : [],
-  };
+  executable: string, folder: string, signal: AbortSignal
+): Promise<{ raw: Record<string, any>; snapshot: FleetSnapshot }> {
+  const rpcResult = await callDaemonRpc<Record<string, any>>('status', { targetDir: folder }, signal);
+  const result = rpcResult ?? await runJson(executable, ['status', '--json', '--repo', folder], signal);
+  return { raw: result, snapshot: workspaceStatusToFleetSnapshot(result, folder) };
 }
 
 // Kith scope grammar: slash-separated literals, * and ? within a segment, ** as a whole segment.
@@ -845,11 +837,21 @@ function ruleMatches(rule: MatchRule, rel: string, caseInsensitive: boolean): bo
 
 export class ClaimDecorationProvider implements vscode.FileDecorationProvider, vscode.Disposable {
   private rules: Array<{ root: string; rules: MatchRule[] }> = [];
+  private lastSignature = '';
   private readonly changed = new vscode.EventEmitter<vscode.Uri | vscode.Uri[] | undefined>();
   readonly onDidChangeFileDecorations = this.changed.event;
 
   update(snapshots: FleetSnapshot[]): void {
-    this.rules = snapshots.map(s => ({ root: realPathOrSelf(s.root), rules: rulesFor(s) }));
+    const next = snapshots.map(s => ({ root: realPathOrSelf(s.root), rules: rulesFor(s) }));
+    const signature = JSON.stringify(
+      next.map(entry => [
+        entry.root,
+        entry.rules.map(r => [r.raw, r.owner, r.badge, r.colorId, r.conflict?.severity ?? '']),
+      ])
+    );
+    if (signature === this.lastSignature) return;
+    this.lastSignature = signature;
+    this.rules = next;
     this.changed.fire(undefined);
   }
 

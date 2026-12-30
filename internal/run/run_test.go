@@ -46,7 +46,7 @@ func TestRunMutexSerializesTwoConcurrentCommands(t *testing.T) {
 	t0 := time.Now()
 	var wg sync.WaitGroup
 	wg.Add(2)
-	for i := 0; i < 2; i++ {
+	for i := range 2 {
 		i := i
 		go func() {
 			defer wg.Done()

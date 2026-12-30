@@ -73,8 +73,7 @@ func (c *Client) CallTimeout(method string, timeout time.Duration, params any, o
 	if err == nil {
 		return nil
 	}
-	var remote *remoteError
-	if errors.As(err, &remote) {
+	if remote, ok := errors.AsType[*remoteError](err); ok {
 		if !strings.HasPrefix(remote.msg, "unknown method: ") {
 			return err
 		}

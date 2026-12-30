@@ -192,13 +192,13 @@ func Test15ConcurrentBuildersNoRaceOrDuplicateLockStorm(t *testing.T) {
 
 	var wg sync.WaitGroup
 	wg.Add(builders)
-	for i := 0; i < builders; i++ {
+	for i := range builders {
 		i := i
 		go func() {
 			defer wg.Done()
 			file := fmt.Sprintf("src/worker_%d.ts", i)
 			sess := fmt.Sprintf("builder-%d", i)
-			for step := 0; step < 10; step++ {
+			for range 10 {
 				res := eng.HandlePreHook(PreHookRequest{
 					RepoDir: repoDir, Client: "claude", SessionID: sess, PID: pid,
 					ToolName: "Edit", FilePath: file,
@@ -299,7 +299,7 @@ func TestEnforcementModeAndForceReleaseLock(t *testing.T) {
 		t.Fatalf("expected daemon info & enforcementMode in GetAllStatus, got %+v", ws)
 	}
 	lockID := ws.Repos[0].Locks[0].ID
-	if !eng.ForceReleaseLock(repoDir, lockID) {
+	if !eng.ForceReleaseLock(lockID) {
 		t.Fatalf("ForceReleaseLock(%s) returned false", lockID)
 	}
 	r3 := eng.HandlePreHook(PreHookRequest{
@@ -409,5 +409,143 @@ func TestTCPPortFreeDetectsIPv6AndWildcardListeners(t *testing.T) {
 			}
 			_ = ln.Close()
 		})
+	}
+}
+
+func TestRemoveWorktreeCanonicalizesPathGuards(t *testing.T) {
+	t.Setenv("KITH_STATE_DIR", filepath.Join(t.TempDir(), "state"))
+	eng, _, repoDir := setupEngineAndRepo(t)
+
+	// Register an active session and create a worktree owned by it.
+	bw, err := eng.HandleBeginWork(BeginWorkRequest{
+		RepoDir:   repoDir,
+		SessionID: "sess-wt-owner",
+		Client:    "claude",
+		PID:       os.Getpid(),
+		Title:     "Own worktree",
+	})
+	if err != nil || !bw.OK {
+		t.Fatalf("HandleBeginWork failed: %+v err=%v", bw, err)
+	}
+	rec, err := eng.CreateWorktree(repoDir, bw.SessionID, "")
+	if err != nil {
+		t.Fatalf("CreateWorktree failed: %v", err)
+	}
+
+	// Trailing `/.` must NOT bypass the active-session removal guard.
+	if err := eng.RemoveWorktree(repoDir, rec.Path+"/.", false); err == nil {
+		t.Fatalf("expected trailing /. path to be blocked by active-session guard")
+	}
+
+	// A symlink pointing to the worktree must NOT bypass the active-session guard.
+	symDir := t.TempDir()
+	linkPath := filepath.Join(symDir, "wt-link")
+	if err := os.Symlink(rec.Path, linkPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := eng.RemoveWorktree(repoDir, linkPath, false); err == nil {
+		t.Fatalf("expected symlink path to be blocked by active-session guard")
+	}
+
+	// Retiring the session allows removal via the symlink AND deletes the canonical DB record.
+	eng.ClearSession(repoDir, bw.SessionID)
+	if err := eng.RemoveWorktree(repoDir, linkPath, false); err != nil {
+		t.Fatalf("expected RemoveWorktree after session clear to succeed: %v", err)
+	}
+	_, managed, err := eng.ListWorktrees(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(managed) != 0 {
+		t.Fatalf("expected stale worktree row removed from DB, got %+v", managed)
+	}
+}
+
+func TestResourceRejectsUnknownActionAndDryRunGCDoesNotMutate(t *testing.T) {
+	eng, _, repoDir := setupEngineAndRepo(t)
+
+	res, err := eng.HandleResource(ResourceRequest{RepoDir: repoDir, Action: "bogus_action"})
+	if err != nil {
+		t.Fatalf("unexpected transport error: %v", err)
+	}
+	if res.OK || !strings.Contains(res.Error, "unknown resource action") {
+		t.Fatalf("expected unknown action error, got %+v", res)
+	}
+	listRes, err := eng.HandleResource(ResourceRequest{RepoDir: repoDir, Action: "list"})
+	if err != nil || !listRes.OK {
+		t.Fatalf("expected list action to succeed, got %+v err=%v", listRes, err)
+	}
+
+	// Dry-run GC must not prune existing events or retire sessions.
+	_, err = eng.HandleWriteHandoff(HandoffRequest{RepoDir: repoDir, SessionID: "s1", Summary: "keep me"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := eng.RunGC(repoDir, 14, true); err != nil {
+		t.Fatalf("dry-run GC failed: %v", err)
+	}
+	ws, err := eng.GetStatus(repoDir)
+	if err != nil || len(ws.Repos) != 1 || len(ws.Repos[0].Handoffs) != 1 {
+		t.Fatalf("dry-run GC unexpectedly mutated handoffs: %+v err=%v", ws, err)
+	}
+}
+
+func TestIntegrateVerificationDoesNotBlockConcurrentBranchCommit(t *testing.T) {
+	t.Setenv("KITH_STATE_DIR", filepath.Join(t.TempDir(), "state"))
+	eng, _, repoDir := setupEngineAndRepo(t)
+
+	// Create two worktrees: wt1 will run a slow integration into main; wt2 will commit concurrently.
+	wt1, err := eng.CreateWorktree(repoDir, "integ-1", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wt2, err := eng.CreateWorktree(repoDir, "commit-2", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Make a commit on wt1's branch so there is something to integrate.
+	if err := os.WriteFile(filepath.Join(wt1.Path, "feat1.txt"), []byte("feat1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c1 := eng.HandleCommit(CommitRequest{RepoDir: wt1.Path, Message: "add feat1", Files: []string{"feat1.txt"}})
+	if !c1.OK {
+		t.Fatalf("commit on wt1 failed: %+v", c1)
+	}
+	// Stage a change on wt2's branch to commit while wt1's verification sleeps 800ms.
+	if err := os.WriteFile(filepath.Join(wt2.Path, "feat2.txt"), []byte("feat2\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	integDone := make(chan error, 1)
+	go func() {
+		res, err := eng.HandleIntegrate(IntegrateRequest{
+			RepoDir:      repoDir,
+			SourceBranch: wt1.Branch,
+			VerifyCmd:    "sleep 0.8",
+		})
+		if err != nil {
+			integDone <- err
+			return
+		}
+		if !res.OK {
+			integDone <- fmt.Errorf("integrate failed: %s", res.Diagnostics)
+			return
+		}
+		integDone <- nil
+	}()
+
+	// Wait briefly so integration enters verification, then run concurrent commit on wt2.
+	time.Sleep(150 * time.Millisecond)
+	t0 := time.Now()
+	c2 := eng.HandleCommit(CommitRequest{RepoDir: wt2.Path, Message: "add feat2", Files: []string{"feat2.txt"}})
+	commitElapsed := time.Since(t0)
+	if !c2.OK {
+		t.Fatalf("concurrent commit on wt2 failed: %+v", c2)
+	}
+	if commitElapsed > 450*time.Millisecond {
+		t.Fatalf("concurrent commit blocked during integration verify: took %v", commitElapsed)
+	}
+	if err := <-integDone; err != nil {
+		t.Fatalf("integration failed: %v", err)
 	}
 }
