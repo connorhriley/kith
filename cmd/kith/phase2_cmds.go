@@ -246,6 +246,14 @@ func cmdAudit(args []string) int {
 			fmt.Printf("    %3dx  %s\n", h.Count, h.File)
 		}
 	}
+	fmt.Println()
+	if rep.ConflictEvents > 0 || len(rep.CrossBranchFiles) > 0 {
+		fmt.Printf("Summary: %d lock conflict(s) and %d cross-branch overlap(s) in the last %d days.\n", rep.ConflictEvents, len(rep.CrossBranchFiles), rep.Days)
+		fmt.Println("Next: brew install connorhriley/tap/kith && kith install  (https://github.com/connorhriley/kith)")
+	} else {
+		fmt.Printf("Summary: no lock conflicts or cross-branch overlaps in the last %d days.\n", rep.Days)
+		fmt.Println("Only install Kith if you run multiple coding agents on the same repo: https://github.com/connorhriley/kith")
+	}
 	return 0
 }
 
