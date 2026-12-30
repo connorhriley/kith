@@ -22,6 +22,7 @@ if args.count > 1 {
     }
     exit(0)
 }
+
 let executable = URL(fileURLWithPath: args[0]).standardized.path
 let good = try runRadar(executable: executable, arguments: ["--emit"])
 precondition(good["complete"] as? Bool == true)
@@ -33,25 +34,64 @@ for mode in ["--partial", "--old-payload", "--invalid", "--failure", "--hang"] {
 }
 print("Native radar process checks passed: large stdout/stderr, invalid/partial output, nonzero exit and timeout.")
 
-precondition(radarTitle(paths: 58, ownershipAvailable: true) == "Kith (58 paths)")
-precondition(radarTitle(paths: 0, ownershipAvailable: false) == "Kith (?)")
 precondition(worktreeActivity("active") == "Active Kith lease")
 precondition(worktreeActivity("retained").contains("inspect before cleanup"))
 precondition(worktreeActivity("unregistered") == "No Kith session")
 precondition(worktreeActivity("unknown") == "Ownership unavailable")
-precondition(overlapExplanation.contains("merge not verified"))
 precondition(radarLabel("file\nname") == "file↵name")
-print("Native radar labels distinguish lease/retained/unknown and path counts from conflict verdicts.")
 
-precondition(sharedPathsLabel(0) == "0 shared paths")
-precondition(sharedPathsLabel(14) == "14 shared paths")
-precondition(recentEditsLabel(377) == "File mtimes within 5m: showing 6 of 377")
-precondition(recentEditsLabel(0) == "File mtimes within 5m: showing 0 of 0")
+// Verify AppleScript fallback passes untrusted strings strictly as argv (never interpolated into code).
+let injectedTitle = "evil\\\" & do shell script \"id\""
+let injectedBody = "repo\\\"\nend tell"
+let notifArgs = notificationOsascriptArgs(title: injectedTitle, body: injectedBody)
+precondition(notifArgs.contains("--"), "osascript notification must separate argv with --")
+precondition(notifArgs.last == injectedTitle && notifArgs[notifArgs.count - 2] == injectedBody)
+for i in 0..<(notifArgs.count - 2) {
+    precondition(!notifArgs[i].contains("do shell script"), "untrusted title must never be interpolated into AppleScript source")
+}
+let termArgs = terminalOsascriptArgs(command: "cd '/tmp/a\\\"b' && kith status")
+precondition(termArgs.contains("--") && termArgs.last == "cd '/tmp/a\\\"b' && kith status")
+print("Native radar AppleScript argv isolation checks passed.")
 
-precondition(coordinationHeadline(tasks: 0, sessions: 0).contains("Watching only"))
-precondition(coordinationHeadline(tasks: 0, sessions: 1).contains("no task started"))
-precondition(coordinationTitle(["available": true, "working": [["title": "Task"]]], available: true) == "Kith · 1 task")
-precondition(coordinationTitle(["available": true, "attention": [["message": "Check failed"]]], available: true) == "Kith · needs attention")
+// Verify daemon status adaptation + session derivation.
+let adapted = adaptDaemonWorkspaceStatus([
+    "enforcementMode": "warn",
+    "repos": [[
+        "checkoutRoot": "/tmp/demo-repo",
+        "branch": "main",
+        "workflowMode": "main",
+        "dirtyCount": 2,
+        "sessions": [[
+            "id": "claude-1234",
+            "client": "claude",
+            "pid": 42,
+            "branch": "main",
+            "lastSeenAt": Int64(Date().timeIntervalSince1970 * 1000)
+        ]],
+        "locks": [[
+            "id": "lk-1",
+            "ownerSessionId": "claude-1234",
+            "pattern": "src/app.ts"
+        ]],
+        "tasks": [[
+            "id": "t-1",
+            "title": "Fix auth",
+            "status": "active",
+            "ownerSessionId": "claude-1234"
+        ]]
+    ]]
+], focusDir: "/tmp/demo-repo")
+let coord = adapted["coordination"] as? [String: Any] ?? [:]
+precondition(coord["enforcementMode"] as? String == "warn")
+let derived = deriveRadarSessions(
+    coordination: coord,
+    worktrees: adapted["worktrees"] as? [[String: Any]] ?? [],
+    collisions: adapted["collisions"] as? [[String: Any]] ?? [],
+    recentEdits: adapted["recentEdits"] as? [[String: Any]] ?? [],
+    watchDir: "/tmp/demo-repo"
+)
+precondition(derived.count == 1 && derived[0].agentId == "claude-1234" && derived[0].title.contains("Fix auth"))
+print("Daemon adaptation and session derivation checks passed.")
 
 var selection = RadarSelection()
 selection.select("/tmp/project-a")

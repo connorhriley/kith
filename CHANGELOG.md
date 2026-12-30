@@ -1,5 +1,32 @@
 # Changelog
 
+## 0.5.3 (2026-12-30)
+
+### Security hardening
+- **macOS notification & Terminal AppleScript isolation:** Replaced interpolated AppleScript strings in `src/menubar/` with `on run argv` positional arguments so crafted filenames, repository names, or branch names cannot inject AppleScript.
+- **Glob DoS prevention:** Added pattern bounds (`MaxPatternBytes=512`, `MaxBraceGroups=8`, `MaxBraceCombinations=64`, no nested braces) and compiled brace segments to linear-time cached RE2 regexes instead of recursive brace expansion in `internal/glob`.
+- **Shared-checkout Bash guard hardening:** Scoped `GIT_INDEX_FILE=` bypass detection strictly to non-empty env assignments on the `git` command itself and parsed value-taking flags per subcommand (plus combined short flags and `--orphan`) so crafted options cannot bypass blocked `git` operations.
+- **Worktree canonicalization & option injection protection:** Canonicalized worktree paths via `filepath.EvalSymlinks` before active-session and adoption checks in `RemoveWorktree`, rejected leading `-` on refs/paths, verified commit refs via `git rev-parse --verify --end-of-options`, and added `--` terminators to `git worktree` and `git branch` invocations.
+- **Installer shell quoting, XML escaping, and log path:** Replaced the 6-character blacklist in `shellQuote` with a strict safe-character allowlist, XML-escaped all LaunchAgent plist and `Info.plist` fields, and moved daemon logs from `/tmp/kith-daemon.log` to `~/.local/share/kith/logs/kith-daemon.log`.
+- **Unix socket permissions & peer UID check:** Restricted `kithd.sock` creation with a serialized `0177` umask, verified `os.Chmod(0600)` errors, and enforced same-UID peer credential verification (`LOCAL_PEERCRED` on macOS, `SO_PEERCRED` on Linux).
+- **Claude plugin hook deferral & editor file opening:** Stopped `plugins/kith/hooks/run.mjs` from trusting repository-local settings or non-hook JSON keys, and hardened VS Code/Cursor `openClaimFile` with `realpathSync.native` against open workspace folders and worktrees.
+
+### Performance
+- **Non-blocking branch integration verification:** Split `integrateLocks` from `commitLocks` so `kith integrate --verify` only holds the per-repo commit lock during the brief final ref promotion instead of blocking sibling `kith commit` calls for up to 3 minutes.
+- **Per-repo engine indexes & debounced session writes:** Added `sessionsByRepo`, `locksByRepo`, and `tasksByRepo` indexes for O(repo) hot paths, debounced steady-state SQLite `UpsertSession` writes (`30s` interval with flush on shutdown), moved SQLite writes outside `e.mu.Lock()`, and dropped `e.mu` from periodic WAL checkpoints.
+- **Batched multi-repo status & bounded Git subprocesses:** Replaced N+1 serial SQLite status queries with batched `ROW_NUMBER()` window queries outside `e.mu.RLock()`, bounded `repo.IsIgnored` (`1.5s`, `GIT_OPTIONAL_LOCKS=0`, `-c core.fsmonitor=false`) with two-generation cache rotation, and parallelized `kith audit` branch/churn scans with timeouts.
+
+### CLI, MCP, Editor, and Menu Bar reliability
+- **Enforcement & CLI correctness:** `kith hook` now defers to the daemon's global enforcement mode when `--enforcement` is omitted (`warn`/`off` now work as expected); fixed `kith <dir>`, `kith worktree create <name>`, `kith handoff write` flag parsing, and read-only `kith gc --dry-run` (no longer mutates SQLite).
+- **Complete `kith uninstall` and smarter `kith doctor`:** `kith uninstall` now cleanly removes Claude Code hooks, Cursor hooks, Codex TOML config, LaunchAgents, and `Kith.app`, reports `"would ..."` in `--dry-run`, and exits non-zero on error. `kith doctor` works outside Git repos, validates installed configs, and measures RPC ping separately from daemon startup.
+- **MCP guidance & contention consistency:** Documented all 32 MCP tool parameters, enriched lock refusal messages with lock reason, clean path pattern, and recovery commands, rejected unknown `kith_resource` actions, and signaled mutex/port contention with `isError: true`.
+- **VS Code / Cursor extension overhaul (`0.5.3`):** Connects directly to `kithd.sock` with Go CLI fallback, removed obsolete pre-0.5.0 Node shims/settings and broken `kith repair` command, fixed `kith.binaryPath` live reload and startup error recovery, routed toolbar commands to the active repo tab, skipped redundant decoration/webview updates on unchanged polls, and added WCAG 2.2 AA accessibility (focus preservation across refreshes, ARIA live regions, semantic landmarks/tabs, high-contrast semantic tokens, `forced-colors`, relative font scaling, and `>=24px` interactive targets).
+- **macOS menu bar cleanup:** Removed obsolete pre-0.5.0 Node polling mode and dead helpers, moved client config and workspace filesystem checks off the main thread, surfaced session task subtitles, top-level active Worktrees, and clickable overflow actions, and added confirmations and completion feedback for destructive actions.
+- **README & product visuals:** Added a live product walkthrough animation (`assets/brand/kith-demo.gif`) and streamlined `README.md` with a read-only 10-second `npx -y kith-coord audit` first try and `--dry-run` install preview.
+
+### CI/CD, supply chain, and packaging
+- Enforced real `gofmt` formatting checks in CI, `Makefile`, `package.json`, and `.githooks/pre-commit`; enabled npm caching for editor builds; raised CI/release macOS runner timeouts (`45m`/`60m`) while preserving required status check names; scoped PR-only concurrency cancellation on CI and CodeQL; pinned lockfile `@vscode/vsce` in release publishing; added SLSA build provenance attestations via `actions/attest-build-provenance`; switched Dependabot from root npm to `gomod`; synchronized Claude plugin (`0.5.3`) and Homebrew manifests in `scripts/check-release-manifest.mjs`; updated `bin/kith-npm.mjs` to log download progress and fetch `kith-menubar` even when `kith` is already cached; and removed obsolete pre-0.5.0 Node demo/test leftovers.
+
 ## 0.5.2 (2026-12-29)
 
 - **`kith integrate --verify` and slow commits no longer report a false failure:** The client gave up on every daemon call after 4 seconds, so a longer test command printed an error while the merge carried on and landed. Calls that run Git now wait up to 2 minutes, and `integrate` waits according to its `--timeout`.

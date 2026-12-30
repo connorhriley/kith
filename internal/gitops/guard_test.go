@@ -1,7 +1,7 @@
 package gitops
 
 import (
-	"math/rand"
+	"math/rand/v2"
 	"testing"
 )
 
@@ -20,6 +20,23 @@ func TestGuardBlocksCommandsThatLosePeerWork(t *testing.T) {
 		"bash -c 'git reset --hard'", "bash -lc \"git stash\"", "eval 'git reset --hard'", "echo $(git reset --hard)", "echo \"$(git stash)\"", "echo `git stash`",
 		"(git reset --hard)", "git status 2>&1; git stash 2>/dev/null", "bash <<EOF\ngit reset --hard\nEOF", "cat <<EOF\nhi\nEOF\ngit reset --hard",
 		"git status # fine\ngit stash", "git commit -m \"$(cat <<'EOF'\nmsg (one)\nEOF\n)\"",
+		// Crafted bypasses: GIT_INDEX_FILE= outside the git command itself, or option values masquerading as safe flags.
+		"echo GIT_INDEX_FILE= && git commit -m x",
+		"git commit -m GIT_INDEX_FILE=foo",
+		"GIT_INDEX_FILE= git commit -m x",
+		"git commit -m --dry-run",
+		"git commit -m --help",
+		"git commit -am --dry-run",
+		"git clean -f -e -n",
+		"git clean -f -en",
+		"git clean -f -e --dry-run",
+		"git clean -f -e --help",
+		"git stash push -m --help",
+		"git merge -m --help feature",
+		"git restore -sStash src/a.go",
+		"git checkout -b --force main",
+		"git checkout --orphan empty",
+		"git pull --rebase -o --rebase=false",
 	} {
 		if ok, _ := CheckSharedBashSafety(c, true, false, "s"); ok {
 			t.Errorf("allowed %q", c)
@@ -34,7 +51,7 @@ func TestGuardAllowsHarmlessCommands(t *testing.T) {
 		"git add src/a.go", "git add .gitignore", "git stash list", "git restore --staged src/a.go", "git clean -nfd", "git checkout -b mine", "git switch -c mine",
 		"git merge-base a b", "git log --merges", "git pull --ff-only", "git reset -q HEAD -- a.go", "git commit --dry-run",
 		"kith commit -m 'git commit fix'", "kith commit -m \"$(cat <<'EOF'\ngit commit and git reset --hard\nEOF\n)\"",
-		"cat > notes.md <<'EOF'\ngit reset --hard\nEOF", "GIT_INDEX_FILE=/tmp/i git commit -m x", "go test ./... && echo done",
+		"cat > notes.md <<'EOF'\ngit reset --hard\nEOF", "GIT_INDEX_FILE=/tmp/i git commit -m x", "env GIT_INDEX_FILE=/tmp/i git commit -m x", "go test ./... && echo done",
 	} {
 		if ok, why := CheckSharedBashSafety(c, true, false, "s"); !ok {
 			t.Errorf("blocked %q: %s", c, why)
@@ -44,11 +61,11 @@ func TestGuardAllowsHarmlessCommands(t *testing.T) {
 
 func TestGuardSurvivesMalformedInput(t *testing.T) {
 	const alphabet = "git commit reset --hard '\"`$()<>|&;#\\\nEOF-<<"
-	r := rand.New(rand.NewSource(1))
-	for i := 0; i < 50000; i++ {
-		b := make([]byte, r.Intn(60))
+	r := rand.New(rand.NewPCG(1, 2))
+	for range 50000 {
+		b := make([]byte, r.IntN(60))
 		for j := range b {
-			b[j] = alphabet[r.Intn(len(alphabet))]
+			b[j] = alphabet[r.IntN(len(alphabet))]
 		}
 		CheckSharedBashSafety(string(b), true, false, "s")
 	}

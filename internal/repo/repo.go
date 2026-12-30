@@ -2,6 +2,7 @@ package repo
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -10,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Layout describes a discovered Git repository or linked worktree.
@@ -186,10 +188,10 @@ func ReadHead(layout *Layout) (sha string, branch string, ok bool) {
 		return "", "", false
 	}
 	line := strings.TrimSpace(string(raw))
-	if strings.HasPrefix(line, "ref:") {
-		ref := strings.TrimSpace(strings.TrimPrefix(line, "ref:"))
-		if strings.HasPrefix(ref, "refs/heads/") {
-			branch = strings.TrimPrefix(ref, "refs/heads/")
+	if after, ok0 := strings.CutPrefix(line, "ref:"); ok0 {
+		ref := strings.TrimSpace(after)
+		if after, ok0 := strings.CutPrefix(ref, "refs/heads/"); ok0 {
+			branch = after
 		}
 		if resolved, found := resolveRef(layout.GitDir, layout.CommonGitDir, ref); found {
 			return resolved, branch, true
@@ -202,8 +204,11 @@ func ReadHead(layout *Layout) (sha string, branch string, ok bool) {
 	return "", "", false
 }
 
+const checkIgnoreTimeout = 1500 * time.Millisecond
+
 // IsIgnored checks whether relPath is ignored by Git. Fast-paths obvious internal/build dirs
-// (a tracked file is never ignored, whatever .gitignore says) before falling back to `git check-ignore`.
+// (a tracked file is never ignored, whatever .gitignore says) before falling back to a bounded
+// `git check-ignore` that disables optional locks and fsmonitor.
 func IsIgnored(repoRoot, relPath string) bool {
 	p := strings.TrimPrefix(filepath.ToSlash(relPath), "./")
 	if p == ".git" || strings.HasPrefix(p, ".git/") || p == ".coord" || strings.HasPrefix(p, ".coord/") {
@@ -212,8 +217,12 @@ func IsIgnored(repoRoot, relPath string) bool {
 	if strings.HasPrefix(p, "node_modules/") || strings.Contains(p, "/node_modules/") {
 		return true
 	}
-	cmd := exec.Command("git", "check-ignore", "-q", "--", p)
+	ctx, cancel := context.WithTimeout(context.Background(), checkIgnoreTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "check-ignore", "-q", "--", p)
 	cmd.Dir = repoRoot
+	cmd.WaitDelay = 250 * time.Millisecond
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
 	err := cmd.Run()
 	return err == nil
 }
@@ -304,8 +313,8 @@ func readOriginURL(configPath string) string {
 			continue
 		}
 		if inOrigin && strings.HasPrefix(line, "url") {
-			if eq := strings.IndexByte(line, '='); eq >= 0 {
-				return strings.TrimSpace(line[eq+1:])
+			if _, after, ok := strings.Cut(line, "="); ok {
+				return strings.TrimSpace(after)
 			}
 		}
 	}

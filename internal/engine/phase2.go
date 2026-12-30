@@ -1,11 +1,12 @@
 package engine
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"os"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -115,24 +116,35 @@ func (e *Engine) RemoveWorktree(repoDir, wtPath string, force bool) error {
 	if err != nil {
 		return err
 	}
-	e.mu.RLock()
+	canonWT, err := worktree.CanonicalPath(wtPath)
+	if err != nil {
+		return err
+	}
+
 	recs, _ := e.store.LoadWorktrees(layout.CommonGitDir)
 	var rec *store.WorktreeRecord
 	for i := range recs {
-		if recs[i].Path == wtPath {
+		recCanon, _ := worktree.CanonicalPath(recs[i].Path)
+		if recs[i].Path == canonWT || recCanon == canonWT {
 			rec = &recs[i]
 			break
 		}
 	}
+
+	e.mu.RLock()
 	if !force {
 		if rec != nil && rec.Provenance == "adopted" {
 			e.mu.RUnlock()
-			return fmt.Errorf("refusing to remove adopted worktree %s without --force", wtPath)
+			return fmt.Errorf("refusing to remove adopted worktree %s without --force", canonWT)
 		}
-		for _, s := range e.sessions {
-			if s.Status == "active" && s.WorktreePath == wtPath {
+		for _, s := range e.sessionsByRepo[layout.CommonGitDir] {
+			if s.Status != "active" || s.WorktreePath == "" {
+				continue
+			}
+			sessCanon, _ := worktree.CanonicalPath(s.WorktreePath)
+			if s.WorktreePath == canonWT || sessCanon == canonWT {
 				e.mu.RUnlock()
-				return fmt.Errorf("worktree %s is owned by active session %s", wtPath, s.ID)
+				return fmt.Errorf("worktree %s is owned by active session %s", canonWT, s.ID)
 			}
 		}
 	}
@@ -142,12 +154,13 @@ func (e *Engine) RemoveWorktree(repoDir, wtPath string, force bool) error {
 	if rec != nil {
 		branch = rec.Branch
 	}
-	if err := worktree.Remove(layout, wtPath, branch, force); err != nil {
+	if err := worktree.Remove(layout, canonWT, branch, force); err != nil {
 		return err
 	}
-	e.mu.Lock()
-	_ = e.store.DeleteWorktree(wtPath)
-	e.mu.Unlock()
+	_ = e.store.DeleteWorktree(canonWT)
+	if rec != nil && rec.Path != canonWT {
+		_ = e.store.DeleteWorktree(rec.Path)
+	}
 	e.invalidateGitCache(layout.CommonGitDir)
 	e.broadcast("worktree_removed", layout.CommonGitDir)
 	return nil
@@ -182,6 +195,11 @@ func (e *Engine) HandleIntegrate(req IntegrateRequest) (merge.Result, error) {
 		cLock = &sync.Mutex{}
 		e.commitLocks[layout.CommonGitDir] = cLock
 	}
+	iLock, ok := e.integrateLocks[layout.CommonGitDir]
+	if !ok {
+		iLock = &sync.Mutex{}
+		e.integrateLocks[layout.CommonGitDir] = iLock
+	}
 	srcBranch := strings.TrimSpace(req.SourceBranch)
 	if srcBranch == "" && req.SessionID != "" {
 		if s, ok := e.sessions[req.SessionID]; ok && s.Branch != "" {
@@ -195,9 +213,10 @@ func (e *Engine) HandleIntegrate(req IntegrateRequest) (merge.Result, error) {
 		srcBranch = b
 	}
 
-	// Serialize per-repo integration queue.
-	cLock.Lock()
-	defer cLock.Unlock()
+	// Serialize per-repo integration queue without holding commitLocks during verification runs;
+	// merge.Integrate acquires commitLocks only for the brief final promotion step.
+	iLock.Lock()
+	defer iLock.Unlock()
 
 	now := time.Now().UnixMilli()
 	intRec := store.IntegrationRecord{
@@ -211,9 +230,7 @@ func (e *Engine) HandleIntegrate(req IntegrateRequest) (merge.Result, error) {
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
-	e.mu.Lock()
 	_ = e.store.UpsertIntegration(intRec)
-	e.mu.Unlock()
 	e.broadcast("integration_started", layout.CommonGitDir)
 
 	timeout := time.Duration(req.TimeoutSeconds) * time.Second
@@ -224,6 +241,7 @@ func (e *Engine) HandleIntegrate(req IntegrateRequest) (merge.Result, error) {
 		VerifyCmd:     req.VerifyCmd,
 		VerifyTimeout: timeout,
 		SessionID:     req.SessionID,
+		PromoteLock:   cLock,
 	})
 
 	intRec.TargetBranch = res.TargetBranch
@@ -233,7 +251,6 @@ func (e *Engine) HandleIntegrate(req IntegrateRequest) (merge.Result, error) {
 	intRec.Diagnostics = res.Diagnostics
 	intRec.UpdatedAt = time.Now().UnixMilli()
 
-	e.mu.Lock()
 	_ = e.store.UpsertIntegration(intRec)
 	evType := "integration_failed"
 	if res.OK {
@@ -247,7 +264,6 @@ func (e *Engine) HandleIntegrate(req IntegrateRequest) (merge.Result, error) {
 		"changedFiles":  res.ChangedFiles,
 		"diagnostics":   res.Diagnostics,
 	})
-	e.mu.Unlock()
 	e.invalidateGitCache(layout.CommonGitDir)
 	e.broadcast(evType, layout.CommonGitDir)
 	return res, nil
@@ -259,15 +275,13 @@ func (e *Engine) HandleAudit(repoDir string, days int) (audit.Report, error) {
 	if err != nil {
 		return audit.Report{}, err
 	}
-	e.mu.RLock()
 	events, _ := e.store.QueryEvents(layout.CommonGitDir, 0, "lock_conflict", 500)
-	e.mu.RUnlock()
 	return audit.Run(layout.CheckoutRoot, events, days)
 }
 
 // GetAllStatus returns live status for EVERY repository known to kithd (plus any active
 // sessions and focusDir/children), enriched in parallel with real Git dirty-file status
-// and cross-worktree dirty overlaps (off the hook hot path).
+// and cross-worktree dirty overlaps without holding the engine mutex during disk or SQLite I/O.
 func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 	now := time.Now().UnixMilli()
 	seen := make(map[string]*repo.Layout)
@@ -282,70 +296,100 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 		}
 	}
 
-	e.mu.Lock()
-	for _, l := range seen {
-		e.ensureRepoLocked(l)
-	}
 	// Only fall back to all globally known repos when focusDir is empty or contains no Git repos itself,
 	// so focusing a workspace like /Users/user/Briefed never leaks unrelated repos (e.g. ~/Vault).
 	if len(seen) == 0 {
-		for common, rec := range e.repos {
-			if _, ok := seen[common]; ok {
-				continue
+		e.mu.RLock()
+		candidateRoots := make([]string, 0, len(e.repos))
+		for _, rec := range e.repos {
+			if rec.CheckoutRoot != "" {
+				candidateRoots = append(candidateRoots, rec.CheckoutRoot)
 			}
-			if fi, err := os.Stat(rec.CheckoutRoot); err == nil && fi.IsDir() {
-				if l, err := repo.Discover(rec.CheckoutRoot); err == nil {
+		}
+		e.mu.RUnlock()
+		for _, root := range candidateRoots {
+			if fi, err := os.Stat(root); err == nil && fi.IsDir() {
+				if l, err := repo.Discover(root); err == nil {
 					seen[l.CommonGitDir] = l
 				}
 			}
 		}
 	}
+
+	// Ensure newly seen repos exist in e.repos without taking e.mu.Lock() on steady-state polls.
+	e.mu.RLock()
+	needEnsure := false
+	for common, l := range seen {
+		rec, ok := e.repos[common]
+		if !ok || (!l.IsLinkedWorktree && rec.CheckoutRoot != l.CheckoutRoot) || !e.legacyChecked[common] {
+			needEnsure = true
+			break
+		}
+	}
+	e.mu.RUnlock()
+	if needEnsure {
+		e.mu.Lock()
+		for _, l := range seen {
+			e.ensureRepoLocked(l)
+		}
+		e.mu.Unlock()
+	}
+
+	// Snapshot pure in-memory state under RLock (zero disk or SQLite work while locked).
+	e.mu.RLock()
 	layouts := make([]*repo.Layout, 0, len(seen))
 	statuses := make([]RepoStatus, 0, len(seen))
-	var recentEvents []ActivityEvent
+	repoNameByCommon := make(map[string]string, len(seen))
+	repoRootByCommon := make(map[string]string, len(seen))
 	for _, l := range seen {
 		layouts = append(layouts, l)
-		statuses = append(statuses, e.repoStatusLocked(l))
-		if evs, err := e.store.QueryEvents(l.CommonGitDir, 0, "", 12); err == nil {
-			rName := filepath.Base(l.CheckoutRoot)
-			for _, ev := range evs {
-				recentEvents = append(recentEvents, ActivityEvent{
-					ID:        ev.ID,
-					RepoName:  rName,
-					RepoRoot:  l.CheckoutRoot,
-					SessionID: ev.SessionID,
-					EventType: ev.EventType,
-					Payload:   ev.Payload,
-					Timestamp: ev.Timestamp,
-				})
-			}
-		}
+		statuses = append(statuses, e.repoStatusMemoryLocked(l, now))
+		repoNameByCommon[l.CommonGitDir] = filepath.Base(l.CheckoutRoot)
+		repoRootByCommon[l.CommonGitDir] = l.CheckoutRoot
 	}
-	var knownWorkspaces []string
+	candidateWorkspaces := make([]string, 0, len(e.repos))
 	for _, rec := range e.repos {
 		if rec.CheckoutRoot != "" {
-			if fi, err := os.Stat(rec.CheckoutRoot); err == nil && fi.IsDir() {
-				knownWorkspaces = append(knownWorkspaces, rec.CheckoutRoot)
-			}
+			candidateWorkspaces = append(candidateWorkspaces, rec.CheckoutRoot)
 		}
 	}
-	sort.Strings(knownWorkspaces)
 	enforcement := e.enforcementMode
 	if enforcement == "" {
 		enforcement = "block"
 	}
 	startedAt := e.startedAt
-	e.mu.Unlock()
+	e.mu.RUnlock()
 
-	sort.Slice(recentEvents, func(i, j int) bool {
-		if recentEvents[i].Timestamp != recentEvents[j].Timestamp {
-			return recentEvents[i].Timestamp > recentEvents[j].Timestamp
-		}
-		return recentEvents[i].ID > recentEvents[j].ID
-	})
-	if len(recentEvents) > 16 {
-		recentEvents = recentEvents[:16]
+	// Batched SQLite reads + HEAD reads outside e.mu.
+	e.hydrateRepoStatuses(layouts, statuses)
+
+	commonDirs := make([]string, len(layouts))
+	for i, l := range layouts {
+		commonDirs[i] = l.CommonGitDir
 	}
+	var recentEvents []ActivityEvent
+	if evs, err := e.store.QueryRecentEventsBatch(commonDirs, 16); err == nil {
+		recentEvents = make([]ActivityEvent, 0, len(evs))
+		for _, ev := range evs {
+			recentEvents = append(recentEvents, ActivityEvent{
+				ID:        ev.ID,
+				RepoName:  repoNameByCommon[ev.RepoCommonDir],
+				RepoRoot:  repoRootByCommon[ev.RepoCommonDir],
+				SessionID: ev.SessionID,
+				EventType: ev.EventType,
+				Payload:   ev.Payload,
+				Timestamp: ev.Timestamp,
+			})
+		}
+	}
+
+	var knownWorkspaces []string
+	for _, root := range candidateWorkspaces {
+		if fi, err := os.Stat(root); err == nil && fi.IsDir() {
+			knownWorkspaces = append(knownWorkspaces, root)
+		}
+	}
+	slices.Sort(knownWorkspaces)
 
 	var dbBytes int64
 	if fi, err := os.Stat(e.store.Path()); err == nil {
@@ -357,7 +401,6 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 	var wg sync.WaitGroup
 	wg.Add(len(statuses))
 	for i := range statuses {
-		i := i
 		layout := layouts[i]
 		go func() {
 			defer wg.Done()
@@ -369,16 +412,15 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 	}
 	wg.Wait()
 
-	sort.Slice(statuses, func(i, j int) bool {
-		a, b := statuses[i], statuses[j]
+	slices.SortFunc(statuses, func(a, b RepoStatus) int {
 		aAlert := len(a.Overlaps) * 100
 		bAlert := len(b.Overlaps) * 100
 		aScore := aAlert + len(a.Sessions)*20 + len(a.Locks)*5 + a.DirtyCount
 		bScore := bAlert + len(b.Sessions)*20 + len(b.Locks)*5 + b.DirtyCount
-		if aScore != bScore {
-			return aScore > bScore
+		if c := cmp.Compare(bScore, aScore); c != 0 {
+			return c
 		}
-		return a.CheckoutRoot < b.CheckoutRoot
+		return cmp.Compare(a.CheckoutRoot, b.CheckoutRoot)
 	})
 
 	return WorkspaceStatus{

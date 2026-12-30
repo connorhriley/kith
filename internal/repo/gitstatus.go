@@ -1,21 +1,22 @@
 package repo
 
 import (
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
 )
 
 const (
-	defaultGitInspectTimeout = 2500 * time.Millisecond
 	maxParallelWorktreeScans = 4
 )
 
@@ -30,15 +31,6 @@ type DirtyFile struct {
 type WorktreeOverlap struct {
 	FilePath string   `json:"filePath"`
 	Repos    []string `json:"repos"`
-}
-
-// InspectDirtyFiles returns uncommitted files (excluding .coord/) sorted by most recently modified.
-// Runs git status with a bounded timeout, GIT_OPTIONAL_LOCKS=0, and core.fsmonitor=false so it never blocks writers.
-func InspectDirtyFiles(repoRoot string, limit int) (total int, files []DirtyFile) {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultGitInspectTimeout)
-	defer cancel()
-	total, files, _ = InspectDirtyFilesContext(ctx, repoRoot, limit)
-	return total, files
 }
 
 // InspectDirtyFilesContext runs a context-bounded git status scan and reports whether it succeeded.
@@ -75,24 +67,16 @@ func InspectDirtyFilesContext(ctx context.Context, repoRoot string, limit int) (
 		all = append(all, DirtyFile{Path: rel, Status: status, ModTimeMs: mtime})
 	}
 	total = len(all)
-	sort.Slice(all, func(i, j int) bool {
-		if all[i].ModTimeMs != all[j].ModTimeMs {
-			return all[i].ModTimeMs > all[j].ModTimeMs
+	slices.SortFunc(all, func(a, b DirtyFile) int {
+		if c := cmp.Compare(b.ModTimeMs, a.ModTimeMs); c != 0 {
+			return c
 		}
-		return all[i].Path < all[j].Path
+		return cmp.Compare(a.Path, b.Path)
 	})
 	if limit > 0 && len(all) > limit {
 		all = all[:limit]
 	}
 	return total, all, true
-}
-
-// DetectWorktreeOverlaps compares dirty paths across multiple worktrees of the same repo
-// and reports files whose current bytes differ between checkouts.
-func DetectWorktreeOverlaps(worktreeRoots []string) []WorktreeOverlap {
-	ctx, cancel := context.WithTimeout(context.Background(), defaultGitInspectTimeout)
-	defer cancel()
-	return DetectWorktreeOverlapsContext(ctx, worktreeRoots, nil)
 }
 
 // DetectWorktreeOverlapsContext scans linked worktrees in parallel (reusing any precomputed checkout scans).
@@ -135,11 +119,13 @@ func DetectWorktreeOverlapsContext(ctx context.Context, worktreeRoots []string, 
 			continue
 		}
 		if !allContentsIdentical(roots, rel) {
-			sort.Strings(roots)
+			slices.Sort(roots)
 			overlaps = append(overlaps, WorktreeOverlap{FilePath: rel, Repos: roots})
 		}
 	}
-	sort.Slice(overlaps, func(i, j int) bool { return overlaps[i].FilePath < overlaps[j].FilePath })
+	slices.SortFunc(overlaps, func(a, b WorktreeOverlap) int {
+		return cmp.Compare(a.FilePath, b.FilePath)
+	})
 	return overlaps
 }
 
@@ -162,7 +148,7 @@ func allContentsIdentical(roots []string, rel string) bool {
 func hashFileSmall(abs string) (string, bool) {
 	fi, err := os.Lstat(abs)
 	if err != nil {
-		if os.IsNotExist(err) {
+		if errors.Is(err, os.ErrNotExist) {
 			return "absent", true
 		}
 		return "", false

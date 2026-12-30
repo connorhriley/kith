@@ -10,7 +10,7 @@ permissions:
   contents: read
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   go-test:
     strategy:
@@ -18,7 +18,7 @@ jobs:
       matrix:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -27,8 +27,25 @@ jobs:
         with:
           go-version-file: go.mod
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: runner.os == 'Linux'
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: extensions/editor/package-lock.json
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        if: runner.os == 'macOS'
+        with:
+          node-version: 24
+      - name: Check Go formatting and whitespace
+        if: runner.os == 'Linux'
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "Unformatted Go files (run gofmt -w .):"
+            echo "$unformatted"
+            exit 1
+          fi
+          git diff --check
       - name: Vet and test Go core with race detector
         run: go vet ./... && go test -race ./...
       - name: Cross-compile static binaries and check scripts
@@ -39,16 +56,16 @@ jobs:
           CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -ldflags="-s -w" -o /tmp/kith-linux-amd64  ./cmd/kith
           CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -ldflags="-s -w" -o /tmp/kith-linux-arm64  ./cmd/kith
           node --check bin/kith-npm.mjs
+          node --check plugins/kith/hooks/run.mjs
           bash -n install.sh
           node scripts/check-release-manifest.mjs
       - name: Build and test native macOS menu bar
         if: runner.os == 'macOS'
         run: node scripts/build-menubar.mjs && node scripts/test-menubar.mjs
-      - name: Check formatting and editor extension
+      - name: Build, test, and package editor extension
         if: runner.os == 'Linux'
         run: |
           go build -ldflags="-s -w" -o bin/kith ./cmd/kith
           npm --prefix extensions/editor ci --ignore-scripts --no-audit --no-fund
           npm --prefix extensions/editor run check
           npm --prefix extensions/editor run package
-          git diff --check

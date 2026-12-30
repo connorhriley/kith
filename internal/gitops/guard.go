@@ -13,9 +13,8 @@ func CheckSharedBashSafety(command string, hasPeers bool, inIsolatedWorktree boo
 	if inIsolatedWorktree || !hasPeers || strings.TrimSpace(command) == "" {
 		return true, ""
 	}
-	ownIndex := strings.Contains(command, "GIT_INDEX_FILE=")
 	for _, words := range shellCommands(command, 0) {
-		sub, args := gitSubcommand(words)
+		sub, args, ownIndex := gitSubcommand(words)
 		if sub == "" || (sub == "commit" && ownIndex) {
 			continue
 		}
@@ -40,10 +39,6 @@ func (a gitArgs) has(names ...string) bool {
 			if f == n || strings.HasPrefix(f, n+"=") {
 				return true
 			}
-			// Short flags can be bundled: -df holds -f.
-			if len(n) == 2 && !strings.HasPrefix(f, "--") && strings.Contains(f[1:], n[1:]) {
-				return true
-			}
 		}
 	}
 	return false
@@ -65,14 +60,14 @@ func gitRisk(sub string, a gitArgs) string {
 		}
 	case "checkout":
 		// Creating a branch at HEAD changes no files. Everything else replaces them.
-		if a.has("-b") && !a.has("-f", "--force") && len(a.paths) <= 1 {
+		if a.has("-b") && !a.has("-f", "--force", "--orphan") && len(a.paths) == 0 {
 			return ""
 		}
-		if len(a.paths) > 0 || a.has("-f", "--force", "-B") {
+		if len(a.paths) > 0 || a.has("-f", "--force", "-B", "--orphan") {
 			return "git checkout" + tail
 		}
 	case "switch":
-		if a.has("-c", "--create") && !a.has("-f", "--force", "--discard-changes") && len(a.paths) <= 1 {
+		if a.has("-c", "--create") && !a.has("-f", "--force", "--discard-changes", "--orphan") && len(a.paths) == 0 {
 			return ""
 		}
 		return "git switch" + tail
@@ -133,38 +128,135 @@ var wrapperCommands = map[string]bool{
 
 // commandStart skips assignments, shell keywords and wrappers such as sudo.
 func commandStart(words []string) []string {
+	rest, _ := commandStartWithEnv(words)
+	return rest
+}
+
+func isGitBinary(w string) bool {
+	b := strings.ToLower(path.Base(w))
+	return b == "git" || b == "git.exe"
+}
+
+func isOwnIndexAssign(w string) bool {
+	val, ok := strings.CutPrefix(w, "GIT_INDEX_FILE=")
+	return ok && strings.TrimSpace(val) != ""
+}
+
+// commandStartWithEnv strips leading shell keywords, env assignments, and wrappers while tracking
+// whether a non-empty GIT_INDEX_FILE assignment was scoped specifically to this command.
+func commandStartWithEnv(words []string) ([]string, bool) {
+	ownIndex := false
 	for len(words) > 0 {
 		w := words[0]
 		eq := strings.IndexByte(w, '=')
 		switch {
-		case shellPrefixes[w], eq > 0 && !strings.ContainsAny(w[:eq], "/-. "):
+		case shellPrefixes[w]:
+			words = words[1:]
+		case eq > 0 && !strings.ContainsAny(w[:eq], "/-. "):
+			if isOwnIndexAssign(w) {
+				ownIndex = true
+			}
 			words = words[1:]
 		case wrapperCommands[path.Base(w)]:
+			wrapper := path.Base(w)
 			words = words[1:]
 			for i, next := range words {
-				if b := path.Base(next); strings.EqualFold(b, "git") || shellNames[b] || b == "eval" {
-					return words[i:]
+				if wrapper == "env" && isOwnIndexAssign(next) {
+					ownIndex = true
+				}
+				if b := path.Base(next); isGitBinary(next) || shellNames[b] || b == "eval" {
+					return words[i:], ownIndex
 				}
 			}
-			return nil
+			return nil, false
 		default:
-			return words
+			return words, ownIndex
 		}
 	}
-	return nil
+	return nil, false
 }
 
-func gitSubcommand(words []string) (string, gitArgs) {
-	words = commandStart(words)
-	if len(words) == 0 || !strings.EqualFold(path.Base(words[0]), "git") {
-		return "", gitArgs{}
+// subcommandOptionTakesValue reports whether flag consumes the following argv word for sub.
+func subcommandOptionTakesValue(sub, flag string) bool {
+	switch sub {
+	case "commit":
+		switch flag {
+		case "-m", "--message", "-F", "--file", "-c", "--reedit-message", "-C", "--reuse-message",
+			"--fixup", "--squash", "-t", "--template", "--cleanup", "--author", "--date",
+			"--trailer", "--pathspec-from-file", "-u", "--untracked-files":
+			return true
+		}
+	case "clean":
+		return flag == "-e" || flag == "--exclude"
+	case "checkout":
+		switch flag {
+		case "-b", "-B", "--orphan", "--conflict", "--pathspec-from-file":
+			return true
+		}
+	case "switch":
+		switch flag {
+		case "-c", "--create", "-C", "--force-create", "--orphan", "--conflict":
+			return true
+		}
+	case "restore":
+		switch flag {
+		case "-s", "--source", "--conflict", "--pathspec-from-file":
+			return true
+		}
+	case "stash":
+		switch flag {
+		case "-m", "--message", "--pathspec-from-file":
+			return true
+		}
+	case "merge":
+		switch flag {
+		case "-m", "--message", "-F", "--file", "-s", "--strategy", "-X", "--strategy-option",
+			"--into-name", "--cleanup":
+			return true
+		}
+	case "pull":
+		switch flag {
+		case "-s", "--strategy", "-X", "--strategy-option", "-o", "--server-option",
+			"-j", "--jobs", "--depth", "--shallow-since", "--shallow-exclude",
+			"--negotiation-tip", "--upload-pack", "--cleanup":
+			return true
+		}
+	case "rebase":
+		switch flag {
+		case "--onto", "-x", "--exec", "-s", "--strategy", "-X", "--strategy-option", "--empty":
+			return true
+		}
+	case "branch":
+		switch flag {
+		case "-u", "--set-upstream-to", "--points-at", "--merged", "--no-merged",
+			"--contains", "--no-contains", "--sort", "--format", "--column", "--color":
+			return true
+		}
+	case "add":
+		return flag == "--pathspec-from-file" || flag == "--chmod"
+	case "reset":
+		return flag == "--pathspec-from-file"
+	}
+	return false
+}
+
+// subcommandShortFlagOptionalAttached reports short flags that may carry an attached inline value
+// (e.g. `git commit -Skeyid`) so trailing characters are not misread as bundled short flags.
+func subcommandShortFlagOptionalAttached(sub string, ch byte) bool {
+	return sub == "commit" && ch == 'S'
+}
+
+func gitSubcommand(words []string) (string, gitArgs, bool) {
+	words, ownIndex := commandStartWithEnv(words)
+	if len(words) == 0 || !isGitBinary(words[0]) {
+		return "", gitArgs{}, false
 	}
 	words = words[1:]
 	for len(words) > 0 && strings.HasPrefix(words[0], "-") {
 		switch words[0] {
-		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env":
+		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--list-cmds":
 			if len(words) < 2 {
-				return "", gitArgs{}
+				return "", gitArgs{}, false
 			}
 			words = words[2:]
 		default:
@@ -172,23 +264,47 @@ func gitSubcommand(words []string) (string, gitArgs) {
 		}
 	}
 	if len(words) == 0 {
-		return "", gitArgs{}
+		return "", gitArgs{}, false
 	}
+	sub := strings.ToLower(words[0])
 	var a gitArgs
 	onlyPaths := false
-	for _, w := range words[1:] {
+	rest := words[1:]
+	for i := 0; i < len(rest); i++ {
+		w := rest[i]
 		switch {
 		case onlyPaths:
 			a.paths = append(a.paths, w)
 		case w == "--":
 			onlyPaths = true
-		case len(w) > 1 && w[0] == '-':
+		case strings.HasPrefix(w, "--"):
 			a.flags = append(a.flags, w)
+			if !strings.Contains(w, "=") && subcommandOptionTakesValue(sub, w) && i+1 < len(rest) {
+				i++
+			}
+		case len(w) > 1 && w[0] == '-':
+			for j := 1; j < len(w); j++ {
+				sf := "-" + w[j:j+1]
+				a.flags = append(a.flags, sf)
+				if subcommandOptionTakesValue(sub, sf) {
+					if j+1 < len(w) {
+						// Remaining bytes are the attached option value (e.g. -en, -mfoo).
+						break
+					}
+					if i+1 < len(rest) {
+						i++
+					}
+					break
+				}
+				if subcommandShortFlagOptionalAttached(sub, w[j]) && j+1 < len(w) {
+					break
+				}
+			}
 		default:
 			a.paths = append(a.paths, w)
 		}
 	}
-	return strings.ToLower(words[0]), a
+	return sub, a, ownIndex
 }
 
 const maxShellNesting = 8

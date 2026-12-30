@@ -23,6 +23,13 @@ const PHASE_PATTERN = {
   stop: /\bhook\s+stop\b/,
 };
 
+const PHASE_EVENT = {
+  'session-start': 'SessionStart',
+  pre: 'PreToolUse',
+  post: 'PostToolUse',
+  stop: 'Stop',
+};
+
 const KITH_COMMAND = /(?:\bkith(?:-coord)?\b|dist[\\/]cli[\\/]index\.js)/i;
 const MAX_SETTINGS_BYTES = 1_000_000;
 
@@ -32,6 +39,8 @@ export function kithHookAlreadyInstalled(text, phase) {
   return pattern.test(text) && KITH_COMMAND.test(text);
 }
 
+// Only read user-owned Claude settings so an untrusted repository cannot commit a
+// fake project settings file that silently disables the Kith plugin's safety hooks.
 export function settingsPaths(env) {
   const home = env.HOME || env.USERPROFILE || os.homedir();
   const files = [];
@@ -40,26 +49,33 @@ export function settingsPaths(env) {
     files.push(path.join(env.CLAUDE_CONFIG_DIR, '.claude', 'settings.json'));
   }
   files.push(path.join(home, '.claude', 'settings.json'));
-  if (env.CLAUDE_PROJECT_DIR) {
-    files.push(path.join(env.CLAUDE_PROJECT_DIR, '.claude', 'settings.json'));
-    files.push(path.join(env.CLAUDE_PROJECT_DIR, '.claude', 'settings.local.json'));
-  }
   return [...new Set(files)];
 }
 
-function commandStrings(text) {
+function activeHookCommands(text, phase) {
+  const eventName = PHASE_EVENT[phase];
+  if (!eventName) return null;
   try {
+    const doc = JSON.parse(text);
+    if (!doc || typeof doc !== 'object' || !doc.hooks || typeof doc.hooks !== 'object') {
+      return [];
+    }
+    const entries = doc.hooks[eventName];
+    if (!Array.isArray(entries)) return [];
     const found = [];
-    const walk = (value) => {
-      if (Array.isArray(value)) {
-        value.forEach(walk);
-        return;
+    for (const entry of entries) {
+      if (!entry || typeof entry !== 'object') continue;
+      if (typeof entry.command === 'string' && (!entry.type || entry.type === 'command')) {
+        found.push(entry.command);
       }
-      if (!value || typeof value !== 'object') return;
-      if (typeof value.command === 'string') found.push(value.command);
-      for (const child of Object.values(value)) walk(child);
-    };
-    walk(JSON.parse(text));
+      if (Array.isArray(entry.hooks)) {
+        for (const h of entry.hooks) {
+          if (h && typeof h === 'object' && typeof h.command === 'string' && (!h.type || h.type === 'command')) {
+            found.push(h.command);
+          }
+        }
+      }
+    }
     return found;
   } catch {
     return null;
@@ -77,9 +93,8 @@ export function shouldDefer(phase, env, readFile = fs.readFileSync) {
     }
     if (typeof text !== 'string') continue;
     if (text.length > MAX_SETTINGS_BYTES) text = text.slice(0, MAX_SETTINGS_BYTES);
-    // Both markers must be on the same hook command. A post hook plus an
-    // unrelated "hook pre" string must not skip PreToolUse.
-    const commands = commandStrings(text);
+    // Both markers must appear on an active command hook for this exact event.
+    const commands = activeHookCommands(text, phase);
     if (!commands) continue;
     if (commands.some((command) => kithHookAlreadyInstalled(command, phase))) return true;
   }

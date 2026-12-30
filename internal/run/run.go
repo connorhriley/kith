@@ -110,10 +110,7 @@ func RunMutex(opts MutexOptions) int {
 	// Renew lease periodically while the supervised command runs.
 	renewDone := make(chan struct{})
 	go func() {
-		interval := ttl / 3
-		if interval < 2*time.Second {
-			interval = 2 * time.Second
-		}
+		interval := max(ttl/3, 2*time.Second)
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
@@ -254,8 +251,7 @@ func exitCode(err error) int {
 	if err == nil {
 		return 0
 	}
-	var ee *exec.ExitError
-	if errors.As(err, &ee) {
+	if ee, ok := errors.AsType[*exec.ExitError](err); ok {
 		return ee.ExitCode()
 	}
 	return 1

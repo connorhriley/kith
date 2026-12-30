@@ -11,6 +11,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/connorhriley/kith/internal/daemon"
 )
 
 func buildTestBinary(t *testing.T) string {
@@ -203,17 +205,67 @@ func TestBinaryEndToEndHooksCommitMCPAndMultiRepo(t *testing.T) {
 		t.Fatalf("kith_work with omitted scopeGlobs must not lock **:\n%s", statusB)
 	}
 
-	// 7. Doctor passes against live daemon & repo.
+	// 7. Doctor passes against live daemon & repo, and outside a Git repo too.
 	docOut, _, code := runCLI("", "doctor", repoA)
 	if code != 0 || !strings.Contains(docOut, "Kith doctor: passed") {
 		t.Fatalf("doctor failed (code=%d):\n%s", code, docOut)
+	}
+	nonRepoDir := t.TempDir()
+	docNonRepo, _, code := runCLI("", "doctor", nonRepoDir)
+	if code != 0 || !strings.Contains(docNonRepo, "Kith doctor: passed") {
+		t.Fatalf("doctor outside git repo should pass (code=%d):\n%s", code, docNonRepo)
+	}
+
+	// 7b. `kith <dir>` routes directly to status; `kith gc --dry-run` previews without mutating;
+	// `kith handoff write` parses flags after positional files; `kith worktree create <name>` uses positional name.
+	dirOut, dirErr, code := runCLI("", repoA)
+	if code != 0 || !strings.Contains(dirOut, "Kith") {
+		t.Fatalf("`kith <dir>` failed code=%d stderr=%q stdout=%q", code, dirErr, dirOut)
+	}
+	gcDryOut, gcDryErr, code := runCLI("", "gc", "--dry-run", repoA)
+	if code != 0 || !strings.Contains(gcDryOut, "Kith GC (dry-run):") {
+		t.Fatalf("`kith gc --dry-run` failed code=%d stderr=%q stdout=%q", code, gcDryErr, gcDryOut)
+	}
+	hoOut, hoErr, code := runCLI("", "handoff", "write", "src/a.ts", "--summary", "flag after file", "--repo", repoA)
+	if code != 0 || !strings.Contains(hoOut, "Recorded handoff") {
+		t.Fatalf("`kith handoff write` interspersed flags failed code=%d stderr=%q stdout=%q", code, hoErr, hoOut)
+	}
+	wtOut, wtErr, code := runCLI("", "worktree", "create", "named-feat", "--repo", repoA, "--json")
+	if code != 0 || !strings.Contains(wtOut, `"branch": "kith/named-feat"`) {
+		t.Fatalf("`kith worktree create <name>` failed code=%d stderr=%q stdout=%q", code, wtErr, wtOut)
+	}
+
+	// 7c. Global daemon enforcement mode governs `kith hook pre` when --enforcement is omitted.
+	dc := daemon.NewClient(sock)
+	var enfResp map[string]string
+	if err := dc.Call("config.set", map[string]string{"enforcement": "warn"}, &enfResp); err != nil {
+		t.Fatalf("config.set warn failed: %v", err)
+	}
+	// Agent A locks src/enf.ts; Agent B tries to edit under global warn mode -> allowed with warning!
+	enfFile := filepath.Join(repoA, "src", "enf.ts")
+	_ = os.WriteFile(enfFile, []byte("export const e = 1;\n"), 0o644)
+	pLock := fmt.Sprintf(`{"session_id":"enf-a","cwd":%q,"tool_name":"Edit","tool_input":{"file_path":%q}}`, repoA, enfFile)
+	if _, stderr, c := runCLI(pLock, "hook", "pre", "--client", "claude"); c != 0 {
+		t.Fatalf("enf-a lock failed code=%d stderr=%q", c, stderr)
+	}
+	pWarn := fmt.Sprintf(`{"session_id":"enf-b","cwd":%q,"tool_name":"Edit","tool_input":{"file_path":%q}}`, repoA, enfFile)
+	warnOut, warnErr, code := runCLI(pWarn, "hook", "pre", "--client", "claude")
+	if code != 0 || !strings.Contains(warnOut, "[KITH WARNING]") {
+		t.Fatalf("expected global warn mode to allow with warning, got code=%d stdout=%q stderr=%q", code, warnOut, warnErr)
+	}
+	if err := dc.Call("config.set", map[string]string{"enforcement": "block"}, &enfResp); err != nil {
+		t.Fatalf("config.set block failed: %v", err)
+	}
+	_, blockErr, code := runCLI(pWarn, "hook", "pre", "--client", "claude")
+	if code != 2 || !strings.Contains(blockErr, "[KITH LOCK GUARD]") {
+		t.Fatalf("expected global block mode to deny (code 2), got code=%d stderr=%q", code, blockErr)
 	}
 
 	// 8. 15-way parallel cold binary hook stress benchmark.
 	t0 := time.Now()
 	var wg sync.WaitGroup
 	wg.Add(15)
-	for i := 0; i < 15; i++ {
+	for i := range 15 {
 		i := i
 		go func() {
 			defer wg.Done()

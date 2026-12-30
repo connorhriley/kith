@@ -13,10 +13,14 @@ const readJson = (relativePath) => JSON.parse(fs.readFileSync(path.join(root, re
 
 const manifest = readJson('package.json');
 const editorManifest = readJson('extensions/editor/package.json');
+const pluginManifest = readJson('plugins/kith/.claude-plugin/plugin.json');
 const listing = readJson('server.json');
 const versionGo = fs.readFileSync(path.join(root, 'internal/version/version.go'), 'utf8');
 const goMatch = versionGo.match(/Version\s*=\s*"([^"]+)"/);
 if (!goMatch) fail('internal/version/version.go must declare Version = "X.Y.Z".');
+const homebrewFormula = fs.readFileSync(path.join(root, 'packaging/homebrew/kith.rb'), 'utf8');
+const formulaVersionMatch = homebrewFormula.match(/^\s*version\s+"([^"]+)"/m);
+if (!formulaVersionMatch) fail('packaging/homebrew/kith.rb must declare version "X.Y.Z".');
 
 const version = manifest.version;
 if (!/^\d+\.\d+\.\d+$/.test(version)) {
@@ -27,6 +31,15 @@ if (goMatch[1] !== version) {
 }
 if (editorManifest.version !== version) {
   fail(`extensions/editor/package.json version is ${editorManifest.version}, package.json is ${version}.`);
+}
+if (pluginManifest.version !== version) {
+  fail(`plugins/kith/.claude-plugin/plugin.json version is ${pluginManifest.version}, package.json is ${version}.`);
+}
+if (formulaVersionMatch[1] !== version) {
+  fail(`packaging/homebrew/kith.rb version is ${formulaVersionMatch[1]}, package.json is ${version}.`);
+}
+if (/releases\/download\/v\d+\.\d+\.\d+\//.test(homebrewFormula)) {
+  fail('packaging/homebrew/kith.rb hardcodes a release version tag in a download URL; use v#{version} instead.');
 }
 if (typeof manifest.mcpName !== 'string' || manifest.mcpName.length === 0) {
   fail('package.json mcpName is required so the MCP Registry can verify the npm package.');
@@ -42,6 +55,9 @@ if (listing.packages?.[0]?.identifier !== manifest.name) {
 }
 if (listing.packages?.[0]?.version !== version) {
   fail(`server.json package version is ${listing.packages?.[0]?.version}, package.json is ${version}.`);
+}
+if (listing.packages?.[0]?.registryType !== 'npm' || listing.packages?.[0]?.transport?.type !== 'stdio') {
+  fail('server.json packages[0] must specify registryType "npm" and transport.type "stdio".');
 }
 if (listing.$schema !== schemaUrl) {
   fail(`server.json $schema must be ${schemaUrl}.`);

@@ -1,8 +1,11 @@
 package install
 
 import (
+	"bytes"
 	_ "embed"
 	"encoding/json"
+	"encoding/xml"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -10,6 +13,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"time"
 
@@ -21,7 +25,7 @@ import (
 //go:embed appicon.icns
 var appIconICNS []byte
 
-// CheckResult represents one pass/fail item from install or doctor.
+// CheckResult represents one pass/fail item from install, uninstall, or doctor.
 type CheckResult struct {
 	Name   string `json:"name"`
 	OK     bool   `json:"ok"`
@@ -33,6 +37,40 @@ type Report struct {
 	OK     bool          `json:"ok"`
 	Binary string        `json:"binary"`
 	Checks []CheckResult `json:"checks"`
+}
+
+type jsonMCPTarget struct {
+	name            string
+	path            string
+	key             string
+	createIfMissing bool
+}
+
+func jsonMCPTargets(home string) []jsonMCPTarget {
+	return []jsonMCPTarget{
+		{"claude-code-mcp", filepath.Join(home, ".claude.json"), "mcpServers", true},
+		{"claude-desktop-mcp", filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"), "mcpServers", false},
+		{"cursor-mcp", filepath.Join(home, ".cursor", "mcp.json"), "mcpServers", false},
+		{"antigravity-mcp", filepath.Join(home, ".gemini", "config", "mcp_config.json"), "mcpServers", false},
+	}
+}
+
+func buildReport(bin string, checks []CheckResult) Report {
+	allOK := true
+	for _, c := range checks {
+		if !c.OK {
+			allOK = false
+			break
+		}
+	}
+	return Report{OK: allOK, Binary: bin, Checks: checks}
+}
+
+func detailForMode(dryRun bool, liveDetail, dryDetail string) string {
+	if dryRun {
+		return dryDetail
+	}
+	return liveDetail
 }
 
 // StableBinaryPath resolves a Homebrew Cellar path to its stable symlink
@@ -76,46 +114,38 @@ func Install(targetDir string, dryRun bool) Report {
 		"command": bin,
 		"args":    []string{"mcp"},
 	}
-	jsonTargets := []struct {
-		name string
-		path string
-		key  string
-	}{
-		{"claude-code-mcp", filepath.Join(home, ".claude.json"), "mcpServers"},
-		{"claude-desktop-mcp", filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json"), "mcpServers"},
-		{"cursor-mcp", filepath.Join(home, ".cursor", "mcp.json"), "mcpServers"},
-		{"antigravity-mcp", filepath.Join(home, ".gemini", "config", "mcp_config.json"), "mcpServers"},
-	}
-	for _, t := range jsonTargets {
-		if _, err := os.Stat(filepath.Dir(t.path)); err != nil && !strings.HasSuffix(t.name, "claude-code-mcp") {
-			continue
+	for _, t := range jsonMCPTargets(home) {
+		if !t.createIfMissing {
+			if _, err := os.Stat(filepath.Dir(t.path)); err != nil {
+				continue
+			}
 		}
 		err := upsertJSONMCP(t.path, t.key, mcpEntry, dryRun)
-		add(t.name, err, t.path)
+		add(t.name, err, detailForMode(dryRun, t.path, "would configure "+t.path))
 	}
 
 	// 2. Codex TOML MCP config.
 	codexPath := filepath.Join(home, ".codex", "config.toml")
 	if _, err := os.Stat(filepath.Dir(codexPath)); err == nil {
 		err := upsertCodexTOML(codexPath, bin, dryRun)
-		add("codex-mcp", err, codexPath)
+		add("codex-mcp", err, detailForMode(dryRun, codexPath, "would configure "+codexPath))
 	}
 
 	// 3. Global Claude Code hooks (~/.claude/settings.json).
 	claudeSettings := filepath.Join(home, ".claude", "settings.json")
-	add("claude-hooks", upsertClaudeHooks(claudeSettings, bin, dryRun), claudeSettings)
+	add("claude-hooks", upsertClaudeHooks(claudeSettings, bin, dryRun), detailForMode(dryRun, claudeSettings, "would configure "+claudeSettings))
 
 	// 4. Global Cursor hooks (~/.cursor/hooks.json).
 	if _, err := os.Stat(filepath.Join(home, ".cursor")); err == nil {
 		cursorHooks := filepath.Join(home, ".cursor", "hooks.json")
-		add("cursor-hooks", upsertCursorHooks(cursorHooks, bin, dryRun), cursorHooks)
+		add("cursor-hooks", upsertCursorHooks(cursorHooks, bin, dryRun), detailForMode(dryRun, cursorHooks, "would configure "+cursorHooks))
 	}
 
 	// 5. macOS LaunchAgent for kith daemon + optional kith-menubar (skipped in KITH_HOME test sandboxes).
 	if runtime.GOOS == "darwin" && os.Getenv("KITH_HOME") == "" {
 		plist := filepath.Join(home, "Library", "LaunchAgents", "dev.kith.daemon.plist")
 		err := installDaemonLaunchAgent(plist, bin, dryRun)
-		add("daemon-autostart", err, plist)
+		add("daemon-autostart", err, detailForMode(dryRun, plist, "would install "+plist))
 
 		menubarBin := filepath.Join(filepath.Dir(bin), "kith-menubar")
 		if fi, statErr := os.Stat(menubarBin); statErr == nil && !fi.IsDir() {
@@ -129,7 +159,7 @@ func Install(targetDir string, dryRun bool) Report {
 			}
 			radarPlist := filepath.Join(home, "Library", "LaunchAgents", "dev.kith.radar.plist")
 			rErr := installRadarLaunchAgent(radarPlist, launchBin, watchDir, bin, dryRun)
-			add("menubar-autostart", rErr, radarPlist)
+			add("menubar-autostart", rErr, detailForMode(dryRun, radarPlist, "would install "+radarPlist))
 		}
 	}
 
@@ -138,74 +168,112 @@ func Install(targetDir string, dryRun bool) Report {
 		dc := daemon.NewClient("")
 		err := dc.EnsureRunning()
 		add("daemon-live", err, version.SocketPath())
+	} else {
+		add("daemon-live", nil, "would start daemon at "+version.SocketPath())
 	}
 
-	allOK := true
-	for _, c := range checks {
-		if !c.OK {
-			allOK = false
-		}
-	}
-	return Report{OK: allOK, Binary: bin, Checks: checks}
+	return buildReport(bin, checks)
 }
 
-// Uninstall removes Kith's MCP entries, hooks, and daemon LaunchAgent cleanly without disturbing user config.
+// Uninstall removes Kith's MCP entries, hooks, macOS LaunchAgents, and Kith.app cleanly
+// without disturbing non-Kith user configuration.
 func Uninstall(dryRun bool) Report {
 	home := version.HomeDir()
 	var checks []CheckResult
 	add := func(name string, err error, detail string) {
-		checks = append(checks, CheckResult{Name: name, OK: err == nil, Detail: detail})
-	}
-
-	for _, t := range []struct {
-		name string
-		path string
-	}{
-		{"claude-code-mcp", filepath.Join(home, ".claude.json")},
-		{"claude-desktop-mcp", filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")},
-		{"cursor-mcp", filepath.Join(home, ".cursor", "mcp.json")},
-		{"antigravity-mcp", filepath.Join(home, ".gemini", "config", "mcp_config.json")},
-	} {
-		if _, err := os.Stat(t.path); err == nil {
-			err := removeJSONMCP(t.path, dryRun)
-			add(t.name, err, "removed kith entry")
+		if err != nil {
+			checks = append(checks, CheckResult{Name: name, OK: false, Detail: err.Error()})
+		} else {
+			checks = append(checks, CheckResult{Name: name, OK: true, Detail: detail})
 		}
 	}
 
+	// 1. Remove JSON MCP entries.
+	for _, t := range jsonMCPTargets(home) {
+		if _, err := os.Stat(t.path); err == nil {
+			removed, err := removeJSONMCP(t.path, t.key, dryRun)
+			if err != nil || removed {
+				add(t.name, err, detailForMode(dryRun, "removed kith entry from "+t.path, "would remove kith entry from "+t.path))
+			}
+		}
+	}
+
+	// 2. Remove Codex TOML MCP section.
+	codexPath := filepath.Join(home, ".codex", "config.toml")
+	if _, err := os.Stat(codexPath); err == nil {
+		removed, err := removeCodexTOML(codexPath, dryRun)
+		if err != nil || removed {
+			add("codex-mcp", err, detailForMode(dryRun, "removed kith section from "+codexPath, "would remove kith section from "+codexPath))
+		}
+	}
+
+	// 3. Remove Claude Code hooks.
+	claudeSettings := filepath.Join(home, ".claude", "settings.json")
+	if _, err := os.Stat(claudeSettings); err == nil {
+		removed, err := removeClaudeHooks(claudeSettings, dryRun)
+		if err != nil || removed {
+			add("claude-hooks", err, detailForMode(dryRun, "removed kith hooks from "+claudeSettings, "would remove kith hooks from "+claudeSettings))
+		}
+	}
+
+	// 4. Remove Cursor hooks.
+	cursorHooks := filepath.Join(home, ".cursor", "hooks.json")
+	if _, err := os.Stat(cursorHooks); err == nil {
+		removed, err := removeCursorHooks(cursorHooks, dryRun)
+		if err != nil || removed {
+			add("cursor-hooks", err, detailForMode(dryRun, "removed kith hooks from "+cursorHooks, "would remove kith hooks from "+cursorHooks))
+		}
+	}
+
+	// 5. Unload macOS LaunchAgents and remove Kith.app bundle.
 	if runtime.GOOS == "darwin" && os.Getenv("KITH_HOME") == "" {
 		domain := fmt.Sprintf("gui/%d", os.Getuid())
-		plist := filepath.Join(home, "Library", "LaunchAgents", "dev.kith.daemon.plist")
-		if _, err := os.Stat(plist); err == nil && !dryRun {
-			_ = exec.Command("launchctl", "bootout", domain, plist).Run()
-			_ = os.Remove(plist)
+		for _, agent := range []struct {
+			name  string
+			plist string
+		}{
+			{"daemon-autostart", filepath.Join(home, "Library", "LaunchAgents", "dev.kith.daemon.plist")},
+			{"menubar-autostart", filepath.Join(home, "Library", "LaunchAgents", "dev.kith.radar.plist")},
+		} {
+			if _, err := os.Stat(agent.plist); err == nil {
+				var rmErr error
+				if !dryRun {
+					_ = exec.Command("launchctl", "bootout", domain, agent.plist).Run()
+					if err := os.Remove(agent.plist); err != nil && !errors.Is(err, os.ErrNotExist) {
+						rmErr = err
+					}
+				}
+				add(agent.name, rmErr, detailForMode(dryRun, "unloaded and removed "+agent.plist, "would unload and remove "+agent.plist))
+			}
 		}
-		add("daemon-autostart", nil, "unloaded")
 
-		radarPlist := filepath.Join(home, "Library", "LaunchAgents", "dev.kith.radar.plist")
-		if _, err := os.Stat(radarPlist); err == nil && !dryRun {
-			_ = exec.Command("launchctl", "bootout", domain, radarPlist).Run()
-			_ = os.Remove(radarPlist)
+		appDir := filepath.Join(version.StateDir(), "Kith.app")
+		if _, err := os.Stat(appDir); err == nil {
+			var rmErr error
+			if !dryRun {
+				rmErr = os.RemoveAll(appDir)
+			}
+			add("menubar-app", rmErr, detailForMode(dryRun, "removed "+appDir, "would remove "+appDir))
 		}
 	}
 
+	// 6. Stop running daemon.
 	if !dryRun {
 		dc := daemon.NewClient("")
 		var ignored map[string]any
 		_ = dc.Call("shutdown", nil, &ignored)
+	} else {
+		add("daemon-stop", nil, "would shut down running daemon")
 	}
 
-	allOK := true
-	for _, c := range checks {
-		if !c.OK {
-			allOK = false
-		}
-	}
-	return Report{OK: allOK, Binary: StableBinaryPath(), Checks: checks}
+	return buildReport(StableBinaryPath(), checks)
 }
 
-// Doctor verifies Kith binary, git, live daemon RPC latency, SQLite store, and repository discovery.
+// Doctor verifies Kith binary, git, live daemon RPC latency, SQLite store, installed hooks/MCP
+// configs, and repository discovery.
 func Doctor(targetDir, sockPath string) Report {
 	bin := StableBinaryPath()
+	home := version.HomeDir()
 	var checks []CheckResult
 
 	checks = append(checks, CheckResult{Name: "binary", OK: true, Detail: fmt.Sprintf("%s (%s %s/%s)", bin, version.Version, runtime.GOOS, runtime.GOARCH)})
@@ -217,26 +285,32 @@ func Doctor(targetDir, sockPath string) Report {
 	}
 
 	dc := daemon.NewClient(sockPath)
-	t0 := time.Now()
 	if err := dc.EnsureRunning(); err != nil {
 		checks = append(checks, CheckResult{Name: "daemon", OK: false, Detail: err.Error()})
-	} else if ping, err := dc.Ping(); err != nil {
-		checks = append(checks, CheckResult{Name: "daemon", OK: false, Detail: err.Error()})
 	} else {
-		elapsed := time.Since(t0)
-		checks = append(checks, CheckResult{
-			Name:   "daemon",
-			OK:     true,
-			Detail: fmt.Sprintf("pid %d, v%s (%s)", ping.PID, ping.Version, elapsed.Round(100*time.Microsecond)),
-		})
-		if fi, err := os.Stat(ping.DBPath); err == nil {
+		// Measure RPC latency after ensuring the daemon is up so startup time isn't conflated with ping latency.
+		t0 := time.Now()
+		if ping, err := dc.Ping(); err != nil {
+			checks = append(checks, CheckResult{Name: "daemon", OK: false, Detail: err.Error()})
+		} else {
+			elapsed := time.Since(t0)
 			checks = append(checks, CheckResult{
-				Name:   "state-db",
+				Name:   "daemon",
 				OK:     true,
-				Detail: fmt.Sprintf("%s (%.2f MB)", ping.DBPath, float64(fi.Size())/(1024*1024)),
+				Detail: fmt.Sprintf("pid %d, v%s (%s RPC)", ping.PID, ping.Version, elapsed.Round(100*time.Microsecond)),
 			})
+			if fi, err := os.Stat(ping.DBPath); err == nil {
+				checks = append(checks, CheckResult{
+					Name:   "state-db",
+					OK:     true,
+					Detail: fmt.Sprintf("%s (%.2f MB)", ping.DBPath, float64(fi.Size())/(1024*1024)),
+				})
+			}
 		}
 	}
+
+	// Verify installed client configs when present (detect stale/broken binary paths).
+	checks = append(checks, checkInstalledConfigs(home)...)
 
 	if targetDir != "" {
 		if layout, err := repo.Discover(targetDir); err == nil {
@@ -244,25 +318,115 @@ func Doctor(targetDir, sockPath string) Report {
 		} else if kids := repo.DiscoverChildren(targetDir); len(kids) > 0 {
 			checks = append(checks, CheckResult{Name: "workspace", OK: true, Detail: fmt.Sprintf("%s (%d repos)", targetDir, len(kids))})
 		} else {
-			checks = append(checks, CheckResult{Name: "repository", OK: false, Detail: "not a git repository"})
+			checks = append(checks, CheckResult{Name: "repository", OK: true, Detail: "outside a Git repository (global daemon ready)"})
 		}
 	}
 
-	allOK := true
-	for _, c := range checks {
-		if !c.OK {
-			allOK = false
+	return buildReport(bin, checks)
+}
+
+func checkInstalledConfigs(home string) []CheckResult {
+	var out []CheckResult
+
+	// Claude hooks check if ~/.claude/settings.json exists.
+	claudeSettings := filepath.Join(home, ".claude", "settings.json")
+	if doc, err := readJSONObject(claudeSettings); err == nil && len(doc) > 0 {
+		if hasKithHooksInDoc(doc, []string{"SessionStart", "PreToolUse", "PostToolUse", "Stop"}) {
+			out = append(out, CheckResult{Name: "claude-hooks", OK: true, Detail: claudeSettings})
+		} else {
+			out = append(out, CheckResult{Name: "claude-hooks", OK: true, Detail: "not configured (run `kith install` to enable)"})
 		}
 	}
-	return Report{OK: allOK, Binary: bin, Checks: checks}
+
+	// Cursor hooks check if ~/.cursor/hooks.json exists.
+	cursorHooks := filepath.Join(home, ".cursor", "hooks.json")
+	if doc, err := readJSONObject(cursorHooks); err == nil && len(doc) > 0 {
+		if hasKithHooksInDoc(doc, []string{"sessionStart", "preToolUse", "postToolUse", "stop"}) {
+			out = append(out, CheckResult{Name: "cursor-hooks", OK: true, Detail: cursorHooks})
+		} else {
+			out = append(out, CheckResult{Name: "cursor-hooks", OK: true, Detail: "not configured (run `kith install` to enable)"})
+		}
+	}
+
+	// Verify configured MCP binary paths exist when kith is registered.
+	for _, t := range jsonMCPTargets(home) {
+		doc, err := readJSONObject(t.path)
+		if err != nil || len(doc) == 0 {
+			continue
+		}
+		servers, _ := doc[t.key].(map[string]any)
+		entry, _ := servers["kith"].(map[string]any)
+		if entry == nil {
+			continue
+		}
+		cmdStr, _ := entry["command"].(string)
+		if filepath.IsAbs(cmdStr) {
+			if _, statErr := os.Stat(cmdStr); statErr != nil {
+				out = append(out, CheckResult{Name: t.name, OK: false, Detail: fmt.Sprintf("stale binary path %q in %s (run `kith install`)", cmdStr, t.path)})
+				continue
+			}
+		}
+		out = append(out, CheckResult{Name: t.name, OK: true, Detail: t.path})
+	}
+
+	return out
+}
+
+func hasKithHooksInDoc(doc map[string]any, events []string) bool {
+	hooksMap, _ := doc["hooks"].(map[string]any)
+	if hooksMap == nil {
+		return false
+	}
+	for _, ev := range events {
+		items, _ := hooksMap[ev].([]any)
+		if slices.ContainsFunc(items, isKithHookEntry) {
+			return true
+		}
+	}
+	return false
+}
+
+func readJSONObject(filePath string) (map[string]any, error) {
+	doc := make(map[string]any)
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return doc, nil
+		}
+		return nil, err
+	}
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return doc, nil
+	}
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		return nil, fmt.Errorf("parse %s: %w", filePath, err)
+	}
+	return doc, nil
+}
+
+func isKithHookEntry(item any) bool {
+	raw, _ := json.Marshal(item)
+	s := string(raw)
+	return strings.Contains(s, "kith") && strings.Contains(s, "hook ")
+}
+
+func filterNonKithHooks(items []any) ([]any, int) {
+	filtered := make([]any, 0, len(items))
+	removed := 0
+	for _, item := range items {
+		if isKithHookEntry(item) {
+			removed++
+			continue
+		}
+		filtered = append(filtered, item)
+	}
+	return filtered, removed
 }
 
 func upsertJSONMCP(filePath, sectionKey string, entry map[string]any, dryRun bool) error {
-	doc := make(map[string]any)
-	if raw, err := os.ReadFile(filePath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("parse %s: %w", filePath, err)
-		}
+	doc, err := readJSONObject(filePath)
+	if err != nil {
+		return err
 	}
 	servers, _ := doc[sectionKey].(map[string]any)
 	if servers == nil {
@@ -276,30 +440,32 @@ func upsertJSONMCP(filePath, sectionKey string, entry map[string]any, dryRun boo
 	return writeJSONAtomic(filePath, doc)
 }
 
-func removeJSONMCP(filePath string, dryRun bool) error {
-	raw, err := os.ReadFile(filePath)
+func removeJSONMCP(filePath, sectionKey string, dryRun bool) (bool, error) {
+	doc, err := readJSONObject(filePath)
 	if err != nil {
-		return nil
+		return false, err
 	}
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		return err
+	if sectionKey == "" {
+		sectionKey = "mcpServers"
 	}
-	if servers, ok := doc["mcpServers"].(map[string]any); ok {
-		delete(servers, "kith")
-		if !dryRun {
-			return writeJSONAtomic(filePath, doc)
-		}
+	servers, ok := doc[sectionKey].(map[string]any)
+	if !ok {
+		return false, nil
 	}
-	return nil
+	if _, exists := servers["kith"]; !exists {
+		return false, nil
+	}
+	delete(servers, "kith")
+	if dryRun {
+		return true, nil
+	}
+	return true, writeJSONAtomic(filePath, doc)
 }
 
 func upsertClaudeHooks(filePath, bin string, dryRun bool) error {
-	doc := make(map[string]any)
-	if raw, err := os.ReadFile(filePath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("parse %s: %w", filePath, err)
-		}
+	doc, err := readJSONObject(filePath)
+	if err != nil {
+		return err
 	}
 	hooksMap, _ := doc["hooks"].(map[string]any)
 	if hooksMap == nil {
@@ -308,14 +474,7 @@ func upsertClaudeHooks(filePath, bin string, dryRun bool) error {
 	quoted := shellQuote(bin)
 	setHook := func(event, matcher, cmd string) {
 		existing, _ := hooksMap[event].([]any)
-		filtered := make([]any, 0, len(existing)+1)
-		for _, item := range existing {
-			raw, _ := json.Marshal(item)
-			if strings.Contains(string(raw), "kith") && strings.Contains(string(raw), "hook ") {
-				continue
-			}
-			filtered = append(filtered, item)
-		}
+		filtered, _ := filterNonKithHooks(existing)
 		entry := map[string]any{
 			"hooks": []map[string]any{
 				{"type": "command", "command": cmd},
@@ -338,12 +497,14 @@ func upsertClaudeHooks(filePath, bin string, dryRun bool) error {
 	return writeJSONAtomic(filePath, doc)
 }
 
+func removeClaudeHooks(filePath string, dryRun bool) (bool, error) {
+	return removeHooksFromJSON(filePath, []string{"SessionStart", "PreToolUse", "PostToolUse", "Stop"}, dryRun)
+}
+
 func upsertCursorHooks(filePath, bin string, dryRun bool) error {
-	doc := make(map[string]any)
-	if raw, err := os.ReadFile(filePath); err == nil && len(strings.TrimSpace(string(raw))) > 0 {
-		if err := json.Unmarshal(raw, &doc); err != nil {
-			return fmt.Errorf("parse %s: %w", filePath, err)
-		}
+	doc, err := readJSONObject(filePath)
+	if err != nil {
+		return err
 	}
 	doc["version"] = 1
 	hooksMap, _ := doc["hooks"].(map[string]any)
@@ -353,14 +514,7 @@ func upsertCursorHooks(filePath, bin string, dryRun bool) error {
 	quoted := shellQuote(bin)
 	setHook := func(event, cmd string) {
 		existing, _ := hooksMap[event].([]any)
-		filtered := make([]any, 0, len(existing)+1)
-		for _, item := range existing {
-			raw, _ := json.Marshal(item)
-			if strings.Contains(string(raw), "kith") && strings.Contains(string(raw), "hook ") {
-				continue
-			}
-			filtered = append(filtered, item)
-		}
+		filtered, _ := filterNonKithHooks(existing)
 		filtered = append(filtered, map[string]any{"command": cmd})
 		hooksMap[event] = filtered
 	}
@@ -375,13 +529,58 @@ func upsertCursorHooks(filePath, bin string, dryRun bool) error {
 	return writeJSONAtomic(filePath, doc)
 }
 
+func removeCursorHooks(filePath string, dryRun bool) (bool, error) {
+	return removeHooksFromJSON(filePath, []string{"sessionStart", "preToolUse", "postToolUse", "stop"}, dryRun)
+}
+
+func removeHooksFromJSON(filePath string, events []string, dryRun bool) (bool, error) {
+	doc, err := readJSONObject(filePath)
+	if err != nil {
+		return false, err
+	}
+	hooksMap, ok := doc["hooks"].(map[string]any)
+	if !ok || hooksMap == nil {
+		return false, nil
+	}
+	totalRemoved := 0
+	for _, ev := range events {
+		existing, ok := hooksMap[ev].([]any)
+		if !ok {
+			continue
+		}
+		filtered, removed := filterNonKithHooks(existing)
+		if removed == 0 {
+			continue
+		}
+		totalRemoved += removed
+		if len(filtered) == 0 {
+			delete(hooksMap, ev)
+		} else {
+			hooksMap[ev] = filtered
+		}
+	}
+	if totalRemoved == 0 {
+		return false, nil
+	}
+	if len(hooksMap) == 0 {
+		delete(doc, "hooks")
+	} else {
+		doc["hooks"] = hooksMap
+	}
+	if dryRun {
+		return true, nil
+	}
+	return true, writeJSONAtomic(filePath, doc)
+}
+
+var codexKithSectionRe = regexp.MustCompile(`(?ms)^\[mcp_servers\.kith\]\r?\n.*?(?:^\[|\z)`)
+
 func upsertCodexTOML(filePath, bin string, dryRun bool) error {
 	raw, _ := os.ReadFile(filePath)
 	content := string(raw)
 	section := fmt.Sprintf("[mcp_servers.kith]\ncommand = %q\nargs = [\"mcp\"]\n", bin)
 
-	re := regexp.MustCompile(`(?ms)^\[mcp_servers\.kith\]\n.*?(?:^\[|\z)`)
-	if loc := re.FindStringIndex(content); loc != nil {
+	if loc := codexKithSectionRe.FindStringIndex(content); loc != nil {
 		end := loc[1]
 		if end > loc[0] && content[end-1] == '[' {
 			end--
@@ -405,9 +604,56 @@ func upsertCodexTOML(filePath, bin string, dryRun bool) error {
 	return os.WriteFile(filePath, []byte(content), 0o600)
 }
 
+func removeCodexTOML(filePath string, dryRun bool) (bool, error) {
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	content := string(raw)
+	loc := codexKithSectionRe.FindStringIndex(content)
+	if loc == nil {
+		return false, nil
+	}
+	end := loc[1]
+	if end > loc[0] && content[end-1] == '[' {
+		end--
+	}
+	before := strings.TrimRight(content[:loc[0]], "\r\n")
+	after := strings.TrimLeft(content[end:], "\r\n")
+	var updated string
+	switch {
+	case before == "" && after == "":
+		updated = ""
+	case before == "":
+		updated = after
+	case after == "":
+		updated = before + "\n"
+	default:
+		updated = before + "\n\n" + after
+	}
+	if dryRun {
+		return true, nil
+	}
+	return true, os.WriteFile(filePath, []byte(updated), 0o600)
+}
+
+func xmlEscape(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
+func daemonLogPath() string {
+	return filepath.Join(version.StateDir(), "logs", "kith-daemon.log")
+}
+
 // daemonLaunchAgentPlist renders the kithd LaunchAgent. ProcessType is Interactive because every
 // agent edit waits on this daemon; launchd throttles CPU and disk I/O for jobs that leave it unset.
 func daemonLaunchAgentPlist(bin string) string {
+	logPath := xmlEscape(daemonLogPath())
 	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -426,28 +672,59 @@ func daemonLaunchAgentPlist(bin string) string {
   <key>ProcessType</key>
   <string>Interactive</string>
   <key>StandardOutPath</key>
-  <string>/tmp/kith-daemon.log</string>
+  <string>%s</string>
   <key>StandardErrorPath</key>
-  <string>/tmp/kith-daemon.log</string>
+  <string>%s</string>
 </dict>
 </plist>
-`, bin)
+`, xmlEscape(bin), logPath, logPath)
 }
 
-func installDaemonLaunchAgent(plistPath, bin string, dryRun bool) error {
-	plist := daemonLaunchAgentPlist(bin)
+func radarLaunchAgentPlist(menubarBin, watchDir, kithBin string) string {
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.kith.radar</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>%s</string>
+    <string>%s</string>
+    <string>--daemon</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+</dict>
+</plist>
+`, xmlEscape(menubarBin), xmlEscape(watchDir), xmlEscape(kithBin))
+}
+
+func writeAndLoadLaunchAgent(plistPath, content string, dryRun bool) error {
 	if dryRun {
 		return nil
 	}
 	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
 		return err
 	}
-	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
+	if err := os.WriteFile(plistPath, []byte(content), 0o644); err != nil {
 		return err
 	}
 	domain := fmt.Sprintf("gui/%d", os.Getuid())
 	_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
 	return exec.Command("launchctl", "bootstrap", domain, plistPath).Run()
+}
+
+func installDaemonLaunchAgent(plistPath, bin string, dryRun bool) error {
+	if !dryRun {
+		if err := os.MkdirAll(filepath.Dir(daemonLogPath()), 0o700); err != nil {
+			return err
+		}
+	}
+	return writeAndLoadLaunchAgent(plistPath, daemonLaunchAgentPlist(bin), dryRun)
 }
 
 // ensureMacAppBundle creates or atomically updates <stateDir>/Kith.app so macOS treats
@@ -468,6 +745,7 @@ func ensureMacAppBundle(stateDir, menubarBin string, dryRun bool) (string, error
 		return "", err
 	}
 
+	escVer := xmlEscape(version.Version)
 	infoPlist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -500,7 +778,7 @@ func ensureMacAppBundle(stateDir, menubarBin string, dryRun bool) (string, error
   <true/>
 </dict>
 </plist>
-`, version.Version, version.Version)
+`, escVer, escVer)
 
 	if err := os.WriteFile(filepath.Join(contentsDir, "Info.plist"), []byte(infoPlist), 0o644); err != nil {
 		return "", err
@@ -551,38 +829,7 @@ func ensureMacAppBundle(stateDir, menubarBin string, dryRun bool) (string, error
 }
 
 func installRadarLaunchAgent(plistPath, menubarBin, watchDir, kithBin string, dryRun bool) error {
-	plist := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
-<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-<plist version="1.0">
-<dict>
-  <key>Label</key>
-  <string>dev.kith.radar</string>
-  <key>ProgramArguments</key>
-  <array>
-    <string>%s</string>
-    <string>%s</string>
-    <string>%s</string>
-    <string>--daemon</string>
-  </array>
-  <key>RunAtLoad</key>
-  <true/>
-  <key>KeepAlive</key>
-  <true/>
-</dict>
-</plist>
-`, menubarBin, watchDir, kithBin)
-	if dryRun {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(plistPath), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(plistPath, []byte(plist), 0o644); err != nil {
-		return err
-	}
-	domain := fmt.Sprintf("gui/%d", os.Getuid())
-	_ = exec.Command("launchctl", "bootout", domain, plistPath).Run()
-	return exec.Command("launchctl", "bootstrap", domain, plistPath).Run()
+	return writeAndLoadLaunchAgent(plistPath, radarLaunchAgentPlist(menubarBin, watchDir, kithBin), dryRun)
 }
 
 func writeJSONAtomic(filePath string, doc any) error {
@@ -602,7 +849,26 @@ func writeJSONAtomic(filePath string, doc any) error {
 }
 
 func shellQuote(s string) string {
-	if !strings.ContainsAny(s, " \t'\"\\$") {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') {
+			continue
+		}
+		switch c {
+		case '_', '@', '%', '+', '=', ':', ',', '.', '/', '-':
+			continue
+		default:
+			safe = false
+		}
+		if !safe {
+			break
+		}
+	}
+	if safe {
 		return s
 	}
 	return "'" + strings.ReplaceAll(s, "'", "'\\''") + "'"

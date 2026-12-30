@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+unformatted="$(gofmt -l .)"
+if [ -n "$unformatted" ]; then
+  echo "Unformatted Go files (run gofmt -w .):" >&2
+  echo "$unformatted" >&2
+  exit 1
+fi
+
+git diff --cached --check
+go vet ./...
+node scripts/check-release-manifest.mjs

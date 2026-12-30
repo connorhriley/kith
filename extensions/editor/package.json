@@ -2,7 +2,7 @@
   "name": "kith",
   "displayName": "Kith",
   "description": "Live coordination sidebar, explorer ownership badges, diagnostics, and native MCP setup for parallel coding agents in VS Code and Cursor.",
-  "version": "0.5.2",
+  "version": "0.5.3",
   "publisher": "kith-coord",
   "license": "MIT",
   "icon": "icon.png",
@@ -92,10 +92,6 @@
         "title": "Kith: Clear Stale Conflicts"
       },
       {
-        "command": "kith.runRepair",
-        "title": "Kith: Repair Coordination State"
-      },
-      {
         "command": "kith.installGlobal",
         "title": "Kith: Install Global Hooks & Autostart"
       }
@@ -157,27 +153,11 @@
           "scope": "machine",
           "description": "Optional absolute path to the Kith Go binary. Otherwise auto-detected from ~/.local/share/kith/bin/kith, Homebrew, or PATH."
         },
-        "kith.nodePath": {
-          "type": "string",
-          "default": "",
-          "scope": "machine",
-          "description": "Deprecated alias for kith.binaryPath."
-        },
         "kith.mcp.enabled": {
           "type": "boolean",
           "default": true,
           "scope": "window",
           "description": "Offer the bundled Kith MCP server through the editor. Existing Kith configurations are preserved."
-        },
-        "kith.mcp.profile": {
-          "type": "string",
-          "enum": [
-            "compact",
-            "full"
-          ],
-          "default": "compact",
-          "scope": "window",
-          "description": "MCP tool surface offered by Kith: compact (6 composite tools, lower token overhead) or full (18 granular tools)."
         },
         "kith.statusIntervalSeconds": {
           "type": "integer",

@@ -86,3 +86,19 @@ func TestCreateEnvCarryoverRefuseDirtyAndRemove(t *testing.T) {
 		t.Fatalf("expected only primary checkout after remove, got %d", len(entries))
 	}
 }
+
+func TestWorktreeRejectsGitOptionInjection(t *testing.T) {
+	t.Setenv("KITH_STATE_DIR", filepath.Join(t.TempDir(), "state"))
+	layout := initRepoForWorktree(t)
+
+	for _, badRef := range []string{"--orphan", "--lock", "--detach", "-f", "--no-checkout"} {
+		if _, err := Create(layout, "sess-bad", badRef); err == nil {
+			t.Fatalf("expected Create to reject baseRef %q", badRef)
+		}
+	}
+	for _, badPath := range []string{"--force", "-f", ""} {
+		if err := Remove(layout, badPath, "", false); err == nil {
+			t.Fatalf("expected Remove to reject wtPath %q", badPath)
+		}
+	}
+}

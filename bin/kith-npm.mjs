@@ -78,6 +78,7 @@ async function downloadVerifiedAsset(baseUrl, sumsText, assetName, destPath) {
   if (!expected) {
     throw new Error(`Missing SHA-256 checksum for ${assetName} in SHA256SUMS.txt.`);
   }
+  process.stderr.write(`[kith] Downloading ${assetName} (v${VERSION})...\n`);
   const bytes = await fetchBuffer(`${baseUrl}/${assetName}`);
   const actual = createHash('sha256').update(bytes).digest('hex');
   if (actual !== expected) {
@@ -88,11 +89,40 @@ async function downloadVerifiedAsset(baseUrl, sumsText, assetName, destPath) {
   fs.writeFileSync(tmp, bytes, { mode: 0o755 });
   fs.chmodSync(tmp, 0o755);
   fs.renameSync(tmp, destPath);
+  process.stderr.write(`[kith] Verified ${assetName} (${(bytes.length / (1024 * 1024)).toFixed(1)} MB, SHA-256 ok).\n`);
+}
+
+async function ensureMacMenubar(binPath, baseUrl, sumsText) {
+  if (process.platform !== 'darwin') return;
+  const menubarDest = path.join(path.dirname(binPath), 'kith-menubar');
+  if (isExecutable(menubarDest)) return;
+  try {
+    const sums = sumsText ?? (await fetchBuffer(`${baseUrl}/SHA256SUMS.txt`)).toString('utf8');
+    await downloadVerifiedAsset(baseUrl, sums, 'kith-menubar', menubarDest);
+  } catch (err) {
+    // Non-fatal: CLI/daemon/hooks still install cleanly without the menu bar helper.
+    process.stderr.write(
+      `[kith] Skipping optional macOS menu bar helper: ${err instanceof Error ? err.message : String(err)}\n`
+    );
+  }
 }
 
 async function ensureBinary(args) {
+  const home = process.env.KITH_HOME || os.homedir();
+  const cacheDir = path.join(home, '.local', 'share', 'kith', 'cache', `v${VERSION}`);
+  const destBin = path.join(cacheDir, 'kith');
+  const baseUrl = `https://github.com/${REPO}/releases/download/v${VERSION}`;
+
   const existing = resolveExistingBinary();
-  if (existing) return existing;
+  if (existing) {
+    // If `kith` was already cached or installed earlier (for example via `kith doctor`),
+    // still fetch the companion macOS menu bar binary on `kith install` unless running from source checkout.
+    const localBin = path.join(pkgRoot, 'bin', 'kith');
+    if (args[0] === 'install' && existing !== localBin && !process.env.KITH_BINARY?.trim()) {
+      await ensureMacMenubar(existing, baseUrl, null);
+    }
+    return existing;
+  }
 
   const asset = platformAssetName();
   if (!asset) {
@@ -103,24 +133,12 @@ async function ensureBinary(args) {
     process.exit(1);
   }
 
-  const home = process.env.KITH_HOME || os.homedir();
-  const cacheDir = path.join(home, '.local', 'share', 'kith', 'cache', `v${VERSION}`);
-  const destBin = path.join(cacheDir, 'kith');
-  const baseUrl = `https://github.com/${REPO}/releases/download/v${VERSION}`;
-
   const sumsText = (await fetchBuffer(`${baseUrl}/SHA256SUMS.txt`)).toString('utf8');
   await downloadVerifiedAsset(baseUrl, sumsText, asset, destBin);
 
   // When running `kith install` on macOS, also fetch the companion universal menu bar binary.
-  if (process.platform === 'darwin' && args[0] === 'install') {
-    const menubarDest = path.join(cacheDir, 'kith-menubar');
-    if (!isExecutable(menubarDest)) {
-      try {
-        await downloadVerifiedAsset(baseUrl, sumsText, 'kith-menubar', menubarDest);
-      } catch {
-        // Non-fatal: CLI/daemon/hooks still install cleanly without the menu bar helper.
-      }
-    }
+  if (args[0] === 'install') {
+    await ensureMacMenubar(destBin, baseUrl, sumsText);
   }
   return destBin;
 }

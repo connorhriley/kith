@@ -42,7 +42,7 @@ func initTempGitRepo(t *testing.T) string {
 	if err := os.WriteFile(filepath.Join(dir, "src", "shared.ts"), []byte("export const shared = 1;\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	for i := 0; i < 25; i++ {
+	for i := range 25 {
 		p := filepath.Join(dir, "src", fmt.Sprintf("file-%d.ts", i))
 		if err := os.WriteFile(p, []byte("export const x = 1;\n"), 0o644); err != nil {
 			t.Fatal(err)
@@ -93,11 +93,9 @@ func TestStress50ConcurrentHooksOverUnixSocket(t *testing.T) {
 	var wg sync.WaitGroup
 
 	// 25 workers race for the same shared file (exactly 1 must win, 24 must be denied).
-	for i := 0; i < 25; i++ {
+	for i := range 25 {
 		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			c := NewClient(sockPath)
 			var resp engine.PreHookResponse
 			err := c.Call("hook.pre", engine.PreHookRequest{
@@ -117,15 +115,13 @@ func TestStress50ConcurrentHooksOverUnixSocket(t *testing.T) {
 			} else if resp.ExitCode == 2 {
 				sharedDenies.Add(1)
 			}
-		}()
+		})
 	}
 
 	// 25 workers concurrently claim disjoint files (all 25 must succeed).
-	for i := 0; i < 25; i++ {
+	for i := range 25 {
 		i := i
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			c := NewClient(sockPath)
 			var resp engine.PreHookResponse
 			err := c.Call("hook.pre", engine.PreHookRequest{
@@ -143,7 +139,7 @@ func TestStress50ConcurrentHooksOverUnixSocket(t *testing.T) {
 			if resp.Allowed {
 				disjointWins.Add(1)
 			}
-		}()
+		})
 	}
 
 	wg.Wait()

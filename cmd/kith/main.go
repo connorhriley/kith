@@ -108,6 +108,9 @@ func run(args []string) int {
 	case "uninstall":
 		return cmdUninstall(subArgs)
 	default:
+		if fi, err := os.Stat(args[0]); err == nil && fi.IsDir() {
+			return cmdStatus(append([]string{args[0]}, subArgs...))
+		}
 		fmt.Fprintf(os.Stderr, "Unknown command: %s\nRun `kith help` for usage.\n", args[0])
 		return 1
 	}
@@ -151,7 +154,7 @@ func cmdHook(args []string) int {
 	tool := fs.String("tool", "", "Tool name")
 	file := fs.String("file", "", "File path")
 	cmd := fs.String("cmd", "", "Shell command")
-	enforcement := fs.String("enforcement", "block", "Enforcement mode (block, warn, off)")
+	enforcement := fs.String("enforcement", "", "Enforcement mode override (block, warn, off; default: daemon setting)")
 	sock := fs.String("socket", "", "Daemon socket path")
 	_ = fs.Bool("auto", true, "Auto-session mode (always enabled in Go daemon)")
 	if err := parseFlags(fs, args[1:]); err != nil {
@@ -447,7 +450,7 @@ func cmdHandoff(args []string) int {
 		repoDir := fs.String("repo", "", "Repository path")
 		asJSON := fs.Bool("json", false, "Output JSON")
 		sock := fs.String("socket", "", "Daemon socket path")
-		if err := fs.Parse(args[1:]); err != nil {
+		if err := parseFlags(fs, args[1:]); err != nil {
 			return 2
 		}
 		target := *repoDir
@@ -558,7 +561,7 @@ func cmdGC(args []string) int {
 	days := fs.Int("days", 14, "Retention window in days")
 	repoFlag := fs.String("repo", "", "Repository path")
 	asJSON := fs.Bool("json", false, "Output JSON")
-	_ = fs.Bool("dry-run", false, "Accepted for compatibility")
+	dryRun := fs.Bool("dry-run", false, "Preview records that would be pruned without modifying state")
 	sock := fs.String("socket", "", "Daemon socket path")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
@@ -569,18 +572,23 @@ func cmdGC(args []string) int {
 	}
 	dc := daemon.NewClient(*sock)
 	var out struct {
+		DryRun bool          `json:"dryRun,omitempty"`
 		Reaped int           `json:"reaped"`
 		Stats  store.GCStats `json:"stats"`
 	}
 	if err := dc.Call("gc", map[string]any{
 		"repoDir":   target,
 		"staleDays": *days,
+		"dryRun":    *dryRun,
 	}, &out); err != nil {
 		fmt.Fprintf(os.Stderr, "kith gc: %v\n", err)
 		return 1
 	}
 	if *asJSON {
 		printJSON(out)
+	} else if *dryRun {
+		fmt.Printf("Kith GC (dry-run): would reap %d dead session(s); would prune %d locks, %d sessions, %d tasks, %d handoffs, %d events.\n",
+			out.Reaped, out.Stats.PrunedLocks, out.Stats.PrunedSessions, out.Stats.PrunedTasks, out.Stats.PrunedHandoffs, out.Stats.PrunedEvents)
 	} else {
 		fmt.Printf("Kith GC: reaped %d dead session(s); pruned %d locks, %d sessions, %d tasks, %d handoffs, %d events.\n",
 			out.Reaped, out.Stats.PrunedLocks, out.Stats.PrunedSessions, out.Stats.PrunedTasks, out.Stats.PrunedHandoffs, out.Stats.PrunedEvents)
@@ -646,6 +654,9 @@ func cmdUninstall(args []string) int {
 		printJSON(rep)
 	} else {
 		fmt.Print(cli.FormatReportHuman("Kith uninstall", rep))
+	}
+	if !rep.OK {
+		return 1
 	}
 	return 0
 }

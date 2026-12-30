@@ -42,7 +42,7 @@ async function fixture(options = {}) {
     registered: [],
     unregistered: [],
     output: '',
-    bar: { text: '', tooltip: '', backgroundColor: undefined },
+    bar: { text: '', tooltip: '', backgroundColor: undefined, accessibilityInformation: undefined },
     commands: new Map(),
     executed: [],
     webviewProvider: null,
@@ -52,6 +52,7 @@ async function fixture(options = {}) {
     configListeners: [],
   };
   let fleetDecorations = options.fleetDecorations !== false;
+  let configuredBin = options.badBinary ? path.join(temp, 'missing-kith') : kithBin;
 
   class Disposable {
     constructor(fn = () => {}) { this.fn = fn; }
@@ -72,7 +73,6 @@ async function fixture(options = {}) {
   class ThemeColor { constructor(id) { this.id = id; } }
   const Uri = { file: (p) => ({ scheme: 'file', fsPath: p }) };
 
-  const configuredBin = options.badBinary ? path.join(temp, 'missing-kith') : kithBin;
   const config = {
     get: (key, fallback) =>
       key === 'mcp.enabled' ? true
@@ -94,6 +94,8 @@ async function fixture(options = {}) {
         set tooltip(v) { events.bar.tooltip = v; },
         set backgroundColor(v) { events.bar.backgroundColor = v; },
         set command(v) { events.bar.command = v; },
+        set accessibilityInformation(v) { events.bar.accessibilityInformation = v; },
+        get accessibilityInformation() { return events.bar.accessibilityInformation; },
         show() {},
         dispose() {},
       }),
@@ -140,6 +142,11 @@ async function fixture(options = {}) {
   const setFleetDecorations = (enabled) => {
     fleetDecorations = enabled;
     for (const fn of events.configListeners) fn({ affectsConfiguration: (k) => k === 'kith.fleetDecorations' });
+  };
+
+  const setBinaryPath = (nextBin) => {
+    configuredBin = nextBin;
+    for (const fn of events.configListeners) fn({ affectsConfiguration: (k) => k === 'kith.binaryPath' });
   };
 
   if (options.cursor) {
@@ -226,7 +233,7 @@ async function fixture(options = {}) {
     fs.rmSync(sockDir, { recursive: true, force: true });
   }
 
-  return { root, home, sockPath, events, api, close, setFleetDecorations };
+  return { root, home, sockPath, events, api, close, setFleetDecorations, setBinaryPath };
 }
 
 test('VS Code registration uses the native Go kith binary without creating repo-local state', async () => {
@@ -406,6 +413,8 @@ test('Session states classify blocked, ready for review, working, and idle truth
   const html = mod.renderWebviewShell({
     trusted: true,
     hasWorkspace: true,
+    initialized: true,
+    error: null,
     mcpStatus: 'Ready',
     setup: { claudeHooks: true, cursorHooks: true, autostart: false },
     repos: [vm],
@@ -416,4 +425,67 @@ test('Session states classify blocked, ready for review, working, and idle truth
   });
   assert.equal(html.includes('\u2014'), false, 'Webview HTML must not contain em dashes');
   assert.equal(html.includes('@keyframes'), false, 'Webview styles must not use decorative pulse animations');
+  assert.match(html, /role="status"[^>]*aria-live="polite"/, 'Webview must expose polite live region');
+  assert.match(html, /role="alert"[^>]*aria-live="assertive"/, 'Webview must expose assertive alert region');
+  assert.match(html, /<main id="root"/, 'Webview must use main landmark');
+  assert.match(html, /@media \(forced-colors: active\)/, 'Webview styles must support forced-colors');
+  assert.match(html, /var\(--vscode-font-size/, 'Webview styles must respect VS Code font size');
+  assert.match(html, /min-height:\s*24px/, 'Buttons must meet 24px minimum target size');
+});
+
+test('openClaimFile blocks symlink escape and untrusted roots; unchanged polls skip rebuilds; binaryPath recovers', async () => {
+  const f = await fixture({ badBinary: true });
+  try {
+    // Missing binary must surface error in sidebar payload and status bar accessibility label.
+    assert.ok(f.events.webviewProvider.provider.getPayload().error, 'Expected startup error in sidebar payload');
+    assert.match(f.events.bar.accessibilityInformation?.label ?? '', /Kith error|unavailable/i);
+
+    // Updating kith.binaryPath clears the failed lookup cache and recovers without reload.
+    f.setBinaryPath(kithBin);
+    await f.api.refresh();
+    assert.equal(f.api.getSnapshot().complete, true);
+    assert.equal(f.events.webviewProvider.provider.getPayload().error, null);
+
+    // Wire a mock visible webview and verify unchanged refresh does not re-post state or re-fire decorations.
+    let messageHandler = null;
+    const mockView = {
+      visible: true,
+      webview: {
+        options: {},
+        html: '',
+        postMessage: (m) => { f.events.postedMessages.push(m); return Promise.resolve(true); },
+        onDidReceiveMessage: (fn) => { messageHandler = fn; return { dispose() {} }; },
+      },
+      onDidChangeVisibility: () => ({ dispose() {} }),
+      onDidDispose: () => ({ dispose() {} }),
+    };
+    f.events.webviewProvider.provider.resolveWebviewView(mockView);
+    const postsBefore = f.events.postedMessages.length;
+    const decsBefore = f.events.decorationFires;
+    await f.api.refresh();
+    assert.equal(f.events.postedMessages.length, postsBefore, 'Unchanged poll must not re-post webview state');
+    assert.equal(f.events.decorationFires, decsBefore, 'Unchanged poll must not re-invalidate decorations');
+
+    // Create an outside secret file and a symlink inside the repo pointing to it.
+    const outsideDir = fs.mkdtempSync(path.join(os.tmpdir(), 'kith-outside-'));
+    const secretFile = path.join(outsideDir, 'secret.txt');
+    fs.writeFileSync(secretFile, 'top-secret\n');
+    const linkPath = path.join(f.root, 'escape-link.txt');
+    fs.symlinkSync(secretFile, linkPath);
+    try {
+      // Symlink escape must be refused.
+      await messageHandler({ type: 'openFile', repoRoot: f.root, pattern: 'escape-link.txt' });
+      // Arbitrary root outside workspace must be refused.
+      await messageHandler({ type: 'openFile', repoRoot: outsideDir, pattern: 'secret.txt' });
+      assert.equal(f.events.executed.filter((e) => e.name === 'vscode.open').length, 0, 'Must block symlink and arbitrary-root opens');
+
+      // Legitimate in-repo file opens normally.
+      await messageHandler({ type: 'openFile', repoRoot: f.root, pattern: 'work.mjs' });
+      assert.equal(f.events.executed.filter((e) => e.name === 'vscode.open').length, 1);
+    } finally {
+      fs.rmSync(outsideDir, { recursive: true, force: true });
+    }
+  } finally {
+    await f.close();
+  }
 });

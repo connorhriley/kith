@@ -1,6 +1,6 @@
 version: 2
 updates:
-  - package-ecosystem: npm
+  - package-ecosystem: gomod
     directory: /
     schedule:
       interval: weekly
@@ -9,12 +9,6 @@ updates:
         update-types:
           - minor
           - patch
-    ignore:
-      # Engines are Node 22.13 or 24+. @types/node 23+ describes APIs those
-      # runtimes do not have, so a green typecheck would not mean the code runs.
-      - dependency-name: "@types/node"
-        update-types:
-          - version-update:semver-major
   - package-ecosystem: npm
     directory: /extensions/editor
     schedule:

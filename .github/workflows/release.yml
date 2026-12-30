@@ -36,7 +36,11 @@ jobs:
     name: Build release binaries and VSIX
     needs: ci
     runs-on: macos-latest
-    timeout-minutes: 25
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -47,6 +51,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: extensions/editor/package-lock.json
       - name: Cross-compile Go static binaries
         run: |
           mkdir -p artifacts
@@ -67,6 +73,10 @@ jobs:
           cd artifacts
           shasum -a 256 kith-darwin-arm64 kith-darwin-amd64 kith-linux-amd64 kith-linux-arm64 kith-menubar kith-editor.vsix > SHA256SUMS.txt
           cat SHA256SUMS.txt
+      - name: Attest release binary provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: artifacts/kith-*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
         with:
           name: kith-release-artifacts
@@ -210,6 +220,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 24
+          cache: npm
+          cache-dependency-path: extensions/editor/package-lock.json
       - name: Detect marketplace tokens
         id: tokens
         env:
@@ -218,12 +230,15 @@ jobs:
         run: |
           if [ -n "$VSCE_PAT" ]; then echo "vsce=true" >> "$GITHUB_OUTPUT"; else echo "vsce=false" >> "$GITHUB_OUTPUT"; fi
           if [ -n "$OVSX_PAT" ]; then echo "ovsx=true" >> "$GITHUB_OUTPUT"; else echo "ovsx=false" >> "$GITHUB_OUTPUT"; fi
+      - name: Install lockfile-pinned VSCE CLI
+        if: steps.tokens.outputs.vsce == 'true'
+        run: npm --prefix extensions/editor ci --ignore-scripts --no-audit --no-fund
       - name: Publish to VS Code Marketplace
         if: steps.tokens.outputs.vsce == 'true'
         env:
           VSCE_PAT: ${{ secrets.VSCE_PAT }}
         working-directory: extensions/editor
-        run: npx --yes @vscode/vsce publish --no-dependencies --packagePath ../../artifacts/kith-editor.vsix
+        run: ./node_modules/.bin/vsce publish --no-dependencies --packagePath ../../artifacts/kith-editor.vsix
       - name: Publish to Open VSX
         if: steps.tokens.outputs.ovsx == 'true'
         env:

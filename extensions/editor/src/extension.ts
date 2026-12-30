@@ -1,4 +1,5 @@
 import * as vscode from 'vscode';
+import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { resolveKithBinary, runJson, runText, existingKith, globalSetupSummary } from './runtime';
@@ -7,10 +8,12 @@ import {
   buildFleetViewModel,
   ClaimDecorationProvider,
   deriveAgentSessionState,
+  emptyFleetSnapshot,
   fetchFleetStatus,
   normalizeClaimPattern,
   summarizeFleet,
   type FleetSnapshot,
+  type FleetViewModelRepo,
 } from './fleet';
 import { FleetWebviewProvider, renderWebviewShell } from './webview';
 
@@ -35,16 +38,24 @@ export interface WorkspaceSnapshot {
   fleet: FleetSnapshot[];
 }
 
+function safeRealpath(target: string): string | null {
+  try {
+    return fs.realpathSync.native(path.resolve(target));
+  } catch {
+    return null;
+  }
+}
+
 export function activate(context: vscode.ExtensionContext) {
   const output = vscode.window.createOutputChannel('Kith');
   const bar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 20);
   bar.command = 'kith.showFleet';
   bar.text = '$(shield) Kith';
+  bar.accessibilityInformation = { label: 'Kith coordination status', role: 'button' };
   bar.show();
 
   const stopped = new AbortController();
   const changed = new vscode.EventEmitter<void>();
-  const launcher = '';
 
   let runtime: Promise<string> | undefined;
   let registration: vscode.Disposable | undefined;
@@ -70,13 +81,20 @@ export function activate(context: vscode.ExtensionContext) {
   const decorations = new ClaimDecorationProvider();
   const showFleet = () => vscode.commands.executeCommand('kith.fleet.focus');
   const folders = () => (vscode.workspace.workspaceFolders ?? []).filter((folder) => folder.uri.scheme === 'file');
-  const node = () =>
-    (runtime ??= resolveKithBinary(
-      vscode.workspace.getConfiguration('kith').inspect<string>('binaryPath')?.globalValue
-        ?? vscode.workspace.getConfiguration('kith').inspect<string>('nodePath')?.globalValue
-        ?? '',
-      context.extensionPath
-    ));
+
+  const resolveBinary = (): Promise<string> => {
+    if (!runtime) {
+      const configured =
+        vscode.workspace.getConfiguration('kith').inspect<string>('binaryPath')?.globalValue ?? '';
+      runtime = resolveKithBinary(configured, context.extensionPath).catch((err) => {
+        // Never cache failed lookups so installing Kith or updating settings recovers immediately.
+        runtime = undefined;
+        throw err;
+      });
+    }
+    return runtime;
+  };
+
   const cursorApi = () => (vscode as typeof vscode & { cursor?: { mcp?: CursorMcp } }).cursor?.mcp;
 
   const configurationFiles = (): string[] => {
@@ -93,16 +111,51 @@ export function activate(context: vscode.ExtensionContext) {
     ];
   };
 
+  function allowedRoots(): Set<string> {
+    const roots = new Set<string>();
+    for (const folder of folders()) {
+      const real = safeRealpath(folder.uri.fsPath);
+      if (real) roots.add(real);
+    }
+    for (const fleet of snapshot.fleet) {
+      const realRepo = safeRealpath(fleet.root);
+      if (realRepo) roots.add(realRepo);
+      for (const wt of fleet.worktrees ?? []) {
+        const realWt = safeRealpath(wt.path);
+        if (realWt) roots.add(realWt);
+      }
+      for (const agent of fleet.agents) {
+        if (agent.worktree_path) {
+          const realAgentWt = safeRealpath(agent.worktree_path);
+          if (realAgentWt) roots.add(realAgentWt);
+        }
+      }
+    }
+    return roots;
+  }
+
   async function openClaimFile(repoRoot: string, pattern: string): Promise<boolean> {
     if (!vscode.workspace.isTrusted || !repoRoot || !pattern) return false;
     const clean = normalizeClaimPattern(pattern);
     if (!clean || /[*?]/.test(clean) || !vscode.Uri?.file) return false;
-    const resolvedRoot = path.resolve(repoRoot);
-    const fullPath = path.resolve(resolvedRoot, clean);
-    const rel = path.relative(resolvedRoot, fullPath);
-    if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
-    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(fullPath));
+    const realRoot = safeRealpath(repoRoot);
+    if (!realRoot || !allowedRoots().has(realRoot)) return false;
+
+    const fullPath = path.resolve(realRoot, clean);
+    const lexicalRel = path.relative(realRoot, fullPath);
+    if (lexicalRel.startsWith('..') || path.isAbsolute(lexicalRel)) return false;
+
+    const realTarget = safeRealpath(fullPath);
+    if (!realTarget) return false;
+    const realRel = path.relative(realRoot, realTarget);
+    if (realRel.startsWith('..') || path.isAbsolute(realRel)) return false;
+
+    await vscode.commands.executeCommand('vscode.open', vscode.Uri.file(realTarget));
     return true;
+  }
+
+  function resolveTargetRepo(explicitRoot?: string): string | undefined {
+    return explicitRoot ?? webviewProvider.getSelectedRepo() ?? folders()[0]?.uri.fsPath;
   }
 
   async function clearAgentSession(item?: {
@@ -117,184 +170,189 @@ export function activate(context: vscode.ExtensionContext) {
       'Release Session'
     );
     if (choice !== 'Release Session') return false;
-    const executable = await node();
-    await runText(executable, launcher, ['--repo', item.repoRoot, 'session', 'clear', item.agentId], stopped.signal);
-    await refresh();
-    return true;
-  }
-
-  async function clearConflicts(repoRoot?: string): Promise<boolean> {
-    const target = repoRoot ?? folders()[0]?.uri.fsPath;
-    if (!vscode.workspace.isTrusted || !target) return false;
-    const choice = await vscode.window.showWarningMessage?.(
-      'Clear recorded conflict markers for this repository? Only do this after resolving overlapping edits.',
-      { modal: true },
-      'Clear Conflicts'
-    );
-    if (choice !== 'Clear Conflicts') return false;
-    const executable = await node();
-    await runText(executable, launcher, ['--repo', target, 'session', 'clear', '--conflicts'], stopped.signal);
-    await refresh();
-    return true;
-  }
-
-  async function runRepair(repoRoot?: string): Promise<boolean> {
-    const target = repoRoot ?? folders()[0]?.uri.fsPath;
-    if (!vscode.workspace.isTrusted || !target) return false;
-    const executable = await node();
-    const preview = await runJson(executable, launcher, ['repair', '--dry-run', '--json', '--repo', target], stopped.signal);
-    if (preview.action === 'healthy' || preview.action === 'missing') {
-      void vscode.window.showInformationMessage?.(`Kith repair: ${preview.reason ?? 'state is healthy.'}`);
-      await refresh();
-      return false;
-    }
-    if (preview.action === 'refused') {
-      void vscode.window.showWarningMessage?.(`Kith repair refused: ${preview.reason ?? 'manual inspection required.'}`);
-      return false;
-    }
-    const choice = await vscode.window.showWarningMessage?.(
-      `Repair Kith state? ${preview.reason ?? ''} A backup will be saved outside the repository.`,
-      { modal: true },
-      'Repair State'
-    );
-    if (choice !== 'Repair State') return false;
-    const result = await runJson(executable, launcher, ['repair', '--json', '--repo', target], stopped.signal);
-    const detail = result.reason ?? (Array.isArray(result.notes) ? result.notes[0] : undefined) ?? result.action;
-    void vscode.window.showInformationMessage?.(`Kith repair: ${detail}`);
-    await refresh();
-    return Boolean(result.ok);
-  }
-
-  async function runAudit(repoRoot?: string) {
-    if (!vscode.workspace.isTrusted || !folders().length) {
-      output.replace('Open a trusted local workspace before running Kith audit.\n');
-      output.show(true);
-      return [];
-    }
-    webviewProvider.setBusy('Running audit...');
+    webviewProvider.setBusy('Releasing session...');
     try {
-      const executable = await node();
-      const targets = repoRoot ? [repoRoot] : folders().map((folder) => folder.uri.fsPath);
-      const reports = [];
-      const sections: string[] = [];
-
-      for (const target of targets) {
-        const report = await runJson(executable, launcher, ['audit', '--json', '--repo', target], stopped.signal);
-        reports.push(report);
-        const c = report.coordination ?? {};
-        const g = report.git ?? {};
-        const lines = [
-          `Kith audit | ${report.repository ?? target} | last ${report.windowDays ?? 14} day(s)`,
-          c.available
-            ? `  Events: ${c.eventCount ?? 0} | blocked claims: ${c.deniedClaims ?? 0} | conflicts: ${c.conflicts ?? 0} | merge failures: ${c.mergeFailures ?? 0}`
-            : `  Coordination state: ${c.state === 'missing' ? 'none yet' : (c.error ?? 'unavailable')}`,
-          ...(Array.isArray(c.topConflictFiles) && c.topConflictFiles.length
-            ? [
-                '  Hottest conflict files:',
-                ...c.topConflictFiles.slice(0, 5).map((row: { count: number; file: string }) => `    ${row.count}x ${row.file}`),
-              ]
-            : []),
-          g.available
-            ? `  Git: ${g.commits ?? 0} commit(s), ${g.mergeCommits ?? 0} merge(s), ${g.revertCommits ?? 0} revert(s) on HEAD`
-            : '  Git history unavailable.',
-          ...(Array.isArray(g.crossBranchFiles) && g.crossBranchFiles.length
-            ? [
-                '  Cross-branch rework risk:',
-                ...g.crossBranchFiles
-                  .slice(0, 5)
-                  .map((row: { file: string; branches: string[] }) => `    ${row.file} (${row.branches.join(', ')})`),
-              ]
-            : []),
-        ];
-        sections.push(lines.join('\n'));
-      }
-
-      output.replace(`${sections.join('\n\n')}\n`);
-      if (reports[0]) {
-        webviewProvider.setDiagnostic({
-          kind: 'audit',
-          repoRoot: reports[0].repository ?? targets[0],
-          generatedAt: Date.now(),
-          data: reports[0],
-        });
-      }
-      return reports;
+      const executable = await resolveBinary();
+      await runText(executable, ['--repo', item.repoRoot, 'session', 'clear', item.agentId], stopped.signal);
+      await refresh();
+      return true;
+    } catch (error) {
+      void vscode.window.showErrorMessage?.(`Kith release failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
     } finally {
       webviewProvider.setBusy(null);
     }
   }
 
-  async function runDoctor(repoRoot?: string) {
+  async function clearConflicts(repoRoot?: string): Promise<boolean> {
+    const target = resolveTargetRepo(repoRoot);
+    if (!vscode.workspace.isTrusted || !target) return false;
+    const choice = await vscode.window.showWarningMessage?.(
+      'Clear active sessions and conflict state for this repository? Only do this after resolving overlapping edits.',
+      { modal: true },
+      'Clear Conflicts'
+    );
+    if (choice !== 'Clear Conflicts') return false;
+    webviewProvider.setBusy('Clearing conflicts...');
+    try {
+      const executable = await resolveBinary();
+      await runText(executable, ['--repo', target, 'session', 'clear'], stopped.signal);
+      await refresh();
+      return true;
+    } catch (error) {
+      void vscode.window.showErrorMessage?.(`Kith clear failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    } finally {
+      webviewProvider.setBusy(null);
+    }
+  }
+
+  async function runDiagnosticCommand(
+    kind: 'audit' | 'doctor',
+    busyLabel: string,
+    formatReport: (report: Record<string, any>, target: string) => string,
+    repoRoot?: string
+  ) {
     if (!vscode.workspace.isTrusted || !folders().length) {
-      output.replace('Open a trusted local workspace before running Kith doctor.\n');
+      output.replace(`Open a trusted local workspace before running Kith ${kind}.\n`);
       output.show(true);
       return [];
     }
-    webviewProvider.setBusy('Running health check...');
+    webviewProvider.setBusy(busyLabel);
     try {
-      const executable = await node();
-      const targets = repoRoot ? [repoRoot] : folders().map((folder) => folder.uri.fsPath);
-      const reports = [];
-      const sections: string[] = [];
+      const executable = await resolveBinary();
+      const target = resolveTargetRepo(repoRoot);
+      const targets = target ? [target] : folders().map((folder) => folder.uri.fsPath);
+      const reports = await Promise.all(
+        targets.map((t) => runJson(executable, [kind, '--json', '--repo', t], stopped.signal))
+      );
+      const sections = reports.map((report, i) => formatReport(report, targets[i]));
+      output.replace(`${sections.join('\n\n')}\n`);
+      if (reports[0]) {
+        const panelRoot = typeof reports[0].repository === 'string'
+          ? reports[0].repository
+          : (reports[0].repository?.root ?? targets[0]);
+        webviewProvider.setDiagnostic({
+          kind,
+          repoRoot: panelRoot,
+          generatedAt: Date.now(),
+          data: reports[0],
+        });
+      }
+      return reports;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      output.replace(`Kith ${kind} failed: ${message}\n`);
+      void vscode.window.showErrorMessage?.(`Kith ${kind} failed: ${message}`);
+      return [];
+    } finally {
+      webviewProvider.setBusy(null);
+    }
+  }
 
-      for (const target of targets) {
-        const report = await runJson(executable, launcher, ['doctor', '--json', '--repo', target], stopped.signal);
-        reports.push(report);
+  async function runAudit(repoRoot?: string) {
+    return runDiagnosticCommand(
+      'audit',
+      'Running audit...',
+      (report, target) => {
+        const topConflicts = Array.isArray(report.topConflictFiles) ? report.topConflictFiles : [];
+        const crossBranch = Array.isArray(report.crossBranchFiles) ? report.crossBranchFiles : [];
+        const hotspots = Array.isArray(report.hotspotFiles) ? report.hotspotFiles : [];
+        const lines = [
+          `Kith audit | ${report.repository ?? target} | last ${report.days ?? 14} day(s)`,
+          `  Lock conflicts recorded: ${report.conflictEvents ?? 0}`,
+          ...(topConflicts.length
+            ? [
+                '  Hottest conflict files:',
+                ...topConflicts.slice(0, 5).map((row: { count: number; file: string }) => `    ${row.count}x ${row.file}`),
+              ]
+            : []),
+          ...(crossBranch.length
+            ? [
+                '  Cross-branch rework risk:',
+                ...crossBranch
+                  .slice(0, 5)
+                  .map((row: { file: string; branches: string[] }) => `    ${row.file} (${row.branches.join(', ')})`),
+              ]
+            : []),
+          ...(hotspots.length
+            ? [
+                '  Top churn hotspots:',
+                ...hotspots.slice(0, 5).map((row: { count: number; file: string }) => `    ${row.count}x ${row.file}`),
+              ]
+            : []),
+        ];
+        return lines.join('\n');
+      },
+      repoRoot
+    );
+  }
+
+  async function runDoctor(repoRoot?: string) {
+    return runDiagnosticCommand(
+      'doctor',
+      'Running health check...',
+      (report, target) => {
         const checks = Array.isArray(report.checks) ? report.checks : [];
         const lines = [
-          `Kith doctor | ${report.ok ? 'OK' : 'ISSUES FOUND'} | ${report.repository?.root ?? target}`,
+          `Kith doctor | ${report.ok ? 'OK' : 'ISSUES FOUND'} | ${target}`,
           ...checks.map(
             (chk: { ok: boolean; name: string; detail?: string }) =>
               `  ${chk.ok ? '+' : '!'} ${chk.name}: ${chk.detail ?? (chk.ok ? 'ok' : 'failed')}`
           ),
         ];
-        sections.push(lines.join('\n'));
-      }
-
-      output.replace(`${sections.join('\n\n')}\n`);
-      if (reports[0]) {
-        webviewProvider.setDiagnostic({
-          kind: 'doctor',
-          repoRoot: reports[0].repository?.root ?? targets[0],
-          generatedAt: Date.now(),
-          data: reports[0],
-        });
-      }
-      return reports;
-    } finally {
-      webviewProvider.setBusy(null);
-    }
+        return lines.join('\n');
+      },
+      repoRoot
+    );
   }
 
   async function runGc(repoRoot?: string): Promise<boolean> {
-    const target = repoRoot ?? folders()[0]?.uri.fsPath;
+    const target = resolveTargetRepo(repoRoot);
     if (!vscode.workspace.isTrusted || !target) return false;
-    const executable = await node();
-    const preview = await runJson(executable, launcher, ['gc', '--dry-run', '--json', '--repo', target], stopped.signal);
-    if (preview.nothingToClean) {
-      void vscode.window.showInformationMessage?.('Kith GC: nothing to clean in this repository.');
-      return false;
-    }
-    const summary =
-      [
-        preview.reapedAgents ? `${preview.reapedAgents} dead session(s)` : '',
-        preview.removedWorktrees?.length ? `${preview.removedWorktrees.length} merged worktree(s)` : '',
-        preview.prunedExpiredLocks ? `${preview.prunedExpiredLocks} expired lock(s)` : '',
-        preview.prunedOldEvents ? `${preview.prunedOldEvents} old event(s)` : '',
-        preview.prunedDeadAgents ? `${preview.prunedDeadAgents} old agent record(s)` : '',
+    webviewProvider.setBusy('Previewing cleanup...');
+    try {
+      const executable = await resolveBinary();
+      const preview = await runJson(executable, ['gc', '--dry-run', '--json', '--repo', target], stopped.signal);
+      const stats = preview.stats ?? {};
+      const total =
+        Number(preview.reaped ?? 0) +
+        Number(stats.prunedLocks ?? 0) +
+        Number(stats.prunedSessions ?? 0) +
+        Number(stats.prunedTasks ?? 0) +
+        Number(stats.prunedHandoffs ?? 0) +
+        Number(stats.prunedEvents ?? 0);
+      if (total === 0) {
+        void vscode.window.showInformationMessage?.('Kith GC: nothing to clean in this repository.');
+        return false;
+      }
+      const summary = [
+        preview.reaped ? `${preview.reaped} dead session(s)` : '',
+        stats.prunedLocks ? `${stats.prunedLocks} expired lock(s)` : '',
+        stats.prunedSessions ? `${stats.prunedSessions} old session(s)` : '',
+        stats.prunedTasks ? `${stats.prunedTasks} done task(s)` : '',
+        stats.prunedHandoffs ? `${stats.prunedHandoffs} old handoff(s)` : '',
+        stats.prunedEvents ? `${stats.prunedEvents} old event(s)` : '',
       ]
         .filter(Boolean)
-        .join(', ') || 'stale coordination metadata';
+        .join(', ');
 
-    const choice = await vscode.window.showWarningMessage?.(
-      `Clean up ${summary}? Active sessions, dirty worktrees, unmerged branches, and open handoffs are preserved.`,
-      { modal: true },
-      'Clean Up'
-    );
-    if (choice !== 'Clean Up') return false;
-    await runJson(executable, launcher, ['gc', '--json', '--repo', target], stopped.signal);
-    await refresh();
-    return true;
+      const choice = await vscode.window.showWarningMessage?.(
+        `Clean up ${summary}? Active sessions, dirty worktrees, unmerged branches, and open handoffs are preserved.`,
+        { modal: true },
+        'Clean Up'
+      );
+      if (choice !== 'Clean Up') return false;
+      webviewProvider.setBusy('Running GC...');
+      await runJson(executable, ['gc', '--json', '--repo', target], stopped.signal);
+      await refresh();
+      return true;
+    } catch (error) {
+      void vscode.window.showErrorMessage?.(`Kith GC failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    } finally {
+      webviewProvider.setBusy(null);
+    }
   }
 
   async function installGlobal(): Promise<boolean> {
@@ -302,27 +360,31 @@ export function activate(context: vscode.ExtensionContext) {
       void vscode.window.showWarningMessage?.('Open a trusted local workspace before running Kith install.');
       return false;
     }
-    const target = folders()[0]?.uri.fsPath ?? os.homedir();
-    const executable = await node();
-    const terminal = vscode.window.createTerminal?.({
-      name: 'Kith Install',
-      shellPath: executable,
-      shellArgs: ['install', target, '--human'],
-    });
-    if (terminal) {
-      terminal.show(true);
+    const target = resolveTargetRepo() ?? os.homedir();
+    try {
+      const executable = await resolveBinary();
+      const terminal = vscode.window.createTerminal?.({
+        name: 'Kith Install',
+        shellPath: executable,
+        shellArgs: ['install', target, '--human'],
+      });
+      if (terminal) {
+        terminal.show(true);
+        return true;
+      }
+      await runJson(executable, ['install', target, '--json'], stopped.signal);
+      await refresh();
       return true;
+    } catch (error) {
+      void vscode.window.showErrorMessage?.(`Kith install failed: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
     }
-    await runJson(executable, launcher, ['install', target, '--json'], stopped.signal);
-    await refresh();
-    return true;
   }
 
   const webviewProvider = new FleetWebviewProvider({
     onOpenFile: openClaimFile,
     onReleaseAgent: (repoRoot, agentId, displayName) => clearAgentSession({ repoRoot, agentId, displayName }),
     onClearConflicts: clearConflicts,
-    onRunRepair: runRepair,
     onRunAudit: (repoRoot) => runAudit(repoRoot),
     onRunDoctor: (repoRoot) => runDoctor(repoRoot),
     onRunGc: (repoRoot) => runGc(repoRoot),
@@ -355,7 +417,7 @@ export function activate(context: vscode.ExtensionContext) {
         registered = `Existing Kith configuration preserved: ${existing}`;
         return;
       }
-      const executable = await node();
+      const executable = await resolveBinary();
       if (stopped.signal.aborted || current !== generation) return;
       const mcpArgs = ['mcp'];
       const cursor = cursorApi();
@@ -380,36 +442,42 @@ export function activate(context: vscode.ExtensionContext) {
     }
   }
 
-  function updateStatusBar(currentSnapshot: WorkspaceSnapshot) {
-    const fleetSummary = summarizeFleet(currentSnapshot.fleet);
+  function updateStatusBar(currentSnapshot: WorkspaceSnapshot, viewModels: FleetViewModelRepo[]) {
+    const fleetSummary = summarizeFleet(currentSnapshot.fleet, viewModels);
+    let a11yLabel = 'Kith coordination ready';
     if (!currentSnapshot.complete) {
       bar.text = '$(question) Kith';
       bar.backgroundColor = undefined;
+      a11yLabel = 'Kith status unavailable';
     } else if (fleetSummary.conflicts > 0) {
       bar.text = `$(error) Kith: ${fleetSummary.conflicts} conflict${fleetSummary.conflicts === 1 ? '' : 's'}`;
       bar.backgroundColor = new vscode.ThemeColor('statusBarItem.errorBackground');
+      a11yLabel = `Kith error: ${fleetSummary.conflicts} active conflict${fleetSummary.conflicts === 1 ? '' : 's'}`;
     } else if (fleetSummary.blockedAgents > 0) {
       bar.text = `$(warning) Kith: ${fleetSummary.blockedAgents} blocked`;
       bar.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+      a11yLabel = `Kith warning: ${fleetSummary.blockedAgents} blocked agent${fleetSummary.blockedAgents === 1 ? '' : 's'}`;
     } else if (currentSnapshot.attention > 0) {
       bar.text = '$(warning) Kith';
       bar.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+      a11yLabel = `Kith warning: ${currentSnapshot.attention} item${currentSnapshot.attention === 1 ? '' : 's'} need attention`;
     } else if (currentSnapshot.tasks > 0) {
       const claims = fleetSummary.liveLocks ? ` | ${fleetSummary.liveLocks} claim${fleetSummary.liveLocks === 1 ? '' : 's'}` : '';
       bar.text = `$(organization) Kith: ${currentSnapshot.tasks} task${currentSnapshot.tasks === 1 ? '' : 's'}${claims}`;
       bar.backgroundColor = undefined;
+      a11yLabel = `Kith: ${currentSnapshot.tasks} active task${currentSnapshot.tasks === 1 ? '' : 's'}, ${fleetSummary.liveLocks} file claim${fleetSummary.liveLocks === 1 ? '' : 's'}`;
     } else if (fleetSummary.activeAgents > 0) {
       const claims = fleetSummary.liveLocks ? ` | ${fleetSummary.liveLocks} claim${fleetSummary.liveLocks === 1 ? '' : 's'}` : '';
       bar.text = `$(organization) Kith: ${fleetSummary.activeAgents} agent${fleetSummary.activeAgents === 1 ? '' : 's'}${claims}`;
       bar.backgroundColor = undefined;
-    } else if (fleetSummary.soloPeers > 0) {
-      bar.text = `$(shield) Kith: armed (${fleetSummary.soloPeers} solo)`;
-      bar.backgroundColor = undefined;
+      a11yLabel = `Kith: ${fleetSummary.activeAgents} active agent${fleetSummary.activeAgents === 1 ? '' : 's'}, ${fleetSummary.liveLocks} file claim${fleetSummary.liveLocks === 1 ? '' : 's'}`;
     } else {
       bar.text = '$(shield) Kith';
       bar.backgroundColor = undefined;
+      a11yLabel = 'Kith coordination armed, no active conflicts';
     }
 
+    bar.accessibilityInformation = { label: a11yLabel, role: 'button' };
     bar.tooltip = currentSnapshot.complete
       ? 'Open Kith sidebar: live agents, file claims, and conflicts'
       : 'Kith status unavailable. Click to inspect workspace.';
@@ -448,11 +516,12 @@ export function activate(context: vscode.ExtensionContext) {
             mcpStatus: registered,
             setup,
             snapshots: [],
+            error: null,
           });
           decorations.update([]);
+          updateStatusBar(snapshot, []);
         } else {
-          const executable = await node();
-          let complete = true;
+          const executable = await resolveBinary();
           const activeSetup = [
             setup.claudeHooks ? 'Claude hooks' : '',
             setup.cursorHooks ? 'Cursor hooks' : '',
@@ -462,110 +531,73 @@ export function activate(context: vscode.ExtensionContext) {
             ? `Background hooks: ${activeSetup.join(', ')} active.`
             : 'Background hooks: not installed (run "Kith: Install Global Hooks & Autostart" or `npx kith-coord install` for cross-session hooks).';
 
+          const fetched = await Promise.all(
+            roots.map(async (folder) => {
+              try {
+                const { snapshot: fleetSnap } = await fetchFleetStatus(executable, folder.uri.fsPath, stopped.signal);
+                return { ok: true, folder: folder.uri.fsPath, snapshot: fleetSnap };
+              } catch (error) {
+                const message = error instanceof Error ? error.message : String(error);
+                return {
+                  ok: false,
+                  folder: folder.uri.fsPath,
+                  snapshot: emptyFleetSnapshot(folder.uri.fsPath, 'unavailable', message),
+                };
+              }
+            })
+          );
+
+          let complete = true;
+          const fleet: FleetSnapshot[] = [];
+          const sessions = new Set<string>();
+          const taskIds = new Set<string>();
+          const working: string[] = [];
+          const attention: string[] = [];
+          const resources: string[] = [];
           const lines = [
             `Kith read-only observations (${new Date().toLocaleString()})`,
             registered,
             setupNote,
             '',
-            'Overlaps are different or unverified dirty copies, not proven merge conflicts. File writers cannot be identified from these observations.',
-            '',
           ];
-          const inspected = new Set<string>();
-          const overlaps = new Set<string>();
-          const sessions = new Set<string>();
-          const taskIds = new Set<string>();
-          const working: string[] = [];
-          const waiting: string[] = [];
-          const attention: string[] = [];
-          const resources: string[] = [];
-          const saved = new Set<string>();
-          const fleet: FleetSnapshot[] = [];
 
-          for (const folder of roots) {
-            const [result, fleetResult] = await Promise.all([
-              runJson(executable, launcher, ['watch', folder.uri.fsPath, '--once', '--raw'], stopped.signal),
-              fetchFleetStatus(executable, launcher, folder.uri.fsPath, stopped.signal).catch(
-                (error: unknown): FleetSnapshot => ({
-                  root: folder.uri.fsPath,
-                  state: 'unavailable',
-                  error: error instanceof Error ? error.message : String(error),
-                  agents: [],
-                  locks: [],
-                  conflicts: [],
-                  mergeQueue: [],
-                  resources: [],
-                  tasks: [],
-                })
-              ),
-            ]);
-            if (fleetResult.state !== 'unavailable' && Array.isArray(result.worktrees)) {
-              fleetResult.worktrees = result.worktrees;
-            }
-            fleet.push(fleetResult);
-
-            const coordination = result.coordination;
-            if (!coordination?.available) complete = false;
-            for (const key of coordination?.sessionKeys ?? []) sessions.add(key);
-
-            for (const task of coordination?.working ?? []) {
-              const key = JSON.stringify([task.checkout, task.taskId]);
-              if (taskIds.has(key)) continue;
-              taskIds.add(key);
-              working.push(
-                `${task.agentId}: ${task.title}`,
-                `  ${task.checkout}`,
-                `  Claimed: ${task.scopes.length ? task.scopes.join(', ') : 'no current file claims'}`
-              );
-            }
-            for (const row of coordination?.waiting ?? []) {
-              waiting.push(
-                `${row.agentId} -> ${row.resource}; held by ${row.holder ?? 'not recorded'} (queue ${row.position})`
-              );
-            }
-            for (const row of coordination?.attention ?? []) {
-              attention.push(`${row.message}. ${row.nextStep}`);
-            }
-            for (const row of coordination?.using ?? []) {
-              resources.push(`${row.agentId}: ${row.resource} (${row.detail})`);
-            }
-
-            lines.push(folder.uri.fsPath);
-            if (!result.complete) {
+          for (const item of fetched) {
+            fleet.push(item.snapshot);
+            if (!item.ok || item.snapshot.state === 'unavailable') {
               complete = false;
-              lines.push('  Scan unavailable; no clean verdict.');
+              lines.push(item.folder, `  Unavailable: ${item.snapshot.error ?? 'daemon unreachable'}`, '');
+              continue;
             }
-            const alerts = (result.collisions ?? []).filter((alert: { id: string }) => !overlaps.has(alert.id));
-            for (const alert of alerts) overlaps.add(alert.id);
-            lines.push(
-              `  ${alerts.length} differing or unverified shared dirty paths across ${(result.repos ?? []).length} checkouts.`
-            );
-            for (const alert of alerts.slice(0, 100)) {
-              lines.push(`  - ${alert.filePath}\n    ${alert.repos.join('\n    ')}`);
-            }
-            if (alerts.length > 100) lines.push(`  ... ${alerts.length - 100} more paths omitted.`);
-            for (const error of result.errors ?? []) lines.push(`  Unavailable: ${error.message}`);
-            if (result.ownershipComplete !== true) complete = false;
-
-            const activityLabels: Record<string, string> = {
-              active: 'Active Kith lease',
-              retained: 'Retained',
-              unregistered: 'No Kith session',
-              unknown: 'Ownership unavailable',
-            };
-            for (const row of result.worktrees ?? []) {
-              if (inspected.has(row.path)) continue;
-              inspected.add(row.path);
-              if (row.activity === 'retained') saved.add(row.path);
-              const activity = activityLabels[row.activity] ?? 'Ownership unavailable';
-              lines.push(
-                `  ${row.label}: ${activity}; ${row.dirtyFiles ?? 'unknown'} Git changes; ${row.sharedDirtyPaths} shared dirty paths`,
-                `    ${row.path}${row.agentIds?.length ? ` (${row.agentIds.join(', ')})` : ''}`,
-                `    ${row.detail}`
+            const s = item.snapshot;
+            for (const a of s.agents) {
+              sessions.add(a.id);
+              const locks = s.locks.filter((l) => l.owner_agent_id === a.id).map((l) => l.pattern);
+              const activeTask = s.tasks.find((t) => t.status === 'active' && t.owner_agent_id === a.id);
+              if (activeTask) {
+                taskIds.add(`${s.root}:${activeTask.id}`);
+              }
+              working.push(
+                `${a.id}: ${activeTask?.title ?? 'Active session'}`,
+                `  ${a.worktree_path ?? s.root}`,
+                `  Claimed: ${locks.length ? locks.join(', ') : 'no current file claims'}`
               );
             }
-            lines.push('');
+            for (const m of s.mergeQueue) {
+              if (m.status === 'failed') {
+                attention.push(`Integration failed: ${m.branch ?? 'branch'}. ${m.diagnostics_output ?? ''}`);
+              }
+            }
+            for (const r of s.resources) {
+              resources.push(`${r.owner_agent_id}: ${r.type}:${r.name} (${r.value})`);
+            }
+            lines.push(
+              s.root,
+              `  Mode: ${s.workflowMode ?? 'main'} | ${s.agents.length} active session(s) | ${s.locks.length} lock(s)`,
+              ''
+            );
           }
 
+          const viewModels = fleet.map((snap) => buildFleetViewModel(snap));
           const summary = [`Kith status (${new Date().toLocaleString()})`, registered, setupNote, ''];
           if (!complete) summary.push('Status unavailable or partial. Inspect details before acting.');
           if (attention.length) summary.push('Needs attention', ...new Set(attention), '');
@@ -582,17 +614,7 @@ export function activate(context: vscode.ExtensionContext) {
             );
           }
           summary.push(...working, '');
-          if (waiting.length) summary.push('Waiting', ...new Set(waiting), '');
           if (resources.length) summary.push('Shared resources', ...new Set(resources), '');
-          if (overlaps.size) {
-            summary.push(
-              `Review before integration: ${overlaps.size} shared files. Different copies do not establish a merge conflict.`,
-              ''
-            );
-          }
-          if (saved.size) {
-            summary.push(`Saved work: ${saved.size} checkout(s). Preserved for inspection; no cleanup performed.`);
-          }
           summary.push('Details: Kith: Show Coordination Details. Writes outside Kith are not attributed.');
 
           webviewProvider.update({
@@ -601,6 +623,8 @@ export function activate(context: vscode.ExtensionContext) {
             mcpStatus: registered,
             setup,
             snapshots: fleet,
+            viewModels,
+            error: null,
           });
           decorations.update(fleet);
           snapshot = {
@@ -608,32 +632,35 @@ export function activate(context: vscode.ExtensionContext) {
             attention: attention.length,
             details: lines.join('\n'),
             complete,
-            overlaps: overlaps.size,
+            overlaps: 0,
             roots: roots.length,
             text: summary.join('\n'),
             fleet,
           };
+          updateStatusBar(snapshot, viewModels);
         }
 
-        updateStatusBar(snapshot);
         output.replace(`${detailsMode ? snapshot.details : snapshot.text}\n`);
       } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
         webviewProvider.update({
           trusted: vscode.workspace.isTrusted,
           hasWorkspace: folders().length > 0,
           mcpStatus: registered,
           setup: globalSetupSummary(),
           snapshots: [],
+          error: message,
         });
         decorations.update([]);
         snapshot = {
           ...snapshot,
           complete: false,
           fleet: [],
-          text: `Kith observation unavailable.\n${registered}\n${error instanceof Error ? error.message : String(error)}`,
+          text: `Kith observation unavailable.\n${registered}\n${message}`,
         };
         bar.text = '$(question) Kith';
         bar.backgroundColor = undefined;
+        bar.accessibilityInformation = { label: `Kith error: ${message}`, role: 'button' };
         output.replace(`${detailsMode ? snapshot.details : snapshot.text}\n`);
       } finally {
         busy = false;
@@ -680,7 +707,6 @@ export function activate(context: vscode.ExtensionContext) {
       await showFleet();
       return snapshot.fleet;
     }),
-    vscode.commands.registerCommand('kith.runRepair', (repoRoot?: string) => runRepair(repoRoot)),
     vscode.commands.registerCommand('kith.runAudit', (repoRoot?: string) => runAudit(repoRoot)),
     vscode.commands.registerCommand('kith.runDoctor', (repoRoot?: string) => runDoctor(repoRoot)),
     vscode.commands.registerCommand('kith.clearAgentSession', clearAgentSession),
@@ -699,9 +725,8 @@ export function activate(context: vscode.ExtensionContext) {
     }),
     vscode.workspace.onDidChangeConfiguration((event) => {
       if (
-        event.affectsConfiguration('kith.nodePath') ||
-        event.affectsConfiguration('kith.mcp.enabled') ||
-        event.affectsConfiguration('kith.mcp.profile')
+        event.affectsConfiguration('kith.binaryPath') ||
+        event.affectsConfiguration('kith.mcp.enabled')
       ) {
         runtime = undefined;
         void connectMcp().then(refresh);

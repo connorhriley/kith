@@ -1,6 +1,6 @@
 # Architecture
 
-Kith 0.5.0 runs locally as a single static Go binary (`kith`) with a single-owner local daemon (`kithd`) serving newline-delimited JSON-RPC over a Unix domain socket (`~/.local/share/kith/kithd.sock`).
+Kith runs locally as a single static Go binary (`kith`) with a single-owner local daemon (`kithd`) serving newline-delimited JSON-RPC over a Unix domain socket (`~/.local/share/kith/kithd.sock`, mode `0600` with peer UID verification via `LOCAL_PEERCRED` / `SO_PEERCRED`).
 
 ## Core components
 
