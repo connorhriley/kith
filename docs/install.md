@@ -1,6 +1,6 @@
 # Install
 
-Kith 0.5.0 ships as a single static Go binary (`kith`) with **zero Node.js runtime dependency**. It requires **Git 2.38+** on **macOS (Apple Silicon / Intel), Linux (amd64 / arm64), or WSL on Windows**.
+Kith ships as a single static Go binary (`kith`) with **zero Node.js runtime dependency**. It requires **Git 2.38+** on **macOS (Apple Silicon / Intel), Linux (amd64 / arm64), or WSL on Windows**.
 
 Git commits and worktree integrations require a configured Git identity (`user.name` and `user.email`). Kith does not modify your global Git identity.
 
@@ -12,7 +12,7 @@ Git commits and worktree integrations require a configured Git identity (`user.n
 | **Curl script** (macOS / Linux) | `curl -fsSL https://raw.githubusercontent.com/connorhriley/kith/main/install.sh \| bash` | Downloads and SHA-256-verifies the exact release binary into `~/.local/share/kith/bin/`. |
 | **npm / npx launcher** | `npm i -g kith-coord && kith install` or `npx -y kith-coord audit` | Zero-dependency thin launcher that downloads and caches the SHA-256-verified Go binary on first run. |
 | **Claude Code plugin** | `/plugin marketplace add connorhriley/kith` then `/plugin install kith@kith` | Uses `npx -y kith-coord` automatically; safe to combine with `kith install`. |
-| **VS Code / Cursor extension** | Search `kith-coord.kith` in Extensions (Open VSX / VS Code Marketplace) | Lightweight sidebar and Explorer badges calling the native Go `kith` binary. |
+| **VS Code / Cursor extension** | Download `kith-editor.vsix` from [Releases](https://github.com/connorhriley/kith/releases) (or search `kith-coord.kith` in Open VSX / VS Code Marketplace) | Lightweight sidebar and Explorer badges calling the native Go `kith` binary; marketplaces can trail by a patch. |
 
 ## Global setup (`kith install`)
 
