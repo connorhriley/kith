@@ -5,43 +5,44 @@ class Kith < Formula
   homepage "https://github.com/connorhriley/kith"
   version "0.6.0"
   license "MIT"
+  tag = "v#{version}" # Resources have no version of their own, so they can't use it directly.
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-darwin-arm64", using: :nounzip
+      url "https://github.com/connorhriley/kith/releases/download/#{tag}/kith-darwin-arm64", using: :nounzip
       sha256 "REPLACE_WITH_DARWIN_ARM64_SHA256"
       resource "fleet" do
-        url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-fleet-darwin-arm64", using: :nounzip
+        url "https://github.com/connorhriley/kith/releases/download/#{tag}/kith-fleet-darwin-arm64", using: :nounzip
         sha256 "REPLACE_WITH_FLEET_DARWIN_ARM64_SHA256"
       end
     else
-      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-darwin-amd64", using: :nounzip
+      url "https://github.com/connorhriley/kith/releases/download/#{tag}/kith-darwin-amd64", using: :nounzip
       sha256 "REPLACE_WITH_DARWIN_AMD64_SHA256"
       resource "fleet" do
-        url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-fleet-darwin-amd64", using: :nounzip
+        url "https://github.com/connorhriley/kith/releases/download/#{tag}/kith-fleet-darwin-amd64", using: :nounzip
         sha256 "REPLACE_WITH_FLEET_DARWIN_AMD64_SHA256"
       end
     end
 
     resource "menubar" do
-      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-menubar", using: :nounzip
+      url "https://github.com/connorhriley/kith/releases/download/#{tag}/kith-menubar", using: :nounzip
       sha256 "REPLACE_WITH_MENUBAR_SHA256"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-linux-arm64", using: :nounzip
+      url "https://github.com/connorhriley/kith/releases/download/#{tag}/kith-linux-arm64", using: :nounzip
       sha256 "REPLACE_WITH_LINUX_ARM64_SHA256"
       resource "fleet" do
-        url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-fleet-linux-arm64", using: :nounzip
+        url "https://github.com/connorhriley/kith/releases/download/#{tag}/kith-fleet-linux-arm64", using: :nounzip
         sha256 "REPLACE_WITH_FLEET_LINUX_ARM64_SHA256"
       end
     else
-      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-linux-amd64", using: :nounzip
+      url "https://github.com/connorhriley/kith/releases/download/#{tag}/kith-linux-amd64", using: :nounzip
       sha256 "REPLACE_WITH_LINUX_AMD64_SHA256"
       resource "fleet" do
-        url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-fleet-linux-amd64", using: :nounzip
+        url "https://github.com/connorhriley/kith/releases/download/#{tag}/kith-fleet-linux-amd64", using: :nounzip
         sha256 "REPLACE_WITH_FLEET_LINUX_AMD64_SHA256"
       end
     end
@@ -59,6 +60,13 @@ class Kith < Formula
         bin.install "kith-menubar"
       end
     end
+  end
+
+  def caveats
+    <<~EOS
+      Run `kith install` to wire up detected MCP clients, hooks, the local daemon, and the macOS menu bar app.
+      Run `kith fleet` to see every coding agent on your machine.
+    EOS
   end
 
   test do

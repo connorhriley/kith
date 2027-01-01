@@ -44,10 +44,10 @@ You can also run the Release workflow manually with **Use workflow from** set to
 3. **Build and attest (`build-portable`, `build-menubar`, `build-artifacts`)**: On Linux, cross-compiles static Go binaries (`kith-*` and `kith-fleet-*` for `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`) and packages `kith-editor.vsix`. On macOS, builds universal `kith-menubar`. A last job, the only one allowed to sign, generates `SHA256SUMS.txt`, and publishes SLSA build provenance attestations via `actions/attest-build-provenance`.
 4. **GitHub Release (`github-release`)**: Creates or updates the GitHub release using the matching `CHANGELOG.md` section and uploads all binaries, `kith-editor.vsix`, and `SHA256SUMS.txt`.
 5. **npm (`publish-npm`)**: Publishes the thin zero-dependency `kith-coord` npm launcher with OIDC trusted publishing (`npm publish --provenance --access public`, with the npm that ships with Node 24) unless `kith-coord@X.Y.Z` is already live on npm. No `NPM_TOKEN` is used.
-6. **MCP Registry (`mcp-registry`)**: Waits for `kith-coord@X.Y.Z` to appear on npm, verifies `mcp-publisher` by SHA-256, and publishes `server.json` via GitHub OIDC.
+6. **MCP Registry (`mcp-registry`)**: Waits for `kith-coord@X.Y.Z` to appear on npm, verifies `mcp-publisher` by SHA-256, and publishes `server.json` via GitHub OIDC. If only this step fails, fix `server.json` on `main` and run the **MCP Registry** workflow by hand.
 7. **Editor Marketplaces (`editor`)**: Publishes `artifacts/kith-editor.vsix` to VS Code Marketplace and Open VSX (using `@vscode/vsce` and `ovsx`, both pinned by the lockfile in `extensions/editor`) when `VSCE_PAT` / `OVSX_PAT` secrets are configured.
 
-After the GitHub Release finishes, update `connorhriley/homebrew-tap` (`Formula/kith.rb`) with the release's `SHA256SUMS.txt` digests.
+After the GitHub Release finishes, update `connorhriley/homebrew-tap` (`Formula/kith.rb`) with the release's `SHA256SUMS.txt` digests. Test it with `brew install` before you push it.
 
 ## One-time npm trusted publisher
 

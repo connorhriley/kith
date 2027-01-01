@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/connorhriley/kith/internal/hook"
 	"github.com/connorhriley/kith/internal/moduleapi"
@@ -43,6 +44,42 @@ func TestFollowUpContinuesInSameWorktree(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(repoDir, "src", "calls.txt")); err != nil {
 		t.Fatal("both turns should have landed")
+	}
+}
+
+// The outcome shows a moment before the worker is done with the run. Acting right then has to work.
+func TestActingTheMomentATaskFinishes(t *testing.T) {
+	fakeProgram(t, "claude", "echo '{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"abc-1\"}'\necho x >> src/a.txt\n")
+	_, svc, repoDir := startSafetyFleet(t)
+	r, err := svc.EnqueueRun(DispatchRequest{RepoDir: repoDir, Prompt: "first ask", Runner: "claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	waitStatus(t, svc, r.ID, RunReadyToMerge)
+	svc.letGo(r.ID)
+	hold := func() {
+		done := make(chan struct{})
+		svc.mu.Lock()
+		svc.activeCancels[r.ID], svc.activeDone[r.ID] = func() {}, done
+		svc.mu.Unlock()
+		time.AfterFunc(200*time.Millisecond, func() {
+			svc.mu.Lock()
+			delete(svc.activeCancels, r.ID)
+			delete(svc.activeDone, r.ID)
+			svc.mu.Unlock()
+			close(done)
+		})
+	}
+	hold()
+	if err := svc.FollowUpRun(r.ID, "now rename it"); err != nil {
+		t.Fatalf("reply: %v", err)
+	}
+	svc.triggerSchedule()
+	waitRun(t, svc, r.ID, "ready again", func(r *RunRecord) bool { return r.Turns == 1 && r.Status == RunReadyToMerge })
+	svc.letGo(r.ID)
+	hold()
+	if _, err := svc.LandRun(LandRequest{RunID: r.ID}); err != nil {
+		t.Fatalf("land: %v", err)
 	}
 }
 

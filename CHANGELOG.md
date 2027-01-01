@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- **Acting the moment a task finishes:** replying to a task, landing it or trying it again right as it finished could be refused with "still in progress". Fleet now waits that moment.
+- **Stopping Kith:** a client that connected just as the daemon stopped could keep it from exiting, which could stall an upgrade.
+
 ## 0.6.0 (2027-01-01)
 
 Kith 0.6.0 adds **Kith Fleet**: every coding agent on your machine in one place, in the terminal (`kith fleet`) or a Mac window (`Cmd+Shift+K`). See which one is waiting for you, read its diff, reply, and run tasks in their own worktrees. Fleet is a separate binary, so Kith Core stays small and a hook still takes about 7 ms.

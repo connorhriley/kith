@@ -43,13 +43,20 @@ if (formulaVersionMatch[1] !== version) {
   fail(`packaging/homebrew/kith.rb version is ${formulaVersionMatch[1]}, package.json is ${version}.`);
 }
 if (/releases\/download\/v\d+\.\d+\.\d+\//.test(homebrewFormula)) {
-  fail('packaging/homebrew/kith.rb hardcodes a release version tag in a download URL; use v#{version} instead.');
+  fail('packaging/homebrew/kith.rb hardcodes a release version tag in a download URL; use #{tag} instead.');
+}
+if (/releases\/download\/v#\{version\}/.test(homebrewFormula)) {
+  fail('packaging/homebrew/kith.rb uses #{version} in a download URL, which is empty inside a resource; use #{tag} instead.');
 }
 if (typeof manifest.mcpName !== 'string' || manifest.mcpName.length === 0) {
   fail('package.json mcpName is required so the MCP Registry can verify the npm package.');
 }
 if (listing.name !== manifest.mcpName) {
   fail(`server.json name is ${listing.name}, package.json mcpName is ${manifest.mcpName}.`);
+}
+// The MCP Registry refuses anything longer, and only after npm is already published.
+if (typeof listing.description !== 'string' || listing.description.length === 0 || listing.description.length > 100) {
+  fail(`server.json description must be 1 to 100 characters, got ${listing.description?.length ?? 0}.`);
 }
 if (listing.version !== version) {
   fail(`server.json version is ${listing.version}, package.json is ${version}.`);
