@@ -191,7 +191,7 @@ func (e *Engine) RegisterModule(reg moduleapi.ModuleRegistration) (moduleapi.Mod
 	e.modules[name] = &cp
 	e.mu.Unlock()
 	e.broadcast("module_registered", "")
-	return cp, nil
+	return reg, nil // Not cp: others change that one once the lock is released.
 }
 
 // UnregisterModule drops a module registration, its UI overlay, and its session annotations.
