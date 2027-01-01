@@ -1,7 +1,7 @@
 {
   "name": "kith-coord",
-  "version": "0.5.3",
-  "description": "Local coordination for parallel coding agents at scale: single-binary Go daemon, exclusive file claims, isolated worktrees, verified merges, and native macOS menu bar control plane.",
+  "version": "0.6.0",
+  "description": "Local coordination for parallel coding agents: exclusive file claims, isolated worktrees and verified merges, plus Kith Fleet to see, answer and review every agent from the terminal or a Mac window.",
   "type": "module",
   "bin": {
     "kith": "./bin/kith-npm.mjs",

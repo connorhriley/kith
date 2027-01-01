@@ -38,7 +38,7 @@ func TestGuardBlocksCommandsThatLosePeerWork(t *testing.T) {
 		"git checkout --orphan empty",
 		"git pull --rebase -o --rebase=false",
 	} {
-		if ok, _ := CheckSharedBashSafety(c, true, false, "s"); ok {
+		if ok, _ := CheckSharedBashSafety(c, true, false, "s", ""); ok {
 			t.Errorf("allowed %q", c)
 		}
 	}
@@ -53,7 +53,7 @@ func TestGuardAllowsHarmlessCommands(t *testing.T) {
 		"kith commit -m 'git commit fix'", "kith commit -m \"$(cat <<'EOF'\ngit commit and git reset --hard\nEOF\n)\"",
 		"cat > notes.md <<'EOF'\ngit reset --hard\nEOF", "GIT_INDEX_FILE=/tmp/i git commit -m x", "env GIT_INDEX_FILE=/tmp/i git commit -m x", "go test ./... && echo done",
 	} {
-		if ok, why := CheckSharedBashSafety(c, true, false, "s"); !ok {
+		if ok, why := CheckSharedBashSafety(c, true, false, "s", ""); !ok {
 			t.Errorf("blocked %q: %s", c, why)
 		}
 	}
@@ -67,6 +67,6 @@ func TestGuardSurvivesMalformedInput(t *testing.T) {
 		for j := range b {
 			b[j] = alphabet[r.IntN(len(alphabet))]
 		}
-		CheckSharedBashSafety(string(b), true, false, "s")
+		CheckSharedBashSafety(string(b), true, false, "s", "")
 	}
 }

@@ -40,7 +40,9 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
     var recentWorkspaces: [String] = []
     var lastNotifiedConflictEventId: Int64 = 0
     var conflictNotificationsEnabled: Bool = true
+    var agentNotificationsEnabled: Bool = true
     var instance: RadarInstance?
+    let fleetHUD = FleetHUDPanelController()
 
     private lazy var statusBarIcon: NSImage = makeKithMarkImage(size: 16, template: true)
     private lazy var brandBadgeIcon: NSImage = makeKithMarkImage(size: 16, template: false)
@@ -70,6 +72,9 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
             button.title = ""
             button.toolTip = tooltip ?? "Kith: watching \(URL(fileURLWithPath: watchDir).lastPathComponent)"
         }
+        // The title is only "!" or a number, which says nothing when read aloud.
+        button.setAccessibilityLabel("Kith")
+        button.setAccessibilityValue(spokenStatus(count: count, warning: warning, tooltip: button.toolTip ?? ""))
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -99,9 +104,14 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
 
         selection.select(args[1])
         kithCliPath = args[2]
+        fleetHUD.configure(socketPath: defaultDaemonSocketPath(), workspace: watchDir)
+        fleetHUD.registerGlobalHotKey()
         recentWorkspaces = UserDefaults.standard.stringArray(forKey: "KithRecentWorkspaces") ?? []
         if UserDefaults.standard.object(forKey: "KithConflictNotifications") != nil {
             conflictNotificationsEnabled = UserDefaults.standard.bool(forKey: "KithConflictNotifications")
+        }
+        if UserDefaults.standard.object(forKey: "KithAgentNotifications") != nil {
+            agentNotificationsEnabled = UserDefaults.standard.bool(forKey: "KithAgentNotifications")
         }
         registerWorkspace(watchDir)
 
@@ -114,14 +124,27 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
         if isBundledApp {
             let center = UNUserNotificationCenter.current()
             center.delegate = self
-            if conflictNotificationsEnabled {
+            if conflictNotificationsEnabled || agentNotificationsEnabled {
                 center.requestAuthorization(options: [.alert, .sound]) { _, _ in }
             }
+            fleetHUD.notify = { [weak self] item, text in
+                guard self?.agentNotificationsEnabled == true else { return }
+                let content = UNMutableNotificationContent()
+                content.title = item.title
+                content.subtitle = item.repoName
+                content.body = text
+                content.sound = .default
+                content.userInfo = ["fleetItem": item.id]
+                center.add(UNNotificationRequest(identifier: "fleet-\(item.id)", content: content, trigger: nil), withCompletionHandler: nil)
+            }
+            fleetHUD.withdraw = { center.removeDeliveredNotifications(withIdentifiers: ["fleet-\($0)"]) }
+            fleetHUD.startWatching()
         }
 
         let sub = DaemonSubscriber(socketPath: defaultDaemonSocketPath()) { [weak self] in
             DispatchQueue.main.async {
                 self?.scheduleDebouncedPoll()
+                self?.fleetHUD.coreChanged()
             }
         }
         daemonSubscriber = sub
@@ -155,8 +178,13 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
         didReceive response: UNNotificationResponse,
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
+        let agent = response.notification.request.content.userInfo["fleetItem"] as? String
         DispatchQueue.main.async { [weak self] in
-            self?.statusItem?.button?.performClick(nil)
+            if let agent = agent {
+                self?.fleetHUD.show(agent)
+            } else {
+                self?.statusItem?.button?.performClick(nil)
+            }
         }
         completionHandler()
     }
@@ -588,8 +616,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
                 let age = radarRelativeTime(epochMs: createdMs)
                 let brand = KithClientBrand.resolve(client: client, agentId: sessionId)
 
-                let baseTitle = (repoTarget != nil || repoName.isEmpty) ? brand.displayName : "\(brand.displayName) · \(repoName)"
-                let title = age.isEmpty ? baseTitle : "\(baseTitle) · \(age)"
+                let baseTitle = (repoTarget != nil || repoName.isEmpty) ? brand.displayName : "\(brand.displayName) in \(repoName)"
+                let title = age.isEmpty ? baseTitle : "\(baseTitle), \(age)"
                 let snippet = String(cleanSummary.prefix(62)) + (cleanSummary.count > 62 ? "..." : "")
                 let item = actionItem(
                     title,
@@ -614,6 +642,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
         let enforcement = coordination["enforcementMode"] as? String ?? "block"
         let daemonInfo = coordination["daemon"] as? [String: Any] ?? [:]
         let dirtyTotal = coordination["dirtyCount"] as? Int ?? 0
+        let moduleOverlays = coordination["modules"] as? [[String: Any]] ?? []
 
         let stateByAgent = Dictionary(
             sessionItems.compactMap { $0.agentId.isEmpty ? nil : ($0.agentId, $0.state) },
@@ -622,15 +651,28 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
         let blockedSessions = sessionItems.filter { $0.state == .blocked }.count
         let blockedCount = max(blockedSessions, collisions.count)
 
+        let moduleHeaderHint: (String, NSColor)? = {
+            for mod in moduleOverlays {
+                if let hint = mod["headerHint"] as? [String: Any],
+                   let label = hint["label"] as? String, !label.isEmpty {
+                    let tone = hint["tone"] as? String ?? ""
+                    let col: NSColor = tone == "amber" ? .systemOrange : (tone == "red" ? .systemRed : (tone == "green" ? .systemGreen : .secondaryLabelColor))
+                    return (label, col)
+                }
+            }
+            return nil
+        }()
+
         let (statusSubtitle, statusColor): (String, NSColor) = {
             if !hasPolled { return ("Checking...", .secondaryLabelColor) }
             if !available { return ("Offline", .systemOrange) }
             if blockedCount > 0 { return ("\(blockedCount) blocked", .systemRed) }
+            if let mh = moduleHeaderHint { return mh }
             if !attention.isEmpty { return ("Attention", .systemOrange) }
             if enforcement == "off" { return ("Paused", .systemOrange) }
             let active = max(working.count, sessions)
             if enforcement == "warn" {
-                return active > 0 ? ("\(active) active · warn", .secondaryLabelColor) : ("Warn only", .secondaryLabelColor)
+                return active > 0 ? ("\(active) active, warn only", .secondaryLabelColor) : ("Warn only", .secondaryLabelColor)
             }
             if active > 0 { return ("\(active) active", .secondaryLabelColor) }
             if dirtyTotal > 0 { return ("\(dirtyTotal) changed", .secondaryLabelColor) }
@@ -663,7 +705,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
                     let filePath = row["filePath"] as? String ?? "Path unavailable"
                     let peers = row["repos"] as? [String] ?? []
                     let detail = submenuItem(
-                        "\(filePath) · Overlap",
+                        "\(filePath) (overlap)",
                         subtitle: "Divergent copies across \(max(peers.count, 2)) worktrees",
                         icon: makeSymbolIcon("exclamationmark.circle.fill", color: .systemRed)
                     )
@@ -697,6 +739,19 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
                 addedTopSection = true
             }
 
+            // 1b. Declarative Module Top Items (e.g. agents asking you something or ready to land).
+            for mod in moduleOverlays {
+                let topItems = mod["topItems"] as? [[String: Any]] ?? []
+                if !topItems.isEmpty {
+                    if addedTopSection { menu.addItem(NSMenuItem.separator()) }
+                    sectionHeading("Needs Attention")
+                    for item in topItems.prefix(6) {
+                        addDeclarativeModuleItem(item, in: menu)
+                    }
+                    addedTopSection = true
+                }
+            }
+
             // 2. Active Sessions: show task/state subtitle directly on top-level rows.
             if !working.isEmpty {
                 if addedTopSection { menu.addItem(NSMenuItem.separator()) }
@@ -717,7 +772,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
                     let relTime = radarRelativeTime(epochMs: lastSeenMs)
                     let derivedState = stateByAgent[agentId]
 
-                    let baseLabel = repoName.isEmpty ? brand.displayName : "\(brand.displayName) · \(repoName)"
+                    let baseLabel = repoName.isEmpty ? brand.displayName : "\(brand.displayName) in \(repoName)"
                     let title = lockedFiles.isEmpty ? baseLabel : "\(baseLabel) (\(lockedFiles.count))"
 
                     var rowSubParts: [String] = []
@@ -729,7 +784,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
                     } else if !branch.isEmpty {
                         rowSubParts.append(branch)
                     }
-                    let rowSubtitle = rowSubParts.isEmpty ? nil : rowSubParts.joined(separator: " · ")
+                    let rowSubtitle = rowSubParts.isEmpty ? nil : rowSubParts.joined(separator: ", ")
 
                     let icon = ClientIconLibrary.shared.icon(for: brand, size: 16)
                     let detail = submenuItem(title, subtitle: rowSubtitle, icon: icon)
@@ -740,7 +795,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
                     if !relTime.isEmpty { metaParts.append("active \(relTime)") }
                     if pid > 0 { metaParts.append("PID \(pid)") }
                     if !metaParts.isEmpty {
-                        infoRow(metaParts.joined(separator: " · "), color: .labelColor, in: detail)
+                        infoRow(metaParts.joined(separator: ", "), color: .labelColor, in: detail)
                     }
                     if !taskTitle.isEmpty { infoRow(taskTitle, in: detail) }
                     infoRow(checkout, in: detail)
@@ -853,8 +908,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
                         return makeSymbolIcon(dirtyCount > 0 ? "folder.fill" : "folder", color: .secondaryLabelColor)
                     }()
 
-                    let sub = submenuItem(name, subtitle: subParts.joined(separator: " · "), icon: repoIcon, in: repoMenu)
-                    infoRow("\(name) · \(branch) (\(mode) mode)", color: .labelColor, in: sub)
+                    let sub = submenuItem(name, subtitle: subParts.joined(separator: ", "), icon: repoIcon, in: repoMenu)
+                    infoRow("\(name) on \(branch) (\(mode) mode)", color: .labelColor, in: sub)
                     infoRow(repoPath, in: sub)
 
                     if !dirtyFiles.isEmpty {
@@ -883,7 +938,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
                             let fname = URL(fileURLWithPath: pat).lastPathComponent
                             _ = actionItem(
                                 "Force Unlock \(fname)...",
-                                subtitle: "\(brand.displayName) · \(pat)",
+                                subtitle: "\(brand.displayName), \(pat)",
                                 action: #selector(forceReleaseLockClicked(_:)),
                                 icon: ClientIconLibrary.shared.icon(for: brand, size: 16),
                                 object: [lid, pat],
@@ -971,7 +1026,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
             if !activeWorktrees.isEmpty {
                 let topWtMenu = submenuItem("Worktrees (\(activeWorktrees.count))", icon: makeSymbolIcon("arrow.triangle.branch"))
                 for item in activeWorktrees.prefix(15) {
-                    let subTitle = repoSummaries.count > 1 ? "\(item.repoName) · \(item.wtPath)" : item.wtPath
+                    let subTitle = repoSummaries.count > 1 ? "\(item.repoName), \(item.wtPath)" : item.wtPath
                     let wtDetail = submenuItem(item.wtBranch, subtitle: subTitle, icon: makeSymbolIcon("folder"), in: topWtMenu)
                     addOpenPathActions(item.wtPath, in: wtDetail)
                     wtDetail.addItem(NSMenuItem.separator())
@@ -1039,6 +1094,18 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
                     infoRow("\(row["agentId"] ?? "Agent"): \(row["resource"] ?? "resource") (\(row["detail"] ?? "Reserved"))", in: sub)
                 }
             }
+
+            // Declarative Module Submenus (e.g. Fleet > Open Fleet, Discovered Agents).
+            for mod in moduleOverlays {
+                let secTitle = mod["sectionTitle"] as? String ?? (mod["module"] as? String ?? "Module")
+                let secItems = mod["sectionItems"] as? [[String: Any]] ?? []
+                if !secItems.isEmpty {
+                    let modSub = submenuItem(secTitle, icon: makeSymbolIcon("square.grid.2x2"))
+                    for item in secItems {
+                        addDeclarativeModuleItem(item, in: modSub)
+                    }
+                }
+            }
         }
 
         if !available {
@@ -1068,7 +1135,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
                 )
             }
         }
-        _ = actionItem("Live Fleet", action: #selector(openLiveFleetClicked), icon: makeSymbolIcon("terminal"))
+        _ = actionItem("Open Fleet (⌘⇧K)", action: #selector(openFleetHUDClicked), icon: makeSymbolIcon("square.grid.2x2"))
+        _ = actionItem("Live Fleet Terminal", action: #selector(openLiveFleetClicked), icon: makeSymbolIcon("terminal"))
 
         // Complete Kith Control Plane inside "Settings" submenu.
         let settings = submenuItem("Settings", icon: makeSymbolIcon("slider.horizontal.3"))
@@ -1108,6 +1176,8 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
 
         let notifyItem = actionItem("Alert on Conflicts", action: #selector(toggleConflictNotificationsClicked), icon: makeSymbolIcon("bell"), in: settings)
         notifyItem.state = conflictNotificationsEnabled ? .on : .off
+        let agentItem = actionItem("Alert When an Agent Needs You", action: #selector(toggleAgentNotificationsClicked), icon: makeSymbolIcon("bell.badge"), in: settings)
+        agentItem.state = agentNotificationsEnabled ? .on : .off
 
         let daemonSub = submenuItem("Daemon", icon: makeSymbolIcon("server.rack"), in: settings)
         let ver = daemonInfo["version"] as? String ?? "kithd"
@@ -1116,10 +1186,10 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
         let startedMs = (daemonInfo["startedAt"] as? NSNumber)?.int64Value ?? 0
         let upStr = startedMs > 0 ? radarRelativeTime(epochMs: startedMs).replacingOccurrences(of: " ago", with: "") : ""
         if dpid > 0 {
-            infoRow("kithd \(ver) · PID \(dpid)", color: .labelColor, in: daemonSub)
+            infoRow("kithd \(ver), PID \(dpid)", color: .labelColor, in: daemonSub)
             var statsParts: [String] = ["DB \(formatCompactBytes(dbBytes))"]
             if !upStr.isEmpty { statsParts.append("up \(upStr)") }
-            infoRow(statsParts.joined(separator: " · "), in: daemonSub)
+            infoRow(statsParts.joined(separator: ", "), in: daemonSub)
             daemonSub.addItem(NSMenuItem.separator())
         }
         _ = actionItem("Compact State (GC)", action: #selector(runGCClicked), icon: makeSymbolIcon("arrow.triangle.2.circlepath"), in: daemonSub)
@@ -1152,12 +1222,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
 
     private func confirmDestructive(title: String, message: String, confirmLabel: String) -> Bool {
         activateForModal()
-        let alert = NSAlert()
-        alert.messageText = title
-        alert.informativeText = message
-        alert.alertStyle = .warning
-        alert.addButton(withTitle: confirmLabel)
-        alert.addButton(withTitle: "Cancel")
+        let alert = destructiveAlert(title: title, message: message, confirmLabel: confirmLabel)
         return alert.runModal() == .alertFirstButtonReturn
     }
 
@@ -1219,6 +1284,15 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
             setDaemonEnforcement(socketPath: sockPath, mode: mode)
             return nil
         }
+    }
+
+    @objc func toggleAgentNotificationsClicked() {
+        agentNotificationsEnabled.toggle()
+        UserDefaults.standard.set(agentNotificationsEnabled, forKey: "KithAgentNotifications")
+        if agentNotificationsEnabled && isBundledApp {
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
+        }
+        pollRadar(force: true)
     }
 
     @objc func toggleConflictNotificationsClicked() {
@@ -1286,6 +1360,7 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
         if fixedRepo.isEmpty && repoPaths.count > 1 {
             let picker = NSPopUpButton(frame: NSRect(x: 0, y: 78, width: 320, height: 24), pullsDown: false)
             for rp in repoPaths { picker.addItem(withTitle: rp.name) }
+            picker.setAccessibilityLabel("Repository")
             container.addSubview(picker)
             repoPicker = picker
             fieldY = 0
@@ -1294,14 +1369,14 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
         let scroll = NSScrollView(frame: NSRect(x: 0, y: fieldY, width: 320, height: 70))
         scroll.borderType = .bezelBorder
         scroll.hasVerticalScroller = true
-        let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 316, height: 68))
+        let textView = FormTextView(frame: NSRect(x: 0, y: 0, width: 316, height: 68))
+        textView.setAccessibilityLabel("Handoff note")
         textView.font = NSFont.systemFont(ofSize: 12.5)
         textView.isRichText = false
         scroll.documentView = textView
         container.addSubview(scroll)
 
-        alert.accessoryView = container
-        alert.window.initialFirstResponder = textView
+        attachForm(container, typing: textView, to: alert)
         guard alert.runModal() == .alertFirstButtonReturn else { return }
 
         let note = textView.string.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -1530,7 +1605,103 @@ class KithMenuBarApp: NSObject, NSApplicationDelegate, NSMenuDelegate, UNUserNot
         NSApplication.shared.terminate(nil)
     }
 
+    @objc func openFleetHUDClicked() {
+        fleetHUD.configure(socketPath: defaultDaemonSocketPath(), workspace: watchDir)
+        fleetHUD.show()
+    }
+
+    private func addDeclarativeModuleItem(_ item: [String: Any], in targetMenu: NSMenu) {
+        let title = item["title"] as? String ?? "Action"
+        let subtitle = item["subtitle"] as? String
+        let brand = item["brand"] as? String ?? ""
+        let symbol = item["symbol"] as? String ?? ""
+        let tone = item["tone"] as? String ?? ""
+        let children = item["children"] as? [[String: Any]] ?? []
+        let actionObj = item["action"] as? [String: Any]
+
+        let icon: NSImage? = {
+            if !brand.isEmpty {
+                return ClientIconLibrary.shared.icon(client: brand, size: 16)
+            }
+            if !symbol.isEmpty {
+                let col: NSColor = tone == "amber" ? .systemOrange : (tone == "red" ? .systemRed : (tone == "green" ? .systemGreen : .labelColor))
+                return makeSymbolIcon(symbol, color: col)
+            }
+            return nil
+        }()
+
+        if !children.isEmpty {
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.image = icon
+            if let sub = subtitle, !sub.isEmpty {
+                if #available(macOS 14.4, *) {
+                    item.subtitle = sub
+                } else {
+                    item.title = "\(title) — \(sub)"
+                }
+            }
+            let subMenu = NSMenu()
+            item.submenu = subMenu
+            targetMenu.addItem(item)
+            for child in children {
+                addDeclarativeModuleItem(child, in: subMenu)
+            }
+            return
+        }
+        let mi = NSMenuItem(title: title, action: actionObj != nil ? #selector(moduleActionClicked(_:)) : nil, keyEquivalent: "")
+        mi.target = self
+        mi.image = icon
+        mi.representedObject = actionObj
+        if let sub = subtitle, !sub.isEmpty {
+            if #available(macOS 14.4, *) {
+                mi.subtitle = sub
+            } else {
+                mi.title = "\(title) — \(sub)"
+            }
+        }
+        if actionObj == nil { mi.isEnabled = false }
+        targetMenu.addItem(mi)
+    }
+
+    @objc func moduleActionClicked(_ sender: NSMenuItem) {
+        guard let act = sender.representedObject as? [String: Any],
+              let kind = act["kind"] as? String else { return }
+        switch kind {
+        case "open_hud":
+            openFleetHUDClicked()
+        case "open_path":
+            if let p = act["path"] as? String, !p.isEmpty {
+                NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: p)
+            }
+        case "jump":
+            if let target = act["target"] as? [String: Any] {
+                let sock = defaultDaemonSocketPath()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    _ = callModuleActionRPC(socketPath: sock, module: "fleet", action: "jump", payload: ["target": target], timeoutSec: 4)
+                }
+            }
+        case "module_action":
+            let mod = act["module"] as? String ?? "fleet"
+            let actionName = act["action"] as? String ?? ""
+            let payload = act["payload"] as? [String: Any] ?? [:]
+            guard !actionName.isEmpty else { return }
+            let sock = defaultDaemonSocketPath()
+            DispatchQueue.global(qos: .userInitiated).async {
+                let resp = callModuleActionRPC(socketPath: sock, module: mod, action: actionName, payload: payload, timeoutSec: 60)
+                DispatchQueue.main.async {
+                    let ok = resp?["ok"] as? Bool == true
+                    let msg = (ok ? (resp?["message"] as? String) : (resp?["error"] as? String)) ?? actionName
+                    self.postMacNotification(title: ok ? "Kith Fleet" : "Kith Fleet action failed", body: msg)
+                    self.pollRadar(force: true)
+                }
+            }
+        default:
+            break
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
+        fleetHUD.teardown()
         daemonSubscriber?.stop()
         terminateActiveRadarChildren()
     }

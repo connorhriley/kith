@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/connorhriley/kith/internal/engine"
+	"github.com/connorhriley/kith/internal/moduleapi"
 )
 
 func TestServerSingleInstancePushSubscribeAndPersistence(t *testing.T) {
@@ -102,5 +103,62 @@ func TestServerSingleInstancePushSubscribeAndPersistence(t *testing.T) {
 	}
 	if len(ws.Repos) != 1 || len(ws.Repos[0].Locks) != 1 || ws.Repos[0].Locks[0].Pattern != "src/main.go" {
 		t.Fatalf("expected claim to survive daemon restart, got %+v", ws)
+	}
+}
+
+func TestBlockingPromptNeverStrandsTheClient(t *testing.T) {
+	dir, err := os.MkdirTemp("/tmp", "kith-d-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	ctx, cancel := context.WithCancel(context.Background())
+	srv, err := Start(ctx, Options{SocketPath: dir + "/d.sock", LockPath: dir + "/d.lock", DBPath: dir + "/d.db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { cancel(); srv.Wait() })
+	dc := NewClient(dir + "/d.sock")
+	ask := engine.SessionAsk{SessionKey: "t", Client: "codex", Tool: "Bash", Blocking: true}
+	hold := func() chan *engine.AskAnswer {
+		ch := make(chan *engine.AskAnswer, 1)
+		go func() {
+			var ans *engine.AskAnswer
+			_ = dc.Hold(ctx, "hook.ask", ask, &ans)
+			ch <- ans
+		}()
+		return ch
+	}
+	released := func(ch chan *engine.AskAnswer, when string) {
+		t.Helper()
+		select {
+		case ans := <-ch:
+			if ans != nil {
+				t.Errorf("%s: decided %+v", when, ans)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s: still waiting", when)
+		}
+	}
+	asks := func() []engine.SessionAsk { return srv.engine.SessionLive().Asks }
+
+	released(hold(), "no Fleet to answer in")
+	if _, err := srv.engine.RegisterModule(moduleapi.ModuleRegistration{Name: "fleet"}); err != nil {
+		t.Fatal(err)
+	}
+	ch := hold()
+	for end := time.Now().Add(3 * time.Second); len(asks()) == 0 && time.Now().Before(end); time.Sleep(5 * time.Millisecond) {
+	}
+	var ignored map[string]any
+	if err := dc.Call("session.defer", ask, &ignored); err != nil {
+		t.Fatal(err)
+	}
+	released(ch, "the user went to Codex")
+	if got := asks(); len(got) != 1 || !got[0].Deferred {
+		t.Fatalf("Fleet should still say it is asking: %+v", got)
+	}
+	srv.engine.SettleAsks("t", "")
+	if got := asks(); len(got) != 0 {
+		t.Errorf("still asking after the turn: %+v", got)
 	}
 }

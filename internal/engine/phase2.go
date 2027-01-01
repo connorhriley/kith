@@ -27,6 +27,10 @@ type IntegrateRequest struct {
 	TargetBranch   string `json:"targetBranch,omitempty"`
 	VerifyCmd      string `json:"verifyCmd,omitempty"`
 	TimeoutSeconds int    `json:"timeoutSeconds,omitempty"`
+	Strategy       string `json:"strategy,omitempty"`      // merge | squash | rebase
+	CommitMessage  string `json:"commitMessage,omitempty"` // optional message for squash/merge
+	DryRun         bool   `json:"dryRun,omitempty"`
+	Cleanup        bool   `json:"cleanup,omitempty"` // remove clean source worktree & branch after successful land
 }
 
 // SetWorkflowMode sets the repo's workflow mode ("main" or "worktrees").
@@ -81,7 +85,7 @@ func (e *Engine) CreateWorktree(repoDir, sessionID, baseRef string) (*store.Work
 	if s, ok := e.sessions[sessionID]; ok {
 		s.WorktreePath = rec.Path
 		s.Branch = rec.Branch
-		_ = e.store.UpsertSession(*s)
+		_ = e.store.UpsertSession(cloneSessionRecord(s))
 	}
 	_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, sessionID, "worktree_created", map[string]any{
 		"path":      rec.Path,
@@ -154,6 +158,9 @@ func (e *Engine) RemoveWorktree(repoDir, wtPath string, force bool) error {
 	if rec != nil {
 		branch = rec.Branch
 	}
+	if rec != nil && rec.Path != "" {
+		_, _, _, _ = worktree.RunTrustedHook(layout.CheckoutRoot, canonWT, rec.Branch, "teardown")
+	}
 	if err := worktree.Remove(layout, canonWT, branch, force); err != nil {
 		return err
 	}
@@ -181,11 +188,16 @@ func (e *Engine) HandleIntegrate(req IntegrateRequest) (merge.Result, error) {
 		if err != nil {
 			return merge.Result{}, err
 		}
+		foundPrimary := false
 		for _, t := range trees {
 			if t.IsPrimary {
 				primaryRoot = t.Path
+				foundPrimary = true
 				break
 			}
+		}
+		if !foundPrimary {
+			return merge.Result{}, fmt.Errorf("could not locate primary checkout for linked worktree %s", layout.CheckoutRoot)
 		}
 	}
 	e.mu.Lock()
@@ -241,31 +253,71 @@ func (e *Engine) HandleIntegrate(req IntegrateRequest) (merge.Result, error) {
 		VerifyCmd:     req.VerifyCmd,
 		VerifyTimeout: timeout,
 		SessionID:     req.SessionID,
+		Strategy:      req.Strategy,
+		CommitMessage: req.CommitMessage,
+		DryRun:        req.DryRun,
 		PromoteLock:   cLock,
 	})
 
-	intRec.TargetBranch = res.TargetBranch
-	intRec.Status = res.Status
-	intRec.ResultCommit = res.ResultCommit
-	intRec.ChangedFiles = res.ChangedFiles
-	intRec.Diagnostics = res.Diagnostics
-	intRec.UpdatedAt = time.Now().UnixMilli()
+	if !req.DryRun {
+		intRec.TargetBranch = res.TargetBranch
+		intRec.Status = res.Status
+		intRec.ResultCommit = res.ResultCommit
+		intRec.ChangedFiles = res.ChangedFiles
+		intRec.Diagnostics = res.Diagnostics
+		intRec.UpdatedAt = time.Now().UnixMilli()
 
-	_ = e.store.UpsertIntegration(intRec)
-	evType := "integration_failed"
-	if res.OK {
-		evType = "integration_succeeded"
+		_ = e.store.UpsertIntegration(intRec)
+		evType := "integration_failed"
+		if res.OK {
+			evType = "integration_succeeded"
+		}
+		_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, req.SessionID, evType, map[string]any{
+			"integrationId": intRec.ID,
+			"sourceBranch":  res.SourceBranch,
+			"targetBranch":  res.TargetBranch,
+			"strategy":      res.Strategy,
+			"commit":        res.ResultCommit,
+			"changedFiles":  res.ChangedFiles,
+			"diagnostics":   res.Diagnostics,
+		})
+
+		// Optional post-merge cleanup: remove matching clean managed worktree and source branch.
+		if res.OK && req.Cleanup && res.SourceBranch != res.TargetBranch {
+			var candidatePath string
+			if recs, err := e.store.LoadWorktrees(layout.CommonGitDir); err == nil {
+				for _, r := range recs {
+					if r.Branch == res.SourceBranch && (r.Provenance == "created" || r.Provenance == "kith") {
+						candidatePath = r.Path
+						break
+					}
+				}
+			}
+			// Fallback to Git's live worktree list in case worktree was registered without provenance row.
+			if candidatePath == "" {
+				if trees, err := worktree.List(layout); err == nil {
+					for _, t := range trees {
+						if !t.IsPrimary && t.Branch == res.SourceBranch {
+							candidatePath = t.Path
+							break
+						}
+					}
+				}
+			}
+			if candidatePath != "" {
+				dirty, err := worktree.IsDirty(candidatePath)
+				ignored, ignoredErr := worktree.IgnoredWork(primaryRoot, candidatePath)
+				if err == nil && !dirty && ignoredErr == nil && len(ignored) == 0 {
+					if rmErr := e.RemoveWorktree(primaryRoot, candidatePath, true); rmErr == nil {
+						res.CleanedUp = true
+					}
+				}
+			}
+		}
+
+		e.invalidateGitCache(layout.CommonGitDir)
+		e.broadcast(evType, layout.CommonGitDir)
 	}
-	_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, req.SessionID, evType, map[string]any{
-		"integrationId": intRec.ID,
-		"sourceBranch":  res.SourceBranch,
-		"targetBranch":  res.TargetBranch,
-		"commit":        res.ResultCommit,
-		"changedFiles":  res.ChangedFiles,
-		"diagnostics":   res.Diagnostics,
-	})
-	e.invalidateGitCache(layout.CommonGitDir)
-	e.broadcast(evType, layout.CommonGitDir)
 	return res, nil
 }
 
@@ -297,7 +349,7 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 	}
 
 	// Only fall back to all globally known repos when focusDir is empty or contains no Git repos itself,
-	// so focusing a workspace like /Users/user/Briefed never leaks unrelated repos (e.g. ~/Vault).
+	// so focusing a workspace like ~/work never leaks unrelated repos (e.g. ~/Vault).
 	if len(seen) == 0 {
 		e.mu.RLock()
 		candidateRoots := make([]string, 0, len(e.repos))
@@ -358,6 +410,7 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 		enforcement = "block"
 	}
 	startedAt := e.startedAt
+	moduleUIs, activeModules := e.snapshotModulesLocked(now)
 	e.mu.RUnlock()
 
 	// Batched SQLite reads + HEAD reads outside e.mu.
@@ -435,6 +488,8 @@ func (e *Engine) GetAllStatus(focusDir string) WorkspaceStatus {
 		},
 		KnownWorkspaces: knownWorkspaces,
 		RecentEvents:    recentEvents,
+		Modules:         moduleUIs,
+		ActiveModules:   activeModules,
 		Repos:           statuses,
 		ObservedAt:      now,
 	}

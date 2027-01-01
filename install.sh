@@ -78,6 +78,13 @@ echo "Downloading Kith (${ASSET})..."
 curl -fsSL -o "$TMP/SHA256SUMS.txt" "${BASE_URL}/SHA256SUMS.txt"
 verify_and_install "$ASSET" "${INSTALL_DIR}/kith"
 
+FLEET_ASSET="kith-fleet-${OS}-${ARCH}"
+MODULES_DIR="${KITH_MODULES_DIR:-$HOME/.local/share/kith/modules}"
+if [ "${KITH_NO_FLEET:-0}" != "1" ]; then
+  echo "Downloading Kith Fleet module (${FLEET_ASSET})..."
+  verify_and_install "$FLEET_ASSET" "${MODULES_DIR}/kith-fleet" || true
+fi
+
 if [ "$OS" = "darwin" ]; then
   echo "Downloading macOS menu bar helper (kith-menubar)..."
   verify_and_install "kith-menubar" "${INSTALL_DIR}/kith-menubar" || true

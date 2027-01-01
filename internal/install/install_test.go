@@ -2,6 +2,7 @@ package install
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -68,7 +69,13 @@ func TestInstallPreservesNonKithConfigsAndUninstallCleansUp(t *testing.T) {
 	}
 
 	rawHooks, _ := os.ReadFile(claudeSettings)
-	if !strings.Contains(string(rawHooks), "echo custom") || !strings.Contains(string(rawHooks), "/opt/homebrew/bin/kith hook pre --client claude") {
+	if !strings.Contains(string(rawHooks), "echo custom") ||
+		!strings.Contains(string(rawHooks), "/opt/homebrew/bin/kith hook pre --client claude") ||
+		!strings.Contains(string(rawHooks), "/opt/homebrew/bin/kith hook ask --client claude") ||
+		!strings.Contains(string(rawHooks), "/opt/homebrew/bin/kith hook stop --client claude") ||
+		!strings.Contains(string(rawHooks), "/opt/homebrew/bin/kith hook wait --client claude") ||
+		!strings.Contains(string(rawHooks), "/opt/homebrew/bin/kith hook event --client claude --type prompt") ||
+		!strings.Contains(string(rawHooks), "/opt/homebrew/bin/kith hook event --client claude --type notification") {
 		t.Fatalf("claude hooks missing custom or kith entries: %s", string(rawHooks))
 	}
 	if strings.Contains(string(rawHooks), "Cellar") || strings.Contains(string(rawHooks), "node") {
@@ -162,6 +169,10 @@ func TestShellQuoteAndXMLEscaping(t *testing.T) {
 	if strings.Contains(rPlist, "<string>pwn</string>") {
 		t.Fatalf("radar plist failed to XML-escape path:\n%s", rPlist)
 	}
+	fPlist := fleetLaunchAgentPlist(evil)
+	if strings.Contains(fPlist, "<string>pwn</string>") {
+		t.Fatalf("fleet plist failed to XML-escape path:\n%s", fPlist)
+	}
 }
 
 func TestUninstallRemovesHooksAndCodexAndDryRunDoesNotMutate(t *testing.T) {
@@ -217,15 +228,88 @@ func TestUninstallRemovesHooksAndCodexAndDryRunDoesNotMutate(t *testing.T) {
 		t.Fatalf("uninstall failed: %+v", rep)
 	}
 	rawClaude, _ := os.ReadFile(claudeSettings)
-	if strings.Contains(string(rawClaude), "hook pre") || !strings.Contains(string(rawClaude), "echo keep") {
+	if strings.Contains(string(rawClaude), "hook pre") || strings.Contains(string(rawClaude), "hook event") || !strings.Contains(string(rawClaude), "echo keep") {
 		t.Fatalf("claude hooks not cleaned cleanly:\n%s", string(rawClaude))
 	}
 	rawCursor, _ := os.ReadFile(cursorHooks)
-	if strings.Contains(string(rawCursor), "hook pre") || !strings.Contains(string(rawCursor), "echo keep-cursor") {
+	if strings.Contains(string(rawCursor), "hook pre") || strings.Contains(string(rawCursor), "hook event") || !strings.Contains(string(rawCursor), "echo keep-cursor") {
 		t.Fatalf("cursor hooks not cleaned cleanly:\n%s", string(rawCursor))
 	}
 	rawCodex, _ := os.ReadFile(codexToml)
 	if strings.Contains(string(rawCodex), "mcp_servers.kith") || !strings.Contains(string(rawCodex), "[mcp_servers.other]") {
 		t.Fatalf("codex config not cleaned cleanly:\n%s", string(rawCodex))
+	}
+}
+
+func TestAntigravityHooksKeepOtherHooksAndUserDisable(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "hooks.json")
+	if err := os.WriteFile(p, []byte(`{"lint":{"Stop":[{"command":"echo hi"}]},"kith":{"enabled":false}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := upsertAntigravityHooks(p, "/opt/homebrew/bin/kith", false); err != nil {
+		t.Fatal(err)
+	}
+	doc, err := readJSONObject(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry, _ := doc["kith"].(map[string]any)
+	if doc["lint"] == nil || entry["enabled"] != false || entry["PreToolUse"] == nil {
+		t.Fatalf("unexpected hooks.json: %v", doc)
+	}
+	if removed, err := removeAntigravityHooks(p, false); err != nil || !removed {
+		t.Fatalf("remove: %v %v", removed, err)
+	}
+	if doc, _ = readJSONObject(p); doc["kith"] != nil || doc["lint"] == nil {
+		t.Fatalf("after uninstall: %v", doc)
+	}
+}
+
+func TestCodexHooksKeepTheirPlaceAndNeedReview(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hooks.json")
+	if err := os.WriteFile(path, []byte(`{"hooks":{"PreToolUse":[{"hooks":[{"type":"command","command":"echo mine"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	install := func(bin string) string {
+		if err := upsertCodexHooks(path, bin, false); err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := os.ReadFile(path)
+		return string(raw)
+	}
+	first := install("/opt/homebrew/bin/kith")
+	// The user adds a hook after Kith's. Installing again must not move Kith's behind it.
+	doc, _ := readJSONObject(path)
+	pre := doc["hooks"].(map[string]any)["PreToolUse"].([]any)
+	doc["hooks"].(map[string]any)["PreToolUse"] = append(pre, map[string]any{"hooks": []any{map[string]any{"type": "command", "command": "echo later"}}})
+	if err := writeJSONAtomic(path, doc); err != nil {
+		t.Fatal(err)
+	}
+	second := install("/opt/homebrew/bin/kith")
+	if a, b := strings.Index(second, "hook pre --client codex"), strings.Index(second, "echo later"); a < 0 || a > b || strings.Count(second, "hook pre --client codex") != 1 {
+		t.Errorf("moved or duplicated:\n%s", second)
+	}
+	if !strings.Contains(first, "echo mine") {
+		t.Error("lost the user's hook")
+	}
+	if codexHooksReviewed(path) {
+		t.Error("claims the user reviewed the hooks")
+	}
+	toml := ""
+	for _, k := range []string{"pre_tool_use:1", "permission_request:0"} {
+		toml += fmt.Sprintf("[hooks.state.%q]\ntrusted_hash = \"sha256:x\"\n\n", path+":"+k+":0")
+	}
+	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte(toml), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !codexHooksReviewed(path) {
+		t.Error("misses the user's review")
+	}
+	if removed, err := removeCodexHooks(path, false); err != nil || !removed {
+		t.Fatal(removed, err)
+	}
+	if raw, _ := os.ReadFile(path); strings.Contains(string(raw), "kith") || !strings.Contains(string(raw), "echo later") {
+		t.Errorf("after removal:\n%s", raw)
 	}
 }

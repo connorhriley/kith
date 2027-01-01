@@ -2,6 +2,7 @@ package daemon
 
 import (
 	"bufio"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -29,8 +30,12 @@ func NewClient(sockPath string) *Client {
 }
 
 const (
-	// defaultTimeout bounds in-memory RPCs, including the hooks every edit waits on.
+	// defaultTimeout bounds in-memory RPCs.
 	defaultTimeout = 4 * time.Second
+	// hookTimeout keeps hot-path editor hooks bounded so a stalled daemon fails open promptly.
+	hookTimeout = 1500 * time.Millisecond
+	// pingTimeout bounds liveness probes so EnsureRunning does not multiply stalls.
+	pingTimeout = 750 * time.Millisecond
 	// gitTimeout bounds RPCs that run Git, a full checkout, or SQLite compaction.
 	gitTimeout = 2 * time.Minute
 )
@@ -46,6 +51,8 @@ var errUnanswered = errors.New("no answer from kith daemon")
 // timeoutFor returns how long a client waits for method before giving up.
 func timeoutFor(method string) time.Duration {
 	switch method {
+	case "hook.pre", "hook.post", "hook.stop", "hook.event":
+		return hookTimeout
 	case "commit", "integrate", "work.begin", "work.finish", "worktree.create", "worktree.remove", "audit", "gc":
 		return gitTimeout
 	}
@@ -77,8 +84,15 @@ func (c *Client) CallTimeout(method string, timeout time.Duration, params any, o
 		if !strings.HasPrefix(remote.msg, "unknown method: ") {
 			return err
 		}
-	} else if errors.Is(err, errUnanswered) && !repeatable(method) {
-		return fmt.Errorf("%s may still be running, check `kith events` before trying again: %w", method, err)
+	} else if errors.Is(err, errUnanswered) {
+		if !repeatable(method) {
+			return fmt.Errorf("%s may still be running, check `kith events` before trying again: %w", method, err)
+		}
+		// If a live daemon accepted our connection on a hook call and then stalled past the deadline,
+		// fail open immediately instead of stacking another timeout + respawn attempt.
+		if strings.HasPrefix(method, "hook.") && errors.Is(err, os.ErrDeadlineExceeded) {
+			return err
+		}
 	}
 	if err := c.EnsureRunning(); err != nil {
 		return err
@@ -89,10 +103,27 @@ func (c *Client) CallTimeout(method string, timeout time.Duration, params any, o
 // Ping checks whether kithd is currently reachable without auto-starting it.
 func (c *Client) Ping() (*PingResult, error) {
 	var res PingResult
-	if err := c.callOnce("ping", defaultTimeout, nil, &res); err != nil {
+	if err := c.callOnce("ping", pingTimeout, nil, &res); err != nil {
 		return nil, err
 	}
 	return &res, nil
+}
+
+// Stop asks a running kithd to exit and waits until it has. It never starts one.
+func (c *Client) Stop() error {
+	var ignored map[string]any
+	if err := c.callOnce("shutdown", defaultTimeout, nil, &ignored); err != nil {
+		if _, pingErr := c.Ping(); pingErr != nil {
+			return nil // There was nothing to stop, or it stopped before answering.
+		}
+		return err
+	}
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(25 * time.Millisecond) {
+		if _, err := c.Ping(); err != nil {
+			return nil
+		}
+	}
+	return errors.New("kith daemon is still running")
 }
 
 // EnsureRunning guarantees a compatible kithd instance is listening on c.sockPath.
@@ -114,9 +145,9 @@ func (c *Client) EnsureRunning() error {
 		}
 	}
 
-	exe, err := os.Executable()
+	exe, err := coreExecutable()
 	if err != nil {
-		return fmt.Errorf("resolve kith executable: %w", err)
+		return err
 	}
 	cmd := exec.Command(exe, "daemon", "--socket", c.sockPath)
 	cmd.Stdin = nil
@@ -149,7 +180,29 @@ func (c *Client) callOnce(method string, timeout time.Duration, params any, out 
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(timeout))
+	return exchange(conn, method, params, out)
+}
 
+// ErrDisconnected means kithd wasn't there or went away before answering.
+var ErrDisconnected = errors.New("kith daemon went away")
+
+// Hold sends a request that kithd answers only when something happens, however long that takes. It doesn't
+// start kithd, and it stops when ctx ends.
+func (c *Client) Hold(ctx context.Context, method string, params any, out any) error {
+	conn, err := net.DialTimeout("unix", c.sockPath, defaultTimeout)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrDisconnected, err)
+	}
+	defer conn.Close()
+	defer context.AfterFunc(ctx, func() { _ = conn.Close() })()
+	if err := exchange(conn, method, params, out); errors.Is(err, errUnanswered) {
+		return fmt.Errorf("%w: %w", ErrDisconnected, err)
+	} else {
+		return err
+	}
+}
+
+func exchange(conn net.Conn, method string, params any, out any) error {
 	var rawParams json.RawMessage
 	if params != nil {
 		b, err := json.Marshal(params)

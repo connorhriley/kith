@@ -32,15 +32,11 @@ jobs:
       contents: read
     uses: ./.github/workflows/ci.yml
 
-  build-artifacts:
-    name: Build release binaries and VSIX
+  build-portable:
+    name: Build Go binaries and VSIX
     needs: ci
-    runs-on: macos-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      id-token: write
-      attestations: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -60,18 +56,68 @@ jobs:
           CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/kith-darwin-amd64 ./cmd/kith
           CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/kith-linux-amd64  ./cmd/kith
           CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/kith-linux-arm64  ./cmd/kith
-      - name: Build universal macOS menu bar helper
-        run: |
-          node scripts/build-menubar.mjs
-          cp bin/kith-menubar artifacts/kith-menubar
+          CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/kith-fleet-darwin-arm64 ./cmd/kith-fleet
+          CGO_ENABLED=0 GOOS=darwin GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/kith-fleet-darwin-amd64 ./cmd/kith-fleet
+          CGO_ENABLED=0 GOOS=linux  GOARCH=amd64 go build -ldflags="-s -w" -o artifacts/kith-fleet-linux-amd64  ./cmd/kith-fleet
+          CGO_ENABLED=0 GOOS=linux  GOARCH=arm64 go build -ldflags="-s -w" -o artifacts/kith-fleet-linux-arm64  ./cmd/kith-fleet
       - name: Package editor extension VSIX
         run: |
           npm --prefix extensions/editor ci --ignore-scripts --no-audit --no-fund
           npm --prefix extensions/editor run package
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kith-build-portable
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
+
+  build-menubar:
+    name: Build macOS menu bar app
+    needs: ci
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 24
+      - name: Build universal macOS menu bar helper
+        run: |
+          mkdir -p artifacts
+          node scripts/build-menubar.mjs
+          cp bin/kith-menubar artifacts/kith-menubar
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: kith-build-menubar
+          path: artifacts/
+          if-no-files-found: error
+          retention-days: 7
+
+  # Only this job can sign provenance, and it runs no build tools or package scripts.
+  build-artifacts:
+    name: Checksum and attest release files
+    needs: [build-portable, build-menubar]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: kith-build-portable
+          path: artifacts
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: kith-build-menubar
+          path: artifacts
       - name: Generate SHA256SUMS.txt
         run: |
           cd artifacts
-          shasum -a 256 kith-darwin-arm64 kith-darwin-amd64 kith-linux-amd64 kith-linux-arm64 kith-menubar kith-editor.vsix > SHA256SUMS.txt
+          shasum -a 256 kith-darwin-arm64 kith-darwin-amd64 kith-linux-amd64 kith-linux-arm64 kith-fleet-darwin-arm64 kith-fleet-darwin-amd64 kith-fleet-linux-amd64 kith-fleet-linux-arm64 kith-menubar kith-editor.vsix > SHA256SUMS.txt
           cat SHA256SUMS.txt
       - name: Attest release binary provenance
         uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
@@ -152,7 +198,8 @@ jobs:
         run: |
           set -euo pipefail
           unset NPM_TOKEN NODE_AUTH_TOKEN
-          npm install -g npm@11.21.2
+          # Trusted publishing needs npm 11.5.1. Use the one that ships with Node rather than fetching another here.
+          node -e 'const [a, b, c] = process.argv[1].split(".").map(Number); if (a < 11 || (a === 11 && (b < 5 || (b === 5 && c < 1)))) { console.error("npm " + process.argv[1] + " is too old for trusted publishing"); process.exit(1); }' "$(npm --version)"
           npm publish --provenance --access public
 
   mcp-registry:
@@ -230,8 +277,8 @@ jobs:
         run: |
           if [ -n "$VSCE_PAT" ]; then echo "vsce=true" >> "$GITHUB_OUTPUT"; else echo "vsce=false" >> "$GITHUB_OUTPUT"; fi
           if [ -n "$OVSX_PAT" ]; then echo "ovsx=true" >> "$GITHUB_OUTPUT"; else echo "ovsx=false" >> "$GITHUB_OUTPUT"; fi
-      - name: Install lockfile-pinned VSCE CLI
-        if: steps.tokens.outputs.vsce == 'true'
+      - name: Install lockfile-pinned marketplace CLIs
+        if: steps.tokens.outputs.vsce == 'true' || steps.tokens.outputs.ovsx == 'true'
         run: npm --prefix extensions/editor ci --ignore-scripts --no-audit --no-fund
       - name: Publish to VS Code Marketplace
         if: steps.tokens.outputs.vsce == 'true'
@@ -243,7 +290,8 @@ jobs:
         if: steps.tokens.outputs.ovsx == 'true'
         env:
           OVSX_PAT: ${{ secrets.OVSX_PAT }}
-        run: npx --yes ovsx@1.4.0 publish --packagePath artifacts/kith-editor.vsix
+        working-directory: extensions/editor
+        run: ./node_modules/.bin/ovsx publish --packagePath ../../artifacts/kith-editor.vsix
       - name: Marketplace tokens are not configured
         if: steps.tokens.outputs.vsce != 'true' && steps.tokens.outputs.ovsx != 'true'
         run: echo "VSCE_PAT and OVSX_PAT are unset, so the editor extension was not published."

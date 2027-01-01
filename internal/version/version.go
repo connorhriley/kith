@@ -7,7 +7,7 @@ import (
 )
 
 const (
-	Version        = "0.5.3"
+	Version        = "0.6.0"
 	DaemonProtocol = 1
 )
 
@@ -51,6 +51,32 @@ func DaemonLockPath() string {
 // DBPath returns the single durable SQLite database path owned by kithd.
 func DBPath() string {
 	return filepath.Join(StateDir(), "state.db")
+}
+
+// ModulesDir returns the directory holding opt-in/sidecar Kith module binaries (e.g. kith-fleet).
+func ModulesDir() string {
+	if d := strings.TrimSpace(os.Getenv("KITH_MODULES_DIR")); d != "" {
+		return cleanPhysical(d)
+	}
+	return filepath.Join(StateDir(), "modules")
+}
+
+// FleetSocketPath returns the Unix socket path for the kith-fleet sidecar daemon.
+func FleetSocketPath() string {
+	if s := strings.TrimSpace(os.Getenv("KITH_FLEET_SOCKET")); s != "" {
+		return s
+	}
+	return filepath.Join(StateDir(), "kith-fleet.sock")
+}
+
+// FleetDBPath returns the dedicated SQLite database path owned by kith-fleet.
+func FleetDBPath() string {
+	return filepath.Join(ModulesDir(), "fleet.db")
+}
+
+// FleetLogsDir returns the log directory for dispatched agent runs.
+func FleetLogsDir() string {
+	return filepath.Join(ModulesDir(), "fleet-logs")
 }
 
 func cleanPhysical(p string) string {

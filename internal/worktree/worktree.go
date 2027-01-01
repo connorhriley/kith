@@ -38,10 +38,13 @@ type Entry struct {
 
 // Created describes a newly created Kith-managed isolated worktree.
 type Created struct {
-	Path      string   `json:"path"`
-	Branch    string   `json:"branch"`
-	BaseSHA   string   `json:"baseSha"`
-	CopiedEnv []string `json:"copiedEnv,omitempty"`
+	Path           string   `json:"path"`
+	Branch         string   `json:"branch"`
+	BaseSHA        string   `json:"baseSha"`
+	CopiedEnv      []string `json:"copiedEnv,omitempty"`
+	HydratedPaths  []string `json:"hydratedPaths,omitempty"`
+	SetupHookRan   bool     `json:"setupHookRan,omitempty"`
+	SetupUntrusted bool     `json:"setupUntrusted,omitempty"`
 }
 
 var unsafeNameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]+`)
@@ -174,11 +177,27 @@ func Create(layout *repo.Layout, sessionID, baseRef string) (*Created, error) {
 	}
 
 	copied := carryEnvFiles(layout.CheckoutRoot, wtPath)
+	hydrated := HydrateWorktreeInclude(layout.CheckoutRoot, wtPath)
+	setupRan, setupUntrusted, setupOut, setupErr := RunTrustedHook(layout.CheckoutRoot, wtPath, branch, "setup")
+	if setupErr != nil {
+		// Clean up failed setup worktree? Keep it so the user can inspect, but surface the error clearly.
+		return &Created{
+			Path:          wtPath,
+			Branch:        branch,
+			BaseSHA:       headSHA,
+			CopiedEnv:     copied,
+			HydratedPaths: hydrated,
+			SetupHookRan:  setupRan,
+		}, fmt.Errorf("worktree created at %s, but setup hook failed: %v (%s)", wtPath, setupErr, setupOut)
+	}
 	return &Created{
-		Path:      wtPath,
-		Branch:    branch,
-		BaseSHA:   headSHA,
-		CopiedEnv: copied,
+		Path:           wtPath,
+		Branch:         branch,
+		BaseSHA:        headSHA,
+		CopiedEnv:      copied,
+		HydratedPaths:  hydrated,
+		SetupHookRan:   setupRan,
+		SetupUntrusted: setupUntrusted,
 	}, nil
 }
 
@@ -195,6 +214,72 @@ func IsDirty(wtPath string) (bool, error) {
 		return true, err
 	}
 	return len(bytes.TrimSpace(out)) > 0, nil
+}
+
+// rebuilt names ignored directories and files that tools make again by themselves.
+var rebuilt = map[string]bool{
+	"node_modules": true, "dist": true, "build": true, "out": true, "target": true, "bin": true, "obj": true, "coverage": true,
+	".next": true, ".nuxt": true, ".svelte-kit": true, ".turbo": true, ".parcel-cache": true, ".cache": true, ".vite": true,
+	".venv": true, "venv": true, "__pycache__": true, ".pytest_cache": true, ".mypy_cache": true, ".ruff_cache": true, ".tox": true,
+	".gradle": true, "DerivedData": true, ".build": true, "vendor": true, ".DS_Store": true, ".eslintcache": true, ".coverage": true,
+}
+
+// IgnoredWork lists files Git ignores in a worktree that would be lost with it: everything except what Kith
+// brought along from the primary checkout and has not changed since, and what tools can rebuild.
+func IgnoredWork(primaryRoot, wtPath string) ([]string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.fsmonitor=false", "status", "--porcelain", "-z", "--ignored")
+	cmd.Dir = wtPath
+	cmd.WaitDelay = 300 * time.Millisecond
+	cmd.Env = append(os.Environ(), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0")
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	hydrated := make(map[string]bool)
+	if raw, err := os.ReadFile(filepath.Join(primaryRoot, ".worktreeinclude")); err == nil {
+		for line := range strings.SplitSeq(string(raw), "\n") {
+			hydrated[filepath.Clean(strings.TrimSpace(line))] = true
+		}
+	}
+	var work []string
+	for entry := range strings.SplitSeq(string(out), "\x00") {
+		rel, ok := strings.CutPrefix(entry, "!! ")
+		if !ok {
+			continue
+		}
+		name := filepath.Base(rel)
+		switch filepath.Ext(name) {
+		case ".log", ".pyc", ".tsbuildinfo", ".swp":
+			continue
+		}
+		if rebuilt[name] || (strings.HasSuffix(rel, "/") && hydrated[filepath.Clean(rel)]) || sameFile(filepath.Join(primaryRoot, rel), filepath.Join(wtPath, rel)) {
+			continue
+		}
+		work = append(work, rel)
+	}
+	return work, nil
+}
+
+// sameFile reports whether two regular files, or two links, hold the same thing.
+func sameFile(a, b string) bool {
+	fa, errA := os.Lstat(a)
+	fb, errB := os.Lstat(b)
+	if errA != nil || errB != nil || fa.Mode().Type() != fb.Mode().Type() {
+		return false
+	}
+	if fa.Mode().Type() == os.ModeSymlink {
+		la, errA := os.Readlink(a)
+		lb, errB := os.Readlink(b)
+		return errA == nil && errB == nil && la == lb
+	}
+	if !fa.Mode().IsRegular() || fa.Size() != fb.Size() || fa.Size() > 64<<20 {
+		return false
+	}
+	ra, errA := os.ReadFile(a)
+	rb, errB := os.ReadFile(b)
+	return errA == nil && errB == nil && bytes.Equal(ra, rb)
 }
 
 // IsMerged reports whether commitOrBranch is an ancestor of targetRef (typically HEAD of primary checkout).
@@ -255,6 +340,18 @@ func Remove(layout *repo.Layout, wtPath, branch string, force bool) error {
 		}
 		if dirty {
 			return fmt.Errorf("refusing to remove dirty worktree %s (commit or pass --force)", realWT)
+		}
+		work, err := IgnoredWork(layout.CheckoutRoot, realWT)
+		if err != nil {
+			return fmt.Errorf("cannot check %s for ignored files: %w", realWT, err)
+		}
+		if len(work) > 0 {
+			more := ""
+			if len(work) > 3 {
+				more = fmt.Sprintf(" and %d more", len(work)-3)
+				work = work[:3]
+			}
+			return fmt.Errorf("refusing to remove worktree %s: Git ignores %s%s there, and it would be lost (copy it out or pass --force)", realWT, strings.Join(work, ", "), more)
 		}
 	}
 

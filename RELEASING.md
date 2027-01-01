@@ -11,6 +11,7 @@ The tag must point at a commit that contains `.github/workflows/release.yml`. Gi
    - `internal/version/version.go` (`Version`)
    - `extensions/editor/package.json` (`version`)
    - `plugins/kith/.claude-plugin/plugin.json` (`version`)
+   - `.claude-plugin/marketplace.json` (`plugins[0].version`)
    - `packaging/homebrew/kith.rb` (`version`)
    - `server.json` (`version` and `packages[0].version`)
    - A new `## X.Y.Z (YYYY-MM-DD)` section at the top of `CHANGELOG.md`
@@ -21,6 +22,8 @@ make check
 make menubar        # on macOS
 npm run release:check
 ```
+
+   To try pull requests against GitHub as well, make a private throwaway repository called `kith-pr-test` with a `check.sh` and a workflow that runs it on pull requests. `KITH_LIVE_PR_REPO=you/kith-pr-test go test ./internal/fleet -run TestLivePullRequest -v` then takes one pull request from a failing check to merged.
 
 3. Merge to `main` and verify pull-request CI (`go-test (ubuntu-latest)` and `go-test (macos-latest)` in `.github/workflows/ci.yml`, plus CodeQL).
 4. Tag the merge commit and push the tag:
@@ -38,11 +41,11 @@ You can also run the Release workflow manually with **Use workflow from** set to
 
 1. **Verify (`verify`)**: Runs `KITH_REQUIRE_RELEASE_TAG=1 node scripts/check-release-manifest.mjs` to validate the tag, synchronized versions across Go/npm/editor/Claude plugin/Homebrew/`server.json`, and non-empty `CHANGELOG.md` notes.
 2. **CI (`ci`)**: Calls `.github/workflows/ci.yml` (Go formatting check, `go vet`, `go test -race ./...` on Linux and macOS, 4-target static Go cross-compile, native universal macOS menu bar build/test, and VS Code/Cursor extension check & VSIX packaging).
-3. **Build & Attest (`build-artifacts`)**: Cross-compiles static Go binaries (`kith-darwin-arm64`, `kith-darwin-amd64`, `kith-linux-amd64`, `kith-linux-arm64`), builds universal `kith-menubar`, packages `kith-editor.vsix`, generates `SHA256SUMS.txt`, and publishes SLSA build provenance attestations via `actions/attest-build-provenance`.
+3. **Build and attest (`build-portable`, `build-menubar`, `build-artifacts`)**: On Linux, cross-compiles static Go binaries (`kith-*` and `kith-fleet-*` for `darwin/arm64`, `darwin/amd64`, `linux/amd64`, `linux/arm64`) and packages `kith-editor.vsix`. On macOS, builds universal `kith-menubar`. A last job, the only one allowed to sign, generates `SHA256SUMS.txt`, and publishes SLSA build provenance attestations via `actions/attest-build-provenance`.
 4. **GitHub Release (`github-release`)**: Creates or updates the GitHub release using the matching `CHANGELOG.md` section and uploads all binaries, `kith-editor.vsix`, and `SHA256SUMS.txt`.
-5. **npm (`publish-npm`)**: Publishes the thin zero-dependency `kith-coord` npm launcher with OIDC trusted publishing (`npm publish --provenance --access public`) unless `kith-coord@X.Y.Z` is already live on npm. No `NPM_TOKEN` is used.
+5. **npm (`publish-npm`)**: Publishes the thin zero-dependency `kith-coord` npm launcher with OIDC trusted publishing (`npm publish --provenance --access public`, with the npm that ships with Node 24) unless `kith-coord@X.Y.Z` is already live on npm. No `NPM_TOKEN` is used.
 6. **MCP Registry (`mcp-registry`)**: Waits for `kith-coord@X.Y.Z` to appear on npm, verifies `mcp-publisher` by SHA-256, and publishes `server.json` via GitHub OIDC.
-7. **Editor Marketplaces (`editor`)**: Publishes `artifacts/kith-editor.vsix` to VS Code Marketplace (using the lockfile-pinned `@vscode/vsce` in `extensions/editor`) and Open VSX (pinned `ovsx`) when `VSCE_PAT` / `OVSX_PAT` secrets are configured.
+7. **Editor Marketplaces (`editor`)**: Publishes `artifacts/kith-editor.vsix` to VS Code Marketplace and Open VSX (using `@vscode/vsce` and `ovsx`, both pinned by the lockfile in `extensions/editor`) when `VSCE_PAT` / `OVSX_PAT` secrets are configured.
 
 After the GitHub Release finishes, update `connorhriley/homebrew-tap` (`Formula/kith.rb`) with the release's `SHA256SUMS.txt` digests.
 

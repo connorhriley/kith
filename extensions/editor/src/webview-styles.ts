@@ -9,6 +9,8 @@ export const WEBVIEW_STYLES = `
     --k-link: var(--vscode-textLink-foreground, var(--vscode-foreground, #3794ff));
     --k-link-active: var(--vscode-textLink-activeForeground, var(--k-link));
     --k-error: var(--vscode-errorForeground, #f48771);
+    /* Some light themes' error color is too pale for text, so text leans toward the foreground. Borders keep it. */
+    --k-error-text: color-mix(in srgb, var(--k-error) 55%, var(--k-fg));
     --k-warn: var(--vscode-editorWarning-foreground, var(--vscode-foreground, #cca700));
     --k-badge-bg: var(--vscode-badge-background, #4d4d4d);
     --k-badge-fg: var(--vscode-badge-foreground, #ffffff);
@@ -133,7 +135,7 @@ export const WEBVIEW_STYLES = `
     flex-shrink: 0;
   }
 
-  .st-conflict { color: var(--k-error); border-color: var(--k-error); }
+  .st-conflict { color: var(--k-error-text); border-color: var(--k-error); }
   .st-warn { color: var(--k-fg); border-color: var(--k-warn); }
   .st-ok { color: var(--k-fg); }
   .st-active { background: var(--k-badge-bg); color: var(--k-badge-fg); border-color: var(--k-border); }
@@ -170,7 +172,7 @@ export const WEBVIEW_STYLES = `
     font-variant-numeric: tabular-nums;
   }
 
-  .section-title.danger { color: var(--k-error); }
+  .section-title.danger { color: var(--k-error-text); }
   .section-title.warn { color: var(--k-fg); }
 
   .quiet-action {
@@ -250,7 +252,7 @@ export const WEBVIEW_STYLES = `
     font-weight: 700;
     text-transform: uppercase;
     letter-spacing: 0.04em;
-    color: var(--k-error);
+    color: var(--k-error-text);
     flex-shrink: 0;
   }
 
@@ -345,7 +347,7 @@ export const WEBVIEW_STYLES = `
   }
 
   .state-badge.state-blocked {
-    color: var(--k-error);
+    color: var(--k-error-text);
     border-color: var(--k-error);
   }
 
@@ -477,7 +479,7 @@ export const WEBVIEW_STYLES = `
 
   .mono { font-family: var(--k-mono); font-size: 0.88rem; overflow-wrap: anywhere; }
   .muted { color: var(--k-muted); font-size: 0.88rem; overflow-wrap: anywhere; }
-  .err-text { color: var(--k-error); font-weight: 600; }
+  .err-text { color: var(--k-error-text); font-weight: 600; }
   .num-col { font-family: var(--k-mono); font-size: 0.88rem; font-variant-numeric: tabular-nums; flex-shrink: 0; }
 
   .stat-strip {
@@ -541,7 +543,7 @@ export const WEBVIEW_STYLES = `
     color: var(--k-fg);
   }
 
-  .glyph-fail { color: var(--k-error); }
+  .glyph-fail { color: var(--k-error-text); }
 
   .doctor-row {
     padding: 5px 0;

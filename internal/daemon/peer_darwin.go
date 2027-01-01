@@ -35,3 +35,15 @@ func verifyPeerUID(conn net.Conn) error {
 	}
 	return nil
 }
+
+func peerPID(conn net.Conn) int {
+	pid := 0
+	if uc, ok := conn.(*net.UnixConn); ok {
+		if raw, err := uc.SyscallConn(); err == nil {
+			_ = raw.Control(func(fd uintptr) {
+				pid, _ = unix.GetsockoptInt(int(fd), unix.SOL_LOCAL, unix.LOCAL_PEERPID)
+			})
+		}
+	}
+	return pid
+}

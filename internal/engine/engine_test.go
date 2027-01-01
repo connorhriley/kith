@@ -549,3 +549,50 @@ func TestIntegrateVerificationDoesNotBlockConcurrentBranchCommit(t *testing.T) {
 		t.Fatalf("integration failed: %v", err)
 	}
 }
+
+func TestReapExpiredExtendsLiveSessionLocksAndExplicitWorktreeHonoredInMainMode(t *testing.T) {
+	eng, _, repoDir := setupEngineAndRepo(t)
+	pid := os.Getpid()
+
+	// 1. Live non-ephemeral session with expired session lease + expired lock must keep BOTH
+	//    the session and its file lock across ReapExpired().
+	pre := eng.HandlePreHook(PreHookRequest{
+		RepoDir: repoDir, Client: "claude", SessionID: "long-runner", PID: pid,
+		ToolName: "Edit", FilePath: "src/a.ts",
+	})
+	if !pre.Allowed {
+		t.Fatalf("pre edit failed: %+v", pre)
+	}
+	past := time.Now().Add(-5 * time.Minute).UnixMilli()
+	eng.mu.Lock()
+	eng.sessions[pre.SessionID].LeaseExpiresAt = past
+	for _, l := range eng.locks {
+		if l.OwnerSessionID == pre.SessionID {
+			l.ExpiresAt = past
+		}
+	}
+	eng.mu.Unlock()
+
+	eng.ReapExpired()
+
+	ws, err := eng.GetStatus(repoDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(ws.Repos[0].Sessions) != 1 || len(ws.Repos[0].Locks) != 1 {
+		t.Fatalf("expected live session and its lock to be extended by ReapExpired, got sessions=%d locks=%d",
+			len(ws.Repos[0].Sessions), len(ws.Repos[0].Locks))
+	}
+
+	// 2. Explicit IsolateWorktree=true must create an isolated worktree even when repo is in default "main" mode.
+	begin, err := eng.HandleBeginWork(BeginWorkRequest{
+		RepoDir: repoDir, Client: "run", PID: pid, Title: "Isolated task", IsolateWorktree: true,
+	})
+	if err != nil {
+		t.Fatalf("HandleBeginWork(IsolateWorktree=true) failed: %v", err)
+	}
+	if begin.Worktree == nil || begin.Worktree.Path == "" {
+		t.Fatalf("expected explicit IsolateWorktree=true to create worktree in main mode, got %+v", begin)
+	}
+	t.Cleanup(func() { _ = eng.RemoveWorktree(repoDir, begin.Worktree.Path, true) })
+}

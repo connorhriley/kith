@@ -147,8 +147,35 @@ func cmdWorktree(args []string) int {
 		}
 		return 0
 
+	case "trust":
+		hooks, digest, err := worktree.TrustRepoHooks(target)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "kith worktree trust: %v\n", err)
+			return 1
+		}
+		if *asJSON {
+			printJSON(map[string]any{"repo": target, "digest": digest, "hooks": hooks})
+		} else {
+			fmt.Printf("Trusted .kith.toml hooks for %s (sha256 %s).\n", target, digest[:12])
+			if hooks.Setup != "" {
+				fmt.Printf("  setup:    %s\n", hooks.Setup)
+			}
+			if hooks.Teardown != "" {
+				fmt.Printf("  teardown: %s\n", hooks.Teardown)
+			}
+		}
+		return 0
+
+	case "untrust":
+		if err := worktree.UntrustRepoHooks(target); err != nil {
+			fmt.Fprintf(os.Stderr, "kith worktree untrust: %v\n", err)
+			return 1
+		}
+		fmt.Printf("Removed .kith.toml trust for %s.\n", target)
+		return 0
+
 	default:
-		fmt.Fprintln(os.Stderr, "Expected: kith worktree list|create|remove")
+		fmt.Fprintln(os.Stderr, "Expected: kith worktree list|create|remove|trust|untrust")
 		return 2
 	}
 }
@@ -161,10 +188,25 @@ func cmdIntegrate(args []string) int {
 	targetBranch := fs.String("into", "", "Target branch (defaults to primary HEAD branch)")
 	verifyCmd := fs.String("verify", "", "Optional verification command run in staged merge tree")
 	timeoutSec := fs.Int("timeout", 180, "Verification timeout in seconds")
+	squash := fs.Bool("squash", false, "Squash branch changes into a single linear commit")
+	rebase := fs.Bool("rebase", false, "Rebase branch commits linearly onto target branch")
+	message := fs.String("m", "", "Optional commit message for --squash or merge")
+	cleanup := fs.Bool("cleanup", false, "Remove clean Kith worktree and branch after successful integration")
+	dryRun := fs.Bool("dry-run", false, "Run merge, overlap, and verify checks without moving the target branch")
 	asJSON := fs.Bool("json", false, "Output JSON")
 	sock := fs.String("socket", "", "Daemon socket path")
 	if err := parseFlags(fs, args); err != nil {
 		return 2
+	}
+	strategy := "merge"
+	if *squash && *rebase {
+		fmt.Fprintln(os.Stderr, "kith integrate: --squash and --rebase are mutually exclusive")
+		return 2
+	}
+	if *squash {
+		strategy = "squash"
+	} else if *rebase {
+		strategy = "rebase"
 	}
 	target := *repoDir
 	if target == "" {
@@ -185,6 +227,10 @@ func cmdIntegrate(args []string) int {
 		TargetBranch:   *targetBranch,
 		VerifyCmd:      *verifyCmd,
 		TimeoutSeconds: *timeoutSec,
+		Strategy:       strategy,
+		CommitMessage:  *message,
+		DryRun:         *dryRun,
+		Cleanup:        *cleanup,
 	}, &res); err != nil {
 		fmt.Fprintf(os.Stderr, "kith integrate: %v\n", err)
 		return 1
@@ -199,7 +245,15 @@ func cmdIntegrate(args []string) int {
 		if len(short) > 7 {
 			short = short[:7]
 		}
-		fmt.Printf("Integrated %s into %s (%s, %d file(s)).\n", res.SourceBranch, res.TargetBranch, short, len(res.ChangedFiles))
+		if *dryRun {
+			fmt.Printf("Dry-run OK: %s -> %s (%s, %d file(s), staged %s).\n", res.SourceBranch, res.TargetBranch, res.Strategy, len(res.ChangedFiles), short)
+			return 0
+		}
+		cleanNote := ""
+		if res.CleanedUp {
+			cleanNote = ", cleaned up worktree"
+		}
+		fmt.Printf("Integrated %s into %s (%s %s, %d file(s)%s).\n", res.SourceBranch, res.TargetBranch, res.Strategy, short, len(res.ChangedFiles), cleanNote)
 	}
 	if !res.OK {
 		return 1

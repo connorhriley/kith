@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -15,15 +16,25 @@ import (
 	"runtime"
 	"slices"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/connorhriley/kith/internal/daemon"
+	"github.com/connorhriley/kith/internal/moduleapi"
 	"github.com/connorhriley/kith/internal/repo"
 	"github.com/connorhriley/kith/internal/version"
 )
 
 //go:embed appicon.icns
 var appIconICNS []byte
+
+// Space Grotesk is Kith's display typeface (SIL Open Font License, shipped beside it).
+//
+//go:embed SpaceGrotesk.ttf
+var displayFont []byte
+
+//go:embed SpaceGrotesk-OFL.txt
+var displayFontLicense []byte
 
 // CheckResult represents one pass/fail item from install, uninstall, or doctor.
 type CheckResult struct {
@@ -135,10 +146,25 @@ func Install(targetDir string, dryRun bool) Report {
 	claudeSettings := filepath.Join(home, ".claude", "settings.json")
 	add("claude-hooks", upsertClaudeHooks(claudeSettings, bin, dryRun), detailForMode(dryRun, claudeSettings, "would configure "+claudeSettings))
 
+	// Global Codex hooks (~/.codex/hooks.json), for its CLI and the ChatGPT app.
+	if codexHooks := filepath.Join(home, ".codex", "hooks.json"); dirExists(filepath.Dir(codexHooks)) {
+		err := upsertCodexHooks(codexHooks, bin, dryRun)
+		detail := codexHooks
+		if !codexHooksReviewed(codexHooks) {
+			detail = codexReviewNote
+		}
+		add("codex-hooks", err, detailForMode(dryRun, detail, "would configure "+codexHooks))
+	}
+
 	// 4. Global Cursor hooks (~/.cursor/hooks.json).
 	if _, err := os.Stat(filepath.Join(home, ".cursor")); err == nil {
 		cursorHooks := filepath.Join(home, ".cursor", "hooks.json")
 		add("cursor-hooks", upsertCursorHooks(cursorHooks, bin, dryRun), detailForMode(dryRun, cursorHooks, "would configure "+cursorHooks))
+	}
+
+	// Global Antigravity hooks (~/.gemini/config/hooks.json). Without them its edits bypass Kith.
+	if agHooks := antigravityHooksPath(home); dirExists(filepath.Dir(agHooks)) {
+		add("antigravity-hooks", upsertAntigravityHooks(agHooks, bin, dryRun), detailForMode(dryRun, agHooks, "would configure "+agHooks))
 	}
 
 	// 5. macOS LaunchAgent for kith daemon + optional kith-menubar (skipped in KITH_HOME test sandboxes).
@@ -160,6 +186,14 @@ func Install(targetDir string, dryRun bool) Report {
 			radarPlist := filepath.Join(home, "Library", "LaunchAgents", "dev.kith.radar.plist")
 			rErr := installRadarLaunchAgent(radarPlist, launchBin, watchDir, bin, dryRun)
 			add("menubar-autostart", rErr, detailForMode(dryRun, radarPlist, "would install "+radarPlist))
+		}
+
+		// Optional Kith Fleet sidecar LaunchAgent when kith-fleet is installed.
+		fleetBin := findFleetBinary(bin)
+		if fleetBin != "" {
+			fleetPlist := filepath.Join(home, "Library", "LaunchAgents", "dev.kith.module.fleet.plist")
+			fErr := installFleetLaunchAgent(fleetPlist, fleetBin, dryRun)
+			add("fleet-autostart", fErr, detailForMode(dryRun, fleetPlist, "would install "+fleetPlist))
 		}
 	}
 
@@ -216,12 +250,28 @@ func Uninstall(dryRun bool) Report {
 		}
 	}
 
+	codexHooks := filepath.Join(home, ".codex", "hooks.json")
+	if _, err := os.Stat(codexHooks); err == nil {
+		removed, err := removeCodexHooks(codexHooks, dryRun)
+		if err != nil || removed {
+			add("codex-hooks", err, detailForMode(dryRun, "removed kith hooks from "+codexHooks, "would remove kith hooks from "+codexHooks))
+		}
+	}
+
 	// 4. Remove Cursor hooks.
 	cursorHooks := filepath.Join(home, ".cursor", "hooks.json")
 	if _, err := os.Stat(cursorHooks); err == nil {
 		removed, err := removeCursorHooks(cursorHooks, dryRun)
 		if err != nil || removed {
 			add("cursor-hooks", err, detailForMode(dryRun, "removed kith hooks from "+cursorHooks, "would remove kith hooks from "+cursorHooks))
+		}
+	}
+
+	agHooks := antigravityHooksPath(home)
+	if _, err := os.Stat(agHooks); err == nil {
+		removed, err := removeAntigravityHooks(agHooks, dryRun)
+		if err != nil || removed {
+			add("antigravity-hooks", err, detailForMode(dryRun, "removed kith hooks from "+agHooks, "would remove kith hooks from "+agHooks))
 		}
 	}
 
@@ -234,6 +284,7 @@ func Uninstall(dryRun bool) Report {
 		}{
 			{"daemon-autostart", filepath.Join(home, "Library", "LaunchAgents", "dev.kith.daemon.plist")},
 			{"menubar-autostart", filepath.Join(home, "Library", "LaunchAgents", "dev.kith.radar.plist")},
+			{"fleet-autostart", filepath.Join(home, "Library", "LaunchAgents", "dev.kith.module.fleet.plist")},
 		} {
 			if _, err := os.Stat(agent.plist); err == nil {
 				var rmErr error
@@ -257,16 +308,40 @@ func Uninstall(dryRun bool) Report {
 		}
 	}
 
-	// 6. Stop running daemon.
+	// 6. Stop Fleet, then Core. The other way round, Fleet would start Core again.
+	var stopErr error
 	if !dryRun {
-		dc := daemon.NewClient("")
-		var ignored map[string]any
-		_ = dc.Call("shutdown", nil, &ignored)
-	} else {
-		add("daemon-stop", nil, "would shut down running daemon")
+		stopErr = errors.Join(StopFleet(), daemon.NewClient("").Stop())
 	}
+	add("daemon-stop", stopErr, detailForMode(dryRun, "Kith and Fleet aren't running in the background any more", "would stop Kith and Fleet running in the background"))
 
 	return buildReport(StableBinaryPath(), checks)
+}
+
+// StopFleet asks a running Fleet daemon to exit, which stops its tasks, and waits until it has.
+func StopFleet() error {
+	conn, err := net.DialTimeout("unix", version.FleetSocketPath(), time.Second)
+	if err != nil {
+		return nil // It isn't running.
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	if err := json.NewEncoder(conn).Encode(moduleapi.ActionRequest{Module: "fleet", Action: "shutdown"}); err != nil {
+		return fmt.Errorf("stop Fleet: %w", err)
+	}
+	_, _ = io.Copy(io.Discard, conn)
+	// Its socket goes first and its tasks after that. It holds this lock until the very end.
+	lock, err := os.Open(version.FleetDBPath() + ".lock")
+	if err != nil {
+		return nil
+	}
+	defer lock.Close()
+	for end := time.Now().Add(10 * time.Second); time.Now().Before(end); time.Sleep(25 * time.Millisecond) {
+		if syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) == nil {
+			return nil
+		}
+	}
+	return errors.New("Fleet is still stopping its tasks. Run this again in a moment")
 }
 
 // Doctor verifies Kith binary, git, live daemon RPC latency, SQLite store, installed hooks/MCP
@@ -346,6 +421,31 @@ func checkInstalledConfigs(home string) []CheckResult {
 		} else {
 			out = append(out, CheckResult{Name: "cursor-hooks", OK: true, Detail: "not configured (run `kith install` to enable)"})
 		}
+	}
+
+	// Codex skips hooks the user hasn't reviewed.
+	codexHooks := filepath.Join(home, ".codex", "hooks.json")
+	if dirExists(filepath.Dir(codexHooks)) {
+		detail := codexHooks
+		if doc, err := readJSONObject(codexHooks); err != nil || !hasKithHooksInDoc(doc, codexHookEvents) {
+			detail = "not configured: Codex edits are not checked (run `kith install` to enable)"
+		} else if !codexHooksReviewed(codexHooks) {
+			detail = codexReviewNote
+		}
+		out = append(out, CheckResult{Name: "codex-hooks", OK: true, Detail: detail})
+	}
+
+	// Antigravity edits files without asking Kith unless its hooks are installed.
+	if agHooks := antigravityHooksPath(home); dirExists(filepath.Dir(agHooks)) {
+		detail := "not configured: Antigravity edits are not checked (run `kith install` to enable)"
+		doc, err := readJSONObject(agHooks)
+		if entry, ok := doc["kith"].(map[string]any); err == nil && ok {
+			detail = agHooks
+			if entry["enabled"] == false {
+				detail = "disabled in " + agHooks + ": Antigravity edits are not checked"
+			}
+		}
+		out = append(out, CheckResult{Name: "antigravity-hooks", OK: true, Detail: detail})
 	}
 
 	// Verify configured MCP binary paths exist when kith is registered.
@@ -472,24 +572,29 @@ func upsertClaudeHooks(filePath, bin string, dryRun bool) error {
 		hooksMap = make(map[string]any)
 	}
 	quoted := shellQuote(bin)
-	setHook := func(event, matcher, cmd string) {
+	setHook := func(event, matcher string, handlers ...map[string]any) {
 		existing, _ := hooksMap[event].([]any)
 		filtered, _ := filterNonKithHooks(existing)
-		entry := map[string]any{
-			"hooks": []map[string]any{
-				{"type": "command", "command": cmd},
-			},
+		for _, h := range handlers {
+			h["type"] = "command"
 		}
+		entry := map[string]any{"hooks": handlers}
 		if matcher != "" {
 			entry["matcher"] = matcher
 		}
 		filtered = append(filtered, entry)
 		hooksMap[event] = filtered
 	}
-	setHook("SessionStart", "", quoted+" hook session-start --client claude")
-	setHook("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit|Bash", quoted+" hook pre --client claude")
-	setHook("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit|Bash", quoted+" hook post --client claude")
-	setHook("Stop", "", quoted+" hook stop --client claude")
+	setHook("SessionStart", "", map[string]any{"command": quoted + " hook session-start --client claude"})
+	setHook("UserPromptSubmit", "", map[string]any{"command": quoted + " hook event --client claude --type prompt"})
+	setHook("Notification", "permission_prompt|idle_prompt|elicitation_dialog", map[string]any{"command": quoted + " hook event --client claude --type notification"})
+	setHook("PreToolUse", "Edit|Write|MultiEdit|NotebookEdit|Bash", map[string]any{"command": quoted + " hook pre --client claude"})
+	setHook("PostToolUse", "Edit|Write|MultiEdit|NotebookEdit|Bash", map[string]any{"command": quoted + " hook post --client claude"})
+	// These two wait for the user. The first runs beside Claude's own prompt, the second in the background.
+	const day = 24 * 60 * 60
+	setHook("PermissionRequest", "", map[string]any{"command": quoted + " hook ask --client claude", "timeout": day})
+	setHook("Stop", "", map[string]any{"command": quoted + " hook stop --client claude"},
+		map[string]any{"command": quoted + " hook wait --client claude", "asyncRewake": true, "timeout": day})
 	doc["hooks"] = hooksMap
 	if dryRun {
 		return nil
@@ -497,8 +602,81 @@ func upsertClaudeHooks(filePath, bin string, dryRun bool) error {
 	return writeJSONAtomic(filePath, doc)
 }
 
+const codexReviewNote = "installed, but off until you approve them: open Codex and review its hooks (/hooks in the CLI)"
+
+const codexToolMatcher = "^(Bash|apply_patch)$"
+
+// upsertCodexHooks keeps every entry in its place. Codex asks the user to review a hook again when its
+// definition or position changes.
+func upsertCodexHooks(filePath, bin string, dryRun bool) error {
+	doc, err := readJSONObject(filePath)
+	if err != nil {
+		return err
+	}
+	before, _ := json.Marshal(doc)
+	hooksMap, _ := doc["hooks"].(map[string]any)
+	if hooksMap == nil {
+		hooksMap = make(map[string]any)
+	}
+	set := func(event, matcher, args string, timeout int, status string) {
+		handler := map[string]any{"type": "command", "command": shellQuote(bin) + " hook " + args + " --client codex", "timeout": timeout}
+		if status != "" {
+			handler["statusMessage"] = status
+		}
+		entry := map[string]any{"hooks": []any{handler}}
+		if matcher != "" {
+			entry["matcher"] = matcher
+		}
+		items, _ := hooksMap[event].([]any)
+		if at := slices.IndexFunc(items, isKithHookEntry); at >= 0 {
+			items[at] = entry
+		} else {
+			items = append(items, entry)
+		}
+		hooksMap[event] = items
+	}
+	set("SessionStart", "", "session-start", 10, "")
+	set("UserPromptSubmit", "", "event --type prompt", 10, "")
+	set("PreToolUse", codexToolMatcher, "pre", 10, "")
+	set("PostToolUse", codexToolMatcher, "post", 10, "")
+	set("PermissionRequest", "", "ask", 180, "Waiting for your answer in Kith Fleet")
+	set("Stop", "", "stop", 10, "")
+	doc["hooks"] = hooksMap
+	if after, _ := json.Marshal(doc); dryRun || string(after) == string(before) {
+		return nil
+	}
+	return writeJSONAtomic(filePath, doc)
+}
+
+var codexHookEvents = []string{"SessionStart", "UserPromptSubmit", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop"}
+
+func removeCodexHooks(filePath string, dryRun bool) (bool, error) {
+	return removeHooksFromJSON(filePath, codexHookEvents, dryRun)
+}
+
+// codexHooksReviewed reports whether the user has approved Kith's hooks in Codex. Kith never does that for them.
+func codexHooksReviewed(hooksPath string) bool {
+	raw, err := os.ReadFile(filepath.Join(filepath.Dir(hooksPath), "config.toml"))
+	if err != nil {
+		return false
+	}
+	doc, _ := readJSONObject(hooksPath)
+	hooksMap, _ := doc["hooks"].(map[string]any)
+	for event, key := range map[string]string{"PreToolUse": "pre_tool_use", "PermissionRequest": "permission_request"} {
+		items, _ := hooksMap[event].([]any)
+		at := slices.IndexFunc(items, isKithHookEntry)
+		section := fmt.Sprintf("[hooks.state.%q]", fmt.Sprintf("%s:%s:%d:0", hooksPath, key, at))
+		_, rest, found := strings.Cut(string(raw), section)
+		body, _, _ := strings.Cut(rest, "\n[")
+		if at < 0 || !found || !strings.Contains(body, "trusted_hash") {
+			return false
+		}
+	}
+	return true
+}
+
 func removeClaudeHooks(filePath string, dryRun bool) (bool, error) {
-	return removeHooksFromJSON(filePath, []string{"SessionStart", "PreToolUse", "PostToolUse", "Stop"}, dryRun)
+	return removeHooksFromJSON(filePath, []string{"SessionStart", "UserPromptSubmit", "Notification", "PreToolUse", "PostToolUse", "PermissionRequest", "Stop"}, dryRun)
 }
 
 func upsertCursorHooks(filePath, bin string, dryRun bool) error {
@@ -519,6 +697,7 @@ func upsertCursorHooks(filePath, bin string, dryRun bool) error {
 		hooksMap[event] = filtered
 	}
 	setHook("sessionStart", quoted+" hook session-start --client cursor")
+	setHook("beforeSubmitPrompt", quoted+" hook event --client cursor --type prompt")
 	setHook("preToolUse", quoted+" hook pre --client cursor")
 	setHook("postToolUse", quoted+" hook post --client cursor")
 	setHook("stop", quoted+" hook stop --client cursor")
@@ -530,7 +709,59 @@ func upsertCursorHooks(filePath, bin string, dryRun bool) error {
 }
 
 func removeCursorHooks(filePath string, dryRun bool) (bool, error) {
-	return removeHooksFromJSON(filePath, []string{"sessionStart", "preToolUse", "postToolUse", "stop"}, dryRun)
+	return removeHooksFromJSON(filePath, []string{"sessionStart", "beforeSubmitPrompt", "preToolUse", "postToolUse", "stop"}, dryRun)
+}
+
+func antigravityHooksPath(home string) string {
+	return filepath.Join(home, ".gemini", "config", "hooks.json")
+}
+
+func dirExists(path string) bool {
+	fi, err := os.Stat(path)
+	return err == nil && fi.IsDir()
+}
+
+// antigravityToolMatcher lists every Antigravity tool that writes files or runs shell commands.
+const antigravityToolMatcher = "edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|run_command"
+
+// upsertAntigravityHooks sets the "kith" entry; Antigravity keys hooks.json by hook name, not by event.
+func upsertAntigravityHooks(filePath, bin string, dryRun bool) error {
+	doc, err := readJSONObject(filePath)
+	if err != nil {
+		return err
+	}
+	handler := func(phase string) []map[string]any {
+		return []map[string]any{{"type": "command", "command": shellQuote(bin) + " hook " + phase + " --client antigravity", "timeout": 10}}
+	}
+	entry := map[string]any{
+		"SessionStart": handler("session-start"),
+		"PreToolUse":   []map[string]any{{"matcher": antigravityToolMatcher, "hooks": handler("pre")}},
+		"PostToolUse":  []map[string]any{{"matcher": antigravityToolMatcher, "hooks": handler("post")}},
+		"Stop":         handler("stop"),
+	}
+	if old, _ := doc["kith"].(map[string]any); old["enabled"] == false {
+		entry["enabled"] = false // The user turned it off; reinstalling must not turn it back on.
+	}
+	doc["kith"] = entry
+	if dryRun {
+		return nil
+	}
+	return writeJSONAtomic(filePath, doc)
+}
+
+func removeAntigravityHooks(filePath string, dryRun bool) (bool, error) {
+	doc, err := readJSONObject(filePath)
+	if err != nil {
+		return false, err
+	}
+	if _, ok := doc["kith"]; !ok {
+		return false, nil
+	}
+	delete(doc, "kith")
+	if dryRun {
+		return true, nil
+	}
+	return true, writeJSONAtomic(filePath, doc)
 }
 
 func removeHooksFromJSON(filePath string, events []string, dryRun bool) (bool, error) {
@@ -727,6 +958,57 @@ func installDaemonLaunchAgent(plistPath, bin string, dryRun bool) error {
 	return writeAndLoadLaunchAgent(plistPath, daemonLaunchAgentPlist(bin), dryRun)
 }
 
+func findFleetBinary(kithBin string) string {
+	candidates := []string{
+		filepath.Join(version.ModulesDir(), "kith-fleet"),
+		filepath.Join(filepath.Dir(kithBin), "kith-fleet"),
+	}
+	for _, c := range candidates {
+		if fi, err := os.Stat(c); err == nil && !fi.IsDir() && fi.Mode()&0o111 != 0 {
+			return c
+		}
+	}
+	return ""
+}
+
+func fleetLaunchAgentPlist(fleetBin string) string {
+	escBin := xmlEscape(fleetBin)
+	escLog := xmlEscape(filepath.Join(version.StateDir(), "logs", "kith-fleet.log"))
+	return fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>dev.kith.module.fleet</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>%s</string>
+    <string>daemon</string>
+  </array>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Interactive</string>
+  <key>StandardOutPath</key>
+  <string>%s</string>
+  <key>StandardErrorPath</key>
+  <string>%s</string>
+</dict>
+</plist>
+`, escBin, escLog, escLog)
+}
+
+func installFleetLaunchAgent(plistPath, fleetBin string, dryRun bool) error {
+	if !dryRun {
+		if err := os.MkdirAll(filepath.Dir(daemonLogPath()), 0o700); err != nil {
+			return err
+		}
+	}
+	return writeAndLoadLaunchAgent(plistPath, fleetLaunchAgentPlist(fleetBin), dryRun)
+}
+
 // ensureMacAppBundle creates or atomically updates <stateDir>/Kith.app so macOS treats
 // kith-menubar as a real LSUIElement app bundle with Kith's native icon for UserNotifications.
 func ensureMacAppBundle(stateDir, menubarBin string, dryRun bool) (string, error) {
@@ -785,6 +1067,12 @@ func ensureMacAppBundle(stateDir, menubarBin string, dryRun bool) (string, error
 	}
 	if len(appIconICNS) > 0 {
 		if err := os.WriteFile(filepath.Join(resDir, "AppIcon.icns"), appIconICNS, 0o644); err != nil {
+			return "", err
+		}
+	}
+
+	for name, data := range map[string][]byte{"SpaceGrotesk.ttf": displayFont, "SpaceGrotesk-OFL.txt": displayFontLicense} {
+		if err := os.WriteFile(filepath.Join(resDir, name), data, 0o644); err != nil {
 			return "", err
 		}
 	}

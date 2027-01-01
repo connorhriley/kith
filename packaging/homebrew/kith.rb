@@ -3,37 +3,57 @@
 class Kith < Formula
   desc "Local coordination daemon and CLI for parallel coding agents"
   homepage "https://github.com/connorhriley/kith"
-  version "0.5.3"
+  version "0.6.0"
   license "MIT"
 
   on_macos do
     if Hardware::CPU.arm?
-      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-darwin-arm64"
+      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-darwin-arm64", using: :nounzip
       sha256 "REPLACE_WITH_DARWIN_ARM64_SHA256"
+      resource "fleet" do
+        url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-fleet-darwin-arm64", using: :nounzip
+        sha256 "REPLACE_WITH_FLEET_DARWIN_ARM64_SHA256"
+      end
     else
-      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-darwin-amd64"
+      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-darwin-amd64", using: :nounzip
       sha256 "REPLACE_WITH_DARWIN_AMD64_SHA256"
+      resource "fleet" do
+        url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-fleet-darwin-amd64", using: :nounzip
+        sha256 "REPLACE_WITH_FLEET_DARWIN_AMD64_SHA256"
+      end
     end
 
     resource "menubar" do
-      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-menubar"
+      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-menubar", using: :nounzip
       sha256 "REPLACE_WITH_MENUBAR_SHA256"
     end
   end
 
   on_linux do
     if Hardware::CPU.arm?
-      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-linux-arm64"
+      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-linux-arm64", using: :nounzip
       sha256 "REPLACE_WITH_LINUX_ARM64_SHA256"
+      resource "fleet" do
+        url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-fleet-linux-arm64", using: :nounzip
+        sha256 "REPLACE_WITH_FLEET_LINUX_ARM64_SHA256"
+      end
     else
-      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-linux-amd64"
+      url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-linux-amd64", using: :nounzip
       sha256 "REPLACE_WITH_LINUX_AMD64_SHA256"
+      resource "fleet" do
+        url "https://github.com/connorhriley/kith/releases/download/v#{version}/kith-fleet-linux-amd64", using: :nounzip
+        sha256 "REPLACE_WITH_FLEET_LINUX_AMD64_SHA256"
+      end
     end
   end
 
   def install
     binary = Dir["kith-*"].first || "kith"
     bin.install binary => "kith"
+    resource("fleet").stage do
+      fleet_bin = Dir["kith-fleet-*"].first || "kith-fleet"
+      bin.install fleet_bin => "kith-fleet"
+    end
     if OS.mac?
       resource("menubar").stage do
         bin.install "kith-menubar"

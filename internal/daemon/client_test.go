@@ -89,7 +89,7 @@ func TestSlowMethodsOutliveTheDefaultDeadline(t *testing.T) {
 			t.Errorf("%s deadline %s is too short for real Git work", m, got)
 		}
 	}
-	if got := timeoutFor("hook.pre"); got != defaultTimeout {
-		t.Errorf("hook.pre deadline = %s, want %s", got, defaultTimeout)
+	if got := timeoutFor("hook.pre"); got != hookTimeout || got > defaultTimeout {
+		t.Errorf("hook.pre deadline = %s, want %s (<= %s)", got, hookTimeout, defaultTimeout)
 	}
 }

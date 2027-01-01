@@ -15,11 +15,13 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/connorhriley/kith/internal/gitops"
 	"github.com/connorhriley/kith/internal/glob"
+	"github.com/connorhriley/kith/internal/moduleapi"
 	"github.com/connorhriley/kith/internal/proc"
 	"github.com/connorhriley/kith/internal/repo"
 	"github.com/connorhriley/kith/internal/store"
@@ -90,21 +92,31 @@ type Engine struct {
 	mu               sync.RWMutex
 	store            *store.Store
 	repos            map[string]*store.RepoRecord
-	sessions         map[string]*store.SessionRecord            // by session ID
-	sessionsByRepo   map[string]map[string]*store.SessionRecord // repoCommonDir -> session ID -> record
-	sessionKeys      map[string]string                          // repoCommonDir + "\x00" + sessionKey -> session ID
-	sessionPersisted map[string]int64                           // session ID -> last SQLite upsert unix ms
-	locks            map[string]*store.LockRecord               // by lock ID
-	locksByRepo      map[string]map[string]*store.LockRecord    // repoCommonDir -> lock ID -> record
-	tasks            map[string]*store.TaskRecord               // by task ID
-	tasksByRepo      map[string]map[string]*store.TaskRecord    // repoCommonDir -> task ID -> record
-	mutexes          map[string]*MutexLease                     // repoCommonDir + "\x00" + name
-	ports            map[string]*PortLease                      // repoCommonDir + "\x00" + service
-	commitLocks      map[string]*sync.Mutex                     // per-repo commit & merge promotion serializer
-	integrateLocks   map[string]*sync.Mutex                     // per-repo merge-queue serializer
-	legacyChecked    map[string]bool                            // per-repo O(1) guard for one-time legacy import
-	caseFolds        map[string]bool                            // per-repo: does the filesystem ignore case?
-	enforcementMode  string                                     // global default: block | warn | off
+	sessions         map[string]*store.SessionRecord                   // by session ID
+	sessionsByRepo   map[string]map[string]*store.SessionRecord        // repoCommonDir -> session ID -> record
+	sessionKeys      map[string]string                                 // repoCommonDir + "\x00" + sessionKey -> session ID
+	sessionPersisted map[string]int64                                  // session ID -> last SQLite upsert unix ms
+	sessionHosts     map[string]*moduleapi.HostContext                 // ephemeral zero-fork host/TTY context per session
+	messages         map[string]SessionMessage                         // by the client's session id
+	sent             []SessionMessage                                  // delivered messages, for the history
+	asks             map[string]*openAsk                               // prompts agents are showing, by ask id
+	deferred         map[string]deferredAsk                            // prompts only the client can answer
+	listeners        map[string]chan string                            // idle sessions, by the client's session id
+	sessionActivity  map[string]moduleapi.SessionActivity              // ephemeral hook-driven attention state per session
+	modules          map[string]*moduleapi.ModuleRegistration          // registered sidecar modules by name
+	moduleUI         map[string]*moduleapi.ModuleUI                    // declarative menu overlays by module name
+	sessionAnn       map[string]map[string]moduleapi.SessionAnnotation // sessionID -> module -> annotation
+	locks            map[string]*store.LockRecord                      // by lock ID
+	locksByRepo      map[string]map[string]*store.LockRecord           // repoCommonDir -> lock ID -> record
+	tasks            map[string]*store.TaskRecord                      // by task ID
+	tasksByRepo      map[string]map[string]*store.TaskRecord           // repoCommonDir -> task ID -> record
+	mutexes          map[string]*MutexLease                            // repoCommonDir + "\x00" + name
+	ports            map[string]*PortLease                             // repoCommonDir + "\x00" + service
+	commitLocks      map[string]*sync.Mutex                            // per-repo commit & merge promotion serializer
+	integrateLocks   map[string]*sync.Mutex                            // per-repo merge-queue serializer
+	legacyChecked    map[string]bool                                   // per-repo O(1) guard for one-time legacy import
+	caseFolds        map[string]bool                                   // per-repo: does the filesystem ignore case?
+	enforcementMode  string                                            // global default: block | warn | off
 	startedAt        int64
 	ignoreMu         sync.RWMutex
 	ignoreCache      map[string]ignoreEntry
@@ -126,6 +138,15 @@ func New(st *store.Store) (*Engine, error) {
 		sessionsByRepo:   make(map[string]map[string]*store.SessionRecord),
 		sessionKeys:      make(map[string]string),
 		sessionPersisted: make(map[string]int64),
+		sessionHosts:     make(map[string]*moduleapi.HostContext),
+		sessionActivity:  make(map[string]moduleapi.SessionActivity),
+		messages:         make(map[string]SessionMessage),
+		asks:             make(map[string]*openAsk),
+		deferred:         make(map[string]deferredAsk),
+		listeners:        make(map[string]chan string),
+		modules:          make(map[string]*moduleapi.ModuleRegistration),
+		moduleUI:         make(map[string]*moduleapi.ModuleUI),
+		sessionAnn:       make(map[string]map[string]moduleapi.SessionAnnotation),
 		locks:            make(map[string]*store.LockRecord),
 		locksByRepo:      make(map[string]map[string]*store.LockRecord),
 		tasks:            make(map[string]*store.TaskRecord),
@@ -166,6 +187,9 @@ func (e *Engine) deleteSessionLocked(s *store.SessionRecord) {
 	delete(e.sessions, s.ID)
 	delete(e.sessionKeys, sessionCompositeKey(s.RepoCommonDir, s.SessionKey))
 	delete(e.sessionPersisted, s.ID)
+	delete(e.sessionHosts, s.ID)
+	delete(e.sessionActivity, s.ID)
+	delete(e.sessionAnn, s.ID)
 	if byRepo := e.sessionsByRepo[s.RepoCommonDir]; byRepo != nil {
 		delete(byRepo, s.ID)
 		if len(byRepo) == 0 {
@@ -501,7 +525,7 @@ func (e *Engine) upsertSessionLocked(layout *repo.Layout, client, sessionKey str
 		LeaseExpiresAt: now + ttl.Milliseconds(),
 	}
 	e.putSessionLocked(s)
-	_ = e.store.UpsertSession(*s)
+	_ = e.store.UpsertSession(cloneSessionRecord(s))
 	e.sessionPersisted[s.ID] = now
 	_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, s.ID, "session_joined", map[string]any{
 		"client":    s.Client,
@@ -511,11 +535,28 @@ func (e *Engine) upsertSessionLocked(layout *repo.Layout, client, sessionKey str
 	return s, true, false
 }
 
+var sessionRev atomic.Uint64
+
+// cloneSessionRecord copies a session for use after e.mu is released. Call it with e.mu held, so that copies are
+// numbered in the order the changes were made.
 func cloneSessionRecord(s *store.SessionRecord) store.SessionRecord {
 	cp := *s
+	cp.Rev = sessionRev.Add(1)
 	cp.TouchedFiles = slices.Clone(s.TouchedFiles)
 	cp.RecentFiles = slices.Clone(s.RecentFiles)
 	return cp
+}
+
+// saveLock writes a lock without holding e.mu. If it was released in the meantime, its row goes again, so a
+// restart can't bring it back.
+func (e *Engine) saveLock(l store.LockRecord) {
+	_ = e.store.UpsertLock(l)
+	e.mu.RLock()
+	_, held := e.locks[l.ID]
+	e.mu.RUnlock()
+	if !held {
+		_ = e.store.DeleteLock(l.ID)
+	}
 }
 
 func cloneTaskRecord(t *store.TaskRecord) store.TaskRecord {
@@ -549,28 +590,9 @@ func (e *Engine) ReapExpired() int {
 	var changedRepos []string
 	var dirtyHeartbeats []store.SessionRecord
 
-	// 1. Prune expired locks.
-	for id, l := range e.locks {
-		if l.ExpiresAt <= now {
-			e.deleteLockLocked(l)
-			_ = e.store.DeleteLock(id)
-			changedRepos = append(changedRepos, l.RepoCommonDir)
-		}
-	}
-
-	// 2. Prune expired mutexes and ports.
-	for k, m := range e.mutexes {
-		if m.ExpiresAt <= now {
-			delete(e.mutexes, k)
-		}
-	}
-	for k, p := range e.ports {
-		if p.ExpiresAt <= now {
-			delete(e.ports, k)
-		}
-	}
-
-	// 3. Reap dead or expired sessions and flush periodic heartbeats.
+	// 1. Reap dead or expired sessions FIRST, extending live host sessions and their active locks
+	// before pruning expired locks (otherwise a long-running agent loses its locks while its session survives).
+	extendedSessions := make(map[string]int64)
 	for id, s := range e.sessions {
 		if s.Status != "active" {
 			continue
@@ -584,7 +606,9 @@ func (e *Engine) ReapExpired() int {
 			} else if proc.IsAlive(s.PID, s.PIDStart) {
 				// Long-lived live host (e.g. Claude running a 40m test command): extend lease
 				// while the host process is alive and not ephemeral.
-				s.LeaseExpiresAt = now + DefaultLeaseTTL.Milliseconds()
+				newExpiry := now + DefaultLeaseTTL.Milliseconds()
+				s.LeaseExpiresAt = newExpiry
+				extendedSessions[id] = newExpiry
 				dirtyHeartbeats = append(dirtyHeartbeats, cloneSessionRecord(s))
 				e.sessionPersisted[id] = now
 			} else {
@@ -600,8 +624,47 @@ func (e *Engine) ReapExpired() int {
 			reaped++
 		}
 	}
+
+	// 2. Extend locks belonging to live renewed sessions; prune genuinely expired locks.
+	var extendedLocks []store.LockRecord
+	for id, l := range e.locks {
+		if newExp, ok := extendedSessions[l.OwnerSessionID]; ok {
+			if l.ExpiresAt < newExp {
+				l.ExpiresAt = newExp
+				extendedLocks = append(extendedLocks, *l)
+			}
+			continue
+		}
+		if l.ExpiresAt <= now {
+			// Also renew locks for live non-ephemeral sessions whose own lease is still active.
+			if owner, ok := e.sessions[l.OwnerSessionID]; ok && owner.Status == "active" && !owner.Ephemeral && owner.PID > 0 && proc.IsAlive(owner.PID, owner.PIDStart) {
+				l.ExpiresAt = now + DefaultLeaseTTL.Milliseconds()
+				extendedLocks = append(extendedLocks, *l)
+				continue
+			}
+			e.deleteLockLocked(l)
+			_ = e.store.DeleteLock(id)
+			changedRepos = append(changedRepos, l.RepoCommonDir)
+		}
+	}
+
+	// 3. Prune expired mutexes, ports, and stale module registrations.
+	e.pruneExpiredModulesLocked(now)
+	for k, m := range e.mutexes {
+		if m.ExpiresAt <= now {
+			delete(e.mutexes, k)
+		}
+	}
+	for k, p := range e.ports {
+		if p.ExpiresAt <= now {
+			delete(e.ports, k)
+		}
+	}
 	e.mu.Unlock()
 
+	for _, l := range extendedLocks {
+		e.saveLock(l)
+	}
 	for _, s := range dirtyHeartbeats {
 		_ = e.store.UpsertSession(s)
 	}
@@ -637,7 +700,7 @@ func (e *Engine) retireSessionLocked(sessionID, newStatus string) {
 	now := time.Now().UnixMilli()
 	s.Status = newStatus
 	s.LastSeenAt = now
-	_ = e.store.UpsertSession(*s)
+	_ = e.store.UpsertSession(cloneSessionRecord(s))
 	e.deleteSessionLocked(s)
 
 	for _, l := range e.locksByRepo[s.RepoCommonDir] {
@@ -668,15 +731,17 @@ func (e *Engine) retireSessionLocked(sessionID, newStatus string) {
 
 // PreHookRequest is sent by `kith hook pre` over the Unix socket.
 type PreHookRequest struct {
-	RepoDir     string `json:"repoDir"`
-	Client      string `json:"client"`
-	SessionID   string `json:"sessionId"`
-	Scope       string `json:"scope,omitempty"`
-	PID         int    `json:"pid"`
-	ToolName    string `json:"toolName"`
-	FilePath    string `json:"filePath,omitempty"`
-	Command     string `json:"command,omitempty"`
-	Enforcement string `json:"enforcement,omitempty"`
+	RepoDir     string                 `json:"repoDir"`
+	Client      string                 `json:"client"`
+	SessionID   string                 `json:"sessionId"`
+	Scope       string                 `json:"scope,omitempty"`
+	PID         int                    `json:"pid"`
+	ToolName    string                 `json:"toolName"`
+	FilePath    string                 `json:"filePath,omitempty"`
+	Command     string                 `json:"command,omitempty"`
+	Enforcement string                 `json:"enforcement,omitempty"`
+	CheckOnly   bool                   `json:"checkOnly,omitempty"` // look for a conflict without locking the file
+	Host        *moduleapi.HostContext `json:"host,omitempty"`
 }
 
 // PreHookResponse is returned by the daemon in <1 ms.
@@ -731,6 +796,12 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 		worktree = layout.CheckoutRoot
 	}
 	sess, newlyJoined, sessDirty := e.hookSessionLocked(layout, req.Client, req.SessionID, req.Scope, key, req.PID, ephemeral, worktree)
+	e.recordSessionHostLocked(sess.ID, req.Host, req.PID)
+	e.sessionActivity[sess.ID] = moduleapi.SessionActivity{
+		State:     moduleapi.StateWorking,
+		Detail:    req.ToolName,
+		UpdatedAt: sess.LastSeenAt,
+	}
 
 	var notices []string
 	linked := e.linkedSessionLocked(sess.ID)
@@ -754,6 +825,11 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 		if conflict := e.findConflictingLockWithLinkedLocked(layout.CommonGitDir, sess.ID, linked, glob.Literal(relFile)); conflict != nil {
 			owner := e.sessions[conflict.OwnerSessionID]
 			detail := formatLockConflict(relFile, conflict, owner, e.activeTaskForSessionLocked(layout.CommonGitDir, conflict.OwnerSessionID))
+			e.sessionActivity[sess.ID] = moduleapi.SessionActivity{
+				State:     moduleapi.StateBlocked,
+				Detail:    "Blocked on " + relFile,
+				UpdatedAt: sess.LastSeenAt,
+			}
 			var persistSnap *store.SessionRecord
 			if sessDirty {
 				cp := cloneSessionRecord(sess)
@@ -776,6 +852,12 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 			return PreHookResponse{Allowed: false, ExitCode: 2, Message: detail, SessionID: sess.ID}
 		}
 
+		if req.CheckOnly {
+			sessID := sess.ID
+			e.mu.Unlock()
+			return PreHookResponse{Allowed: true, SessionID: sessID}
+		}
+
 		// Acquire exclusive lock unless already held by this session with >60s left.
 		lockChanged, newLock, lockType := e.ensureFileLockInMemLocked(layout, sess, glob.Literal(relFile), "Auto-locked on "+req.ToolName)
 		touched := recordFileTouch(sess, relFile)
@@ -789,7 +871,7 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 		e.mu.Unlock()
 
 		if newLock != nil {
-			_ = e.store.UpsertLock(*newLock)
+			e.saveLock(*newLock)
 			if lockType != "" {
 				_, _ = e.store.AppendEvent(layout.CommonGitDir, layout.RepoID, sessID, "lock_acquired", map[string]any{
 					"pattern":  newLock.Pattern,
@@ -815,7 +897,9 @@ func (e *Engine) HandlePreHook(req PreHookRequest) PreHookResponse {
 			persistSnap = &cp
 			e.sessionPersisted[sess.ID] = sess.LastSeenAt
 		}
-		safe, reason := gitops.CheckSharedBashSafety(req.Command, peerCount > 0, layout.IsLinkedWorktree, sessID)
+		// Only treat a linked worktree as isolated when no peer session shares that same checkout root.
+		isolatedWorktree := layout.IsLinkedWorktree && !e.hasPeerInCheckoutLocked(layout.CommonGitDir, layout.CheckoutRoot, sess.ID, linked)
+		safe, reason := gitops.CheckSharedBashSafety(req.Command, peerCount > 0, isolatedWorktree, sessID, layout.CheckoutRoot)
 		e.mu.Unlock()
 		if persistSnap != nil {
 			_ = e.store.UpsertSession(*persistSnap)
@@ -857,8 +941,9 @@ type PostHookRequest struct {
 
 // PostHookResponse returns optional concise context (e.g. HEAD drift notice).
 type PostHookResponse struct {
-	Message   string `json:"message,omitempty"`
-	SessionID string `json:"sessionId,omitempty"`
+	UserMessage string `json:"userMessage,omitempty"` // sent by the user from Fleet
+	Message     string `json:"message,omitempty"`
+	SessionID   string `json:"sessionId,omitempty"`
 }
 
 // HandlePostHook updates touched files and checks HEAD drift without running shadow-git or AST writes.
@@ -928,14 +1013,25 @@ func (e *Engine) HandleStopHook(req StopHookRequest) {
 	if key == "" {
 		return
 	}
+	var targetCommonDir string
+	if strings.TrimSpace(req.RepoDir) != "" {
+		if layout, err := repo.Discover(req.RepoDir); err == nil {
+			targetCommonDir = layout.CommonGitDir
+		}
+	}
 	now := time.Now().UnixMilli()
 	e.mu.Lock()
 	var touchedRepos []string
 	for id, s := range e.sessions {
+		if targetCommonDir != "" && s.RepoCommonDir != targetCommonDir {
+			continue
+		}
 		if s.SessionKey != key && !(id == req.SessionID && strings.TrimSpace(req.Scope) == "") {
 			continue
 		}
-		hasTask := e.activeTaskForSessionLocked(s.RepoCommonDir, id) != nil
+		linked := e.linkedSessionLocked(id)
+		hasTask := e.activeTaskForSessionLocked(s.RepoCommonDir, id) != nil ||
+			(linked != "" && e.activeTaskForSessionLocked(s.RepoCommonDir, linked) != nil)
 		if ephemeral && !hasTask {
 			e.retireSessionLocked(id, "completed")
 			touchedRepos = append(touchedRepos, s.RepoCommonDir)
@@ -944,7 +1040,20 @@ func (e *Engine) HandleStopHook(req StopHookRequest) {
 		s.LastSeenAt = now
 		s.LeaseExpiresAt = now + DefaultLeaseTTL.Milliseconds()
 		s.TouchedFiles = []string{}
-		_ = e.store.UpsertSession(*s)
+		if s.WorktreePath != "" {
+			e.sessionActivity[id] = moduleapi.SessionActivity{
+				State:     moduleapi.StateReadyToMerge,
+				Detail:    "Turn complete in worktree",
+				UpdatedAt: now,
+			}
+		} else {
+			e.sessionActivity[id] = moduleapi.SessionActivity{
+				State:     moduleapi.StateIdle,
+				Detail:    "Waiting for next prompt",
+				UpdatedAt: now,
+			}
+		}
+		_ = e.store.UpsertSession(cloneSessionRecord(s))
 		e.sessionPersisted[id] = now
 		if !hasTask {
 			released := false
@@ -1107,7 +1216,14 @@ func (e *Engine) HandleBeginWork(req BeginWorkRequest) (BeginWorkResponse, error
 	now := time.Now().UnixMilli()
 	e.mu.Lock()
 	e.ensureRepoLocked(layout)
+	_, sessionExisted := e.sessions[req.SessionID]
 	sess := e.resolveOrCreateSessionLocked(layout, req.SessionID, req.Client, req.PID)
+	heldBefore := make(map[string]bool)
+	for id, l := range e.locksByRepo[layout.CommonGitDir] {
+		if l.OwnerSessionID == sess.ID {
+			heldBefore[id] = true
+		}
+	}
 
 	var conflicts []ClaimConflict
 	cleanScopes := make([]string, 0, len(req.ScopeGlobs))
@@ -1157,19 +1273,40 @@ func (e *Engine) HandleBeginWork(req BeginWorkRequest) (BeginWorkResponse, error
 		"title":  task.Title,
 		"scopes": cleanScopes,
 	})
-	wantWT := req.IsolateWorktree && e.repos[layout.CommonGitDir].WorkflowMode == "worktrees" && sess.WorktreePath == ""
+	// Honor explicit IsolateWorktree requests regardless of repo default mode (e.g. `kith run --worktree`,
+	// `kith dispatch`, or `kith_work isolateWorktree: true`). If creation fails, fail loudly instead of
+	// silently executing inside the shared primary checkout.
+	wantWT := req.IsolateWorktree && sess.WorktreePath == ""
 	sessID := sess.ID
+	taskID := task.ID
 	status := e.repoStatusMemoryLocked(layout, now)
 	e.mu.Unlock()
 
 	var wtRec *store.WorktreeRecord
 	if wantWT {
-		if created, wtErr := e.CreateWorktree(layout.CheckoutRoot, sessID, ""); wtErr == nil {
-			wtRec = created
-			e.mu.RLock()
-			status = e.repoStatusMemoryLocked(layout, time.Now().UnixMilli())
-			e.mu.RUnlock()
+		created, wtErr := e.CreateWorktree(layout.CheckoutRoot, sessID, "")
+		if wtErr != nil {
+			// Roll back newly created task & claims so caller doesn't leak locks on a failed isolated start.
+			e.mu.Lock()
+			if t := e.tasks[taskID]; t != nil {
+				e.deleteTaskLocked(t)
+			}
+			for id, l := range e.locksByRepo[layout.CommonGitDir] {
+				if l.OwnerSessionID == sessID && !heldBefore[id] {
+					e.deleteLockLocked(l)
+					_ = e.store.DeleteLock(id)
+				}
+			}
+			if !sessionExisted {
+				e.retireSessionLocked(sessID, "abandoned")
+			}
+			e.mu.Unlock()
+			return BeginWorkResponse{}, fmt.Errorf("create isolated worktree: %w", wtErr)
 		}
+		wtRec = created
+		e.mu.RLock()
+		status = e.repoStatusMemoryLocked(layout, time.Now().UnixMilli())
+		e.mu.RUnlock()
 	}
 	statuses := []RepoStatus{status}
 	e.hydrateRepoStatuses([]*repo.Layout{layout}, statuses)
@@ -1496,7 +1633,7 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 					}
 				}
 				s.TouchedFiles = kept
-				_ = e.store.UpsertSession(*s)
+				_ = e.store.UpsertSession(cloneSessionRecord(s))
 				e.sessionPersisted[s.ID] = s.LastSeenAt
 			}
 		}
@@ -1698,24 +1835,27 @@ func isTCPPortFree(port int) bool {
 
 // RepoStatus is the canonical snapshot returned by status, brief, and live UI subscribers.
 type RepoStatus struct {
-	CheckoutRoot string                    `json:"checkoutRoot"`
-	CommonGitDir string                    `json:"commonGitDir"`
-	RepoID       string                    `json:"repoId"`
-	WorkflowMode string                    `json:"workflowMode"`
-	Branch       string                    `json:"branch,omitempty"`
-	HeadSHA      string                    `json:"headSha,omitempty"`
-	DirtyCount   int                       `json:"dirtyCount"`
-	DirtyFiles   []repo.DirtyFile          `json:"dirtyFiles,omitempty"`
-	Overlaps     []repo.WorktreeOverlap    `json:"overlaps,omitempty"`
-	Sessions     []store.SessionRecord     `json:"sessions"`
-	Locks        []store.LockRecord        `json:"locks"`
-	Tasks        []store.TaskRecord        `json:"tasks"`
-	Handoffs     []store.HandoffRecord     `json:"handoffs"`
-	Worktrees    []store.WorktreeRecord    `json:"worktrees,omitempty"`
-	Integrations []store.IntegrationRecord `json:"integrations,omitempty"`
-	Mutexes      []MutexLease              `json:"mutexes,omitempty"`
-	Ports        []PortLease               `json:"ports,omitempty"`
-	ObservedAt   int64                     `json:"observedAt"`
+	CheckoutRoot    string                                   `json:"checkoutRoot"`
+	CommonGitDir    string                                   `json:"commonGitDir"`
+	RepoID          string                                   `json:"repoId"`
+	WorkflowMode    string                                   `json:"workflowMode"`
+	Branch          string                                   `json:"branch,omitempty"`
+	HeadSHA         string                                   `json:"headSha,omitempty"`
+	DirtyCount      int                                      `json:"dirtyCount"`
+	DirtyFiles      []repo.DirtyFile                         `json:"dirtyFiles,omitempty"`
+	Overlaps        []repo.WorktreeOverlap                   `json:"overlaps,omitempty"`
+	Sessions        []store.SessionRecord                    `json:"sessions"`
+	SessionHosts    map[string]moduleapi.HostContext         `json:"sessionHosts,omitempty"`
+	SessionActivity map[string]moduleapi.SessionActivity     `json:"sessionActivity,omitempty"`
+	Annotations     map[string][]moduleapi.SessionAnnotation `json:"annotations,omitempty"`
+	Locks           []store.LockRecord                       `json:"locks"`
+	Tasks           []store.TaskRecord                       `json:"tasks"`
+	Handoffs        []store.HandoffRecord                    `json:"handoffs"`
+	Worktrees       []store.WorktreeRecord                   `json:"worktrees,omitempty"`
+	Integrations    []store.IntegrationRecord                `json:"integrations,omitempty"`
+	Mutexes         []MutexLease                             `json:"mutexes,omitempty"`
+	Ports           []PortLease                              `json:"ports,omitempty"`
+	ObservedAt      int64                                    `json:"observedAt"`
 }
 
 // DaemonInfo describes the live kithd process for native control-plane views.
@@ -1737,16 +1877,18 @@ type ActivityEvent struct {
 	Timestamp int64          `json:"timestamp"`
 }
 
-// WorkspaceStatus aggregates one or more repositories (supports parent directories like /Users/user/Briefed).
+// WorkspaceStatus aggregates one or more repositories (supports parent directories like ~/work).
 type WorkspaceStatus struct {
-	TargetDir       string          `json:"targetDir"`
-	MultiRepo       bool            `json:"multiRepo"`
-	EnforcementMode string          `json:"enforcementMode,omitempty"`
-	Daemon          *DaemonInfo     `json:"daemon,omitempty"`
-	KnownWorkspaces []string        `json:"knownWorkspaces,omitempty"`
-	RecentEvents    []ActivityEvent `json:"recentEvents,omitempty"`
-	Repos           []RepoStatus    `json:"repos"`
-	ObservedAt      int64           `json:"observedAt"`
+	TargetDir       string                         `json:"targetDir"`
+	MultiRepo       bool                           `json:"multiRepo"`
+	EnforcementMode string                         `json:"enforcementMode,omitempty"`
+	Daemon          *DaemonInfo                    `json:"daemon,omitempty"`
+	KnownWorkspaces []string                       `json:"knownWorkspaces,omitempty"`
+	RecentEvents    []ActivityEvent                `json:"recentEvents,omitempty"`
+	Modules         []moduleapi.ModuleUI           `json:"modules,omitempty"`
+	ActiveModules   []moduleapi.ModuleRegistration `json:"activeModules,omitempty"`
+	Repos           []RepoStatus                   `json:"repos"`
+	ObservedAt      int64                          `json:"observedAt"`
 }
 
 // GetStatus returns the live status for a repository or multi-repo workspace directory
@@ -1760,19 +1902,21 @@ func (e *Engine) GetStatus(targetDir string) (WorkspaceStatus, error) {
 		statuses := []RepoStatus{st}
 		e.hydrateRepoStatuses([]*repo.Layout{layout}, statuses)
 		return WorkspaceStatus{
-			TargetDir:  layout.CheckoutRoot,
-			MultiRepo:  false,
-			Repos:      statuses,
-			ObservedAt: now,
+			TargetDir:       layout.CheckoutRoot,
+			MultiRepo:       false,
+			EnforcementMode: e.GetEnforcementMode(),
+			Repos:           statuses,
+			ObservedAt:      now,
 		}, nil
 	}
 	children := repo.DiscoverChildren(targetDir)
 	if len(children) == 0 {
 		return WorkspaceStatus{
-			TargetDir:  targetDir,
-			MultiRepo:  false,
-			Repos:      []RepoStatus{},
-			ObservedAt: now,
+			TargetDir:       targetDir,
+			MultiRepo:       false,
+			EnforcementMode: e.GetEnforcementMode(),
+			Repos:           []RepoStatus{},
+			ObservedAt:      now,
 		}, nil
 	}
 	e.mu.RLock()
@@ -1784,10 +1928,11 @@ func (e *Engine) GetStatus(targetDir string) (WorkspaceStatus, error) {
 	e.hydrateRepoStatuses(children, out)
 	slices.SortFunc(out, func(a, b RepoStatus) int { return cmp.Compare(a.CheckoutRoot, b.CheckoutRoot) })
 	return WorkspaceStatus{
-		TargetDir:  targetDir,
-		MultiRepo:  true,
-		Repos:      out,
-		ObservedAt: now,
+		TargetDir:       targetDir,
+		MultiRepo:       true,
+		EnforcementMode: e.GetEnforcementMode(),
+		Repos:           out,
+		ObservedAt:      now,
 	}, nil
 }
 
@@ -1872,9 +2017,25 @@ func (e *Engine) repoStatusMemoryLocked(layout *repo.Layout, now int64) RepoStat
 	}
 
 	var sessions []store.SessionRecord
+	sessionHosts := make(map[string]moduleapi.HostContext)
+	sessionActivity := make(map[string]moduleapi.SessionActivity)
+	annotations := make(map[string][]moduleapi.SessionAnnotation)
 	for _, s := range e.sessionsByRepo[layout.CommonGitDir] {
 		if s.Status == "active" {
 			sessions = append(sessions, cloneSessionRecord(s))
+			if hc := e.sessionHosts[s.ID]; hc != nil {
+				sessionHosts[s.ID] = *hc
+			}
+			if act, ok := e.sessionActivity[s.ID]; ok {
+				sessionActivity[s.ID] = act
+			}
+			if anns := e.sessionAnn[s.ID]; len(anns) > 0 {
+				list := make([]moduleapi.SessionAnnotation, 0, len(anns))
+				for _, a := range anns {
+					list = append(list, a)
+				}
+				annotations[s.ID] = list
+			}
 		}
 	}
 	slices.SortFunc(sessions, func(a, b store.SessionRecord) int { return cmp.Compare(b.LastSeenAt, a.LastSeenAt) })
@@ -1916,18 +2077,31 @@ func (e *Engine) repoStatusMemoryLocked(layout *repo.Layout, now int64) RepoStat
 		tasks = []store.TaskRecord{}
 	}
 
+	if len(sessionHosts) == 0 {
+		sessionHosts = nil
+	}
+	if len(sessionActivity) == 0 {
+		sessionActivity = nil
+	}
+	if len(annotations) == 0 {
+		annotations = nil
+	}
+
 	return RepoStatus{
-		CheckoutRoot: layout.CheckoutRoot,
-		CommonGitDir: layout.CommonGitDir,
-		RepoID:       layout.RepoID,
-		WorkflowMode: mode,
-		Sessions:     sessions,
-		Locks:        locks,
-		Tasks:        tasks,
-		Handoffs:     []store.HandoffRecord{},
-		Mutexes:      mutexes,
-		Ports:        ports,
-		ObservedAt:   now,
+		CheckoutRoot:    layout.CheckoutRoot,
+		CommonGitDir:    layout.CommonGitDir,
+		RepoID:          layout.RepoID,
+		WorkflowMode:    mode,
+		Sessions:        sessions,
+		SessionHosts:    sessionHosts,
+		SessionActivity: sessionActivity,
+		Annotations:     annotations,
+		Locks:           locks,
+		Tasks:           tasks,
+		Handoffs:        []store.HandoffRecord{},
+		Mutexes:         mutexes,
+		Ports:           ports,
+		ObservedAt:      now,
 	}
 }
 
@@ -1962,7 +2136,7 @@ func (e *Engine) resolveOrCreateSessionLocked(layout *repo.Layout, rawID, client
 		if s, ok := e.sessions[rawID]; ok {
 			s.LastSeenAt = time.Now().UnixMilli()
 			s.LeaseExpiresAt = s.LastSeenAt + DefaultLeaseTTL.Milliseconds()
-			_ = e.store.UpsertSession(*s)
+			_ = e.store.UpsertSession(cloneSessionRecord(s))
 			e.sessionPersisted[s.ID] = s.LastSeenAt
 			return s
 		}
@@ -1981,7 +2155,7 @@ func (e *Engine) resolveOrCreateSessionLocked(layout *repo.Layout, rawID, client
 	}
 	s, _, needsPersist := e.upsertSessionLocked(layout, client, key, pid, eph, worktree)
 	if needsPersist {
-		_ = e.store.UpsertSession(*s)
+		_ = e.store.UpsertSession(cloneSessionRecord(s))
 		e.sessionPersisted[s.ID] = s.LastSeenAt
 	}
 	return s
@@ -2013,6 +2187,20 @@ func (e *Engine) linkedSessionLocked(sessionID string) string {
 		return hooks[0]
 	}
 	return mcp[0]
+}
+
+// hasPeerInCheckoutLocked reports whether another active session (excluding self and its linked MCP/hook half)
+// shares checkoutRoot (used so two sessions sharing a linked worktree still get shared-checkout Bash protection).
+func (e *Engine) hasPeerInCheckoutLocked(repoCommonDir, checkoutRoot, selfID, linkedID string) bool {
+	for id, s := range e.sessionsByRepo[repoCommonDir] {
+		if id == selfID || (linkedID != "" && id == linkedID) || s.Status != "active" {
+			continue
+		}
+		if s.WorktreePath == checkoutRoot {
+			return true
+		}
+	}
+	return false
 }
 
 // foldsCaseLocked reports whether the repository is on a filesystem where src/a.go and SRC/A.go

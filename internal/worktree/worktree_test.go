@@ -4,6 +4,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/connorhriley/kith/internal/repo"
@@ -100,5 +101,48 @@ func TestWorktreeRejectsGitOptionInjection(t *testing.T) {
 		if err := Remove(layout, badPath, "", false); err == nil {
 			t.Fatalf("expected Remove to reject wtPath %q", badPath)
 		}
+	}
+}
+
+func TestRemoveKeepsIgnoredWork(t *testing.T) {
+	t.Setenv("KITH_STATE_DIR", t.TempDir())
+	layout := initRepoForWorktree(t)
+	put := func(root, rel, text string) {
+		t.Helper()
+		p := filepath.Join(root, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	put(layout.CheckoutRoot, ".git/info/exclude", ".env\nnode_modules/\ncaches/\n*.sqlite\n*.log\n")
+	put(layout.CheckoutRoot, ".env", "KEY=1\n")
+	put(layout.CheckoutRoot, "caches/big", "x")
+	put(layout.CheckoutRoot, ".worktreeinclude", "# caches\ncaches/\n")
+	created, err := Create(layout, "ignored-work", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	put(created.Path, "node_modules/a/index.js", "x")
+	put(created.Path, "debug.log", "x")
+	if work, err := IgnoredWork(layout.CheckoutRoot, created.Path); err != nil || len(work) != 0 {
+		t.Fatalf("carried and rebuilt files count as work: %q %v", work, err)
+	}
+
+	put(created.Path, ".env", "KEY=changed here\n")
+	put(created.Path, "notes.sqlite", "data")
+	err = Remove(layout, created.Path, created.Branch, false)
+	if err == nil || !strings.Contains(err.Error(), ".env") || !strings.Contains(err.Error(), "notes.sqlite") {
+		t.Fatalf("ignored work was not protected: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(created.Path, "notes.sqlite")); err != nil {
+		t.Fatal(err)
+	}
+	put(created.Path, ".env", "KEY=1\n")
+	_ = os.Remove(filepath.Join(created.Path, "notes.sqlite"))
+	if err := Remove(layout, created.Path, created.Branch, false); err != nil {
+		t.Fatalf("a worktree with nothing to lose was kept: %v", err)
 	}
 }

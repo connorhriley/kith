@@ -15,6 +15,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/connorhriley/kith/internal/engine"
+	"github.com/connorhriley/kith/internal/moduleapi"
 	"github.com/connorhriley/kith/internal/store"
 	"github.com/connorhriley/kith/internal/version"
 )
@@ -32,6 +33,9 @@ type Server struct {
 	startedAt int64
 	cancel    context.CancelFunc
 	wg        sync.WaitGroup
+	connsMu   sync.Mutex
+	conns     map[net.Conn]struct{}
+	fromUser  func(net.Conn) error // refuses requests that only the user may make
 }
 
 // Options customizes daemon paths (defaults to version.StateDir()).
@@ -115,6 +119,8 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 		lockFile:  lf,
 		startedAt: time.Now().UnixMilli(),
 		cancel:    cancel,
+		conns:     make(map[net.Conn]struct{}),
+		fromUser:  func(conn net.Conn) error { return PeerIsUser(conn, 0) },
 	}
 
 	// Periodic background reaper and passive WAL checkpointer (zero work on hot hook path).
@@ -161,9 +167,36 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 	go func() {
 		<-runCtx.Done()
 		_ = ln.Close()
+		s.closeAllConns()
 	}()
 
 	return s, nil
+}
+
+func (s *Server) trackConn(c net.Conn) {
+	s.connsMu.Lock()
+	if s.conns != nil {
+		s.conns[c] = struct{}{}
+	}
+	s.connsMu.Unlock()
+}
+
+func (s *Server) untrackConn(c net.Conn) {
+	s.connsMu.Lock()
+	delete(s.conns, c)
+	s.connsMu.Unlock()
+}
+
+func (s *Server) closeAllConns() {
+	s.connsMu.Lock()
+	conns := make([]net.Conn, 0, len(s.conns))
+	for c := range s.conns {
+		conns = append(conns, c)
+	}
+	s.connsMu.Unlock()
+	for _, c := range conns {
+		_ = c.Close()
+	}
 }
 
 // Wait blocks until the server stops and cleans up socket, lock, and SQLite.
@@ -178,17 +211,22 @@ func (s *Server) Wait() {
 	}
 }
 
-// Stop triggers graceful shutdown.
+// Stop triggers graceful shutdown, closing active connections so Wait() never hangs.
 func (s *Server) Stop() {
 	s.cancel()
 	_ = s.listener.Close()
+	s.closeAllConns()
 }
 
 // Engine exposes the underlying engine (used by in-process tests).
 func (s *Server) Engine() *engine.Engine { return s.engine }
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
-	defer conn.Close()
+	s.trackConn(conn)
+	defer func() {
+		s.untrackConn(conn)
+		_ = conn.Close()
+	}()
 	if err := verifyPeerUID(conn); err != nil {
 		return
 	}
@@ -205,6 +243,27 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		if req.Method == "subscribe" {
 			s.handleSubscribe(ctx, conn, enc)
 			return
+		}
+		switch req.Method {
+		case "hook.ask":
+			s.holdAsk(ctx, conn, enc, req.Params)
+			return
+		case "hook.wait":
+			s.holdListener(ctx, conn, enc, req.Params)
+			return
+		case "session.answer", "session.message":
+			if err := s.fromUser(conn); err != nil {
+				_ = enc.Encode(errResp(err))
+				continue
+			}
+		case "module.action":
+			var act moduleapi.ActionRequest
+			if json.Unmarshal(req.Params, &act) == nil && act.NeedsUser() {
+				if err := s.fromUser(conn); err != nil {
+					_ = enc.Encode(errResp(err))
+					continue
+				}
+			}
 		}
 		resp := s.dispatch(req)
 		if err := enc.Encode(resp); err != nil {
@@ -278,6 +337,7 @@ func (s *Server) dispatch(req Request) Response {
 		return okResp(PingResult{
 			Version:        version.Version,
 			DaemonProtocol: version.DaemonProtocol,
+			Capabilities:   []string{"modules.v1", "attention.v1"},
 			PID:            os.Getpid(),
 			DBPath:         s.dbPath,
 			StartedAt:      s.startedAt,
@@ -285,14 +345,74 @@ func (s *Server) dispatch(req Request) Response {
 	case "shutdown":
 		return okResp(map[string]bool{"stopping": true})
 	case "hook.pre":
-		return rpcCallVal(req.Params, s.engine.HandlePreHook)
+		return rpcCallVal(req.Params, func(p engine.PreHookRequest) engine.PreHookResponse {
+			s.engine.SessionMoved(p.SessionID, p.Scope, false)
+			return s.engine.HandlePreHook(p)
+		})
 	case "hook.post":
-		return rpcCallVal(req.Params, s.engine.HandlePostHook)
+		return rpcCallVal(req.Params, func(p engine.PostHookRequest) engine.PostHookResponse {
+			s.engine.SessionMoved(p.SessionID, p.Scope, false)
+			resp := s.engine.HandlePostHook(p)
+			resp.UserMessage = s.engine.TakeSessionMessage(p.Client, p.SessionID, p.Scope)
+			return resp
+		})
 	case "hook.stop":
-		return rpcCallVal(req.Params, func(p engine.StopHookRequest) map[string]bool {
+		return rpcCallVal(req.Params, func(p engine.StopHookRequest) map[string]any {
+			if text := s.engine.TakeSessionMessage(p.Client, p.SessionID, p.Scope); text != "" {
+				return map[string]any{"ok": true, "userMessage": text} // It carries on, so it keeps its locks.
+			}
+			s.engine.SettleAsks(p.SessionID, p.Scope)
 			s.engine.HandleStopHook(p)
+			return map[string]any{"ok": true}
+		})
+	case "session.asking":
+		return rpcCallVal(req.Params, func(p engine.SessionAsk) map[string]bool {
+			s.engine.NoteAsk(p)
 			return map[string]bool{"ok": true}
 		})
+	case "session.defer": // Harmless from anyone: the client then asks the user itself.
+		return rpcCallVal(req.Params, func(p engine.SessionAsk) map[string]bool {
+			s.engine.DeferAsks(p.SessionKey)
+			return map[string]bool{"ok": true}
+		})
+	case "session.message":
+		return rpcCall(req.Params, func(p engine.SessionMessage) (map[string]bool, error) {
+			return map[string]bool{"ok": true}, s.engine.SetSessionMessage(p.SessionKey, p.Text)
+		})
+	case "session.answer":
+		return rpcCall(req.Params, func(p engine.AskAnswer) (map[string]bool, error) {
+			return map[string]bool{"ok": true}, s.engine.AnswerAsk(p)
+		})
+	case "session.live":
+		return okResp(s.engine.SessionLive())
+	case "hook.event":
+		return rpcCallVal(req.Params, func(p engine.HookEventRequest) map[string]any {
+			if p.EventType == "prompt" {
+				s.engine.SessionMoved(p.SessionID, p.Scope, true)
+			}
+			return s.engine.HandleHookEvent(p)
+		})
+	case "module.register":
+		return rpcCall(req.Params, s.engine.RegisterModule)
+	case "module.unregister":
+		return rpcCallVal(req.Params, func(p struct {
+			Name string `json:"name"`
+		}) map[string]bool {
+			s.engine.UnregisterModule(p.Name)
+			return map[string]bool{"ok": true}
+		})
+	case "module.ui.set":
+		return rpcCall(req.Params, func(p moduleapi.ModuleUI) (map[string]bool, error) {
+			return map[string]bool{"ok": true}, s.engine.SetModuleUI(p)
+		})
+	case "session.annotate":
+		return rpcCall(req.Params, func(p moduleapi.SessionAnnotation) (map[string]bool, error) {
+			return map[string]bool{"ok": true}, s.engine.AnnotateSession(p)
+		})
+	case "module.list":
+		return okResp(map[string]any{"modules": s.engine.ListModules()})
+	case "module.action":
+		return rpcCall(req.Params, s.engine.ProxyModuleAction)
 	case "claim":
 		return rpcCall(req.Params, s.engine.HandleClaim)
 	case "work.begin":

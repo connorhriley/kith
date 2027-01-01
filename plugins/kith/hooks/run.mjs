@@ -14,6 +14,8 @@ export const HOOK_PHASES = {
   pre: ['hook', 'pre', '--client', 'claude', '--auto'],
   post: ['hook', 'post', '--client', 'claude', '--auto'],
   stop: ['hook', 'stop', '--client', 'claude', '--auto'],
+  ask: ['hook', 'ask', '--client', 'claude'],
+  wait: ['hook', 'wait', '--client', 'claude'],
 };
 
 const PHASE_PATTERN = {
@@ -21,6 +23,8 @@ const PHASE_PATTERN = {
   pre: /\bhook\s+pre\b/,
   post: /\bhook\s+post\b/,
   stop: /\bhook\s+stop\b/,
+  ask: /\bhook\s+ask\b/,
+  wait: /\bhook\s+wait\b/,
 };
 
 const PHASE_EVENT = {
@@ -28,6 +32,8 @@ const PHASE_EVENT = {
   pre: 'PreToolUse',
   post: 'PostToolUse',
   stop: 'Stop',
+  ask: 'PermissionRequest',
+  wait: 'Stop',
 };
 
 const KITH_COMMAND = /(?:\bkith(?:-coord)?\b|dist[\\/]cli[\\/]index\.js)/i;
@@ -101,6 +107,12 @@ export function shouldDefer(phase, env, readFile = fs.readFileSync) {
   return false;
 }
 
+/** When Kith can't run, say so and let the agent carry on. */
+function failOpen(reason) {
+  process.stderr.write(`[kith] hook skipped: ${reason?.message ?? reason}\n`);
+  return 0;
+}
+
 function defaultSpawn(args, stdin) {
   return new Promise((resolve) => {
     const command = process.platform === 'win32' ? 'npx.cmd' : 'npx';
@@ -114,8 +126,9 @@ function defaultSpawn(args, stdin) {
       settled = true;
       resolve({ code, deferred: false });
     };
-    child.on('error', () => finish(1));
-    child.on('exit', (code) => finish(code ?? 1));
+    child.on('error', (error) => finish(failOpen(error)));
+    // Kith's own answer passes through, including 2, which blocks. Being killed is not an answer.
+    child.on('exit', (code) => finish(code ?? failOpen('npx was stopped')));
     child.stdin.on('error', () => {});
     child.stdin.end(stdin);
   });
@@ -124,7 +137,7 @@ function defaultSpawn(args, stdin) {
 export async function runHook(options) {
   const phase = options.phase;
   const args = HOOK_PHASES[phase];
-  if (!args) return { code: 1, deferred: false };
+  if (!args) return { code: failOpen(`unknown phase ${phase}`), deferred: false };
   const env = options.env ?? process.env;
   if (shouldDefer(phase, env, options.readFile)) return { code: 0, deferred: true };
   const spawnImpl = options.spawnImpl ?? defaultSpawn;
@@ -153,5 +166,5 @@ async function main() {
 }
 
 if (invokedDirectly()) {
-  main().catch(() => process.exit(1));
+  main().catch((error) => process.exit(failOpen(error)));
 }

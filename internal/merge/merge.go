@@ -26,6 +26,13 @@ type Params struct {
 	VerifyCmd     string
 	VerifyTimeout time.Duration
 	SessionID     string
+	// Strategy selects how SourceBranch lands on TargetBranch: "merge" (default --no-ff),
+	// "squash" (single clean linear commit), or "rebase" (fast-forward rebased commits).
+	Strategy string
+	// CommitMessage overrides the squash/merge commit message when non-empty.
+	CommitMessage string
+	// DryRun runs the merge + dirty-overlap + verify checks in staging without promoting target ref.
+	DryRun bool
 	// PromoteLock, when set, is acquired ONLY during the short final ref/checkout promotion
 	// step so long verification commands in the disposable worktree never stall concurrent commits.
 	PromoteLock *sync.Mutex
@@ -34,11 +41,13 @@ type Params struct {
 // Result summarizes the verified integration outcome.
 type Result struct {
 	OK           bool     `json:"ok"`
-	Status       string   `json:"status"` // merged | failed
+	Status       string   `json:"status"` // merged | dry_run_ok | failed
+	Strategy     string   `json:"strategy,omitempty"`
 	SourceBranch string   `json:"sourceBranch"`
 	TargetBranch string   `json:"targetBranch"`
 	ResultCommit string   `json:"resultCommit,omitempty"`
 	ChangedFiles []string `json:"changedFiles,omitempty"`
+	CleanedUp    bool     `json:"cleanedUp,omitempty"`
 	Diagnostics  string   `json:"diagnostics,omitempty"`
 }
 
@@ -135,15 +144,54 @@ func Integrate(p Params) Result {
 		_ = os.RemoveAll(stageDir)
 	}()
 
+	strategy := strings.ToLower(strings.TrimSpace(p.Strategy))
+	if strategy == "" {
+		strategy = "merge"
+	}
+	if strategy != "merge" && strategy != "squash" && strategy != "rebase" {
+		res.Diagnostics = fmt.Sprintf("invalid integrate strategy %q (expected merge, squash, or rebase)", p.Strategy)
+		return res
+	}
+	res.Strategy = strategy
+
 	if out, err := gitOut(layout.CheckoutRoot, "worktree", "add", "--detach", stageDir, targetHead); err != nil {
 		res.Diagnostics = fmt.Sprintf("create staging worktree failed: %s", trimDiag(out))
 		return res
 	}
 
-	mergeMsg := fmt.Sprintf("Merge branch '%s' into %s", res.SourceBranch, res.TargetBranch)
-	if out, err := gitOut(stageDir, "merge", "--no-ff", "-m", mergeMsg, sourceSHA); err != nil {
-		res.Diagnostics = fmt.Sprintf("merge conflict integrating %s into %s: %s", res.SourceBranch, res.TargetBranch, trimDiag(out))
-		return res
+	commitMsg := strings.TrimSpace(p.CommitMessage)
+	switch strategy {
+	case "squash":
+		if commitMsg == "" {
+			commitMsg = fmt.Sprintf("Squash '%s' into %s", res.SourceBranch, res.TargetBranch)
+		}
+		if out, err := gitOut(stageDir, "merge", "--squash", sourceSHA); err != nil {
+			res.Diagnostics = fmt.Sprintf("squash conflict integrating %s into %s: %s", res.SourceBranch, res.TargetBranch, trimDiag(out))
+			return res
+		}
+		if out, err := gitOut(stageDir, "commit", "--no-verify", "-m", commitMsg); err != nil {
+			res.Diagnostics = fmt.Sprintf("squash commit failed (branch may have no diff vs %s): %s", res.TargetBranch, trimDiag(out))
+			return res
+		}
+	case "rebase":
+		// Checkout sourceSHA detached, rebase onto targetHead, then verify the linear result.
+		if out, err := gitOut(stageDir, "checkout", "--detach", sourceSHA); err != nil {
+			res.Diagnostics = fmt.Sprintf("checkout source for rebase failed: %s", trimDiag(out))
+			return res
+		}
+		if out, err := gitOut(stageDir, "rebase", targetHead); err != nil {
+			_, _ = gitOut(stageDir, "rebase", "--abort")
+			res.Diagnostics = fmt.Sprintf("rebase conflict integrating %s onto %s: %s", res.SourceBranch, res.TargetBranch, trimDiag(out))
+			return res
+		}
+	default:
+		if commitMsg == "" {
+			commitMsg = fmt.Sprintf("Merge branch '%s' into %s", res.SourceBranch, res.TargetBranch)
+		}
+		if out, err := gitOut(stageDir, "merge", "--no-ff", "--no-verify", "-m", commitMsg, sourceSHA); err != nil {
+			res.Diagnostics = fmt.Sprintf("merge conflict integrating %s into %s: %s", res.SourceBranch, res.TargetBranch, trimDiag(out))
+			return res
+		}
 	}
 
 	mergedSHA, err := gitOut(stageDir, "rev-parse", "HEAD")
@@ -173,6 +221,13 @@ func Integrate(p Params) Result {
 			res.Diagnostics = fmt.Sprintf("verification failed (%s): %s", p.VerifyCmd, trimDiag(out))
 			return res
 		}
+	}
+
+	if p.DryRun {
+		res.OK = true
+		res.Status = "dry_run_ok"
+		res.ResultCommit = mergedSHA
+		return res
 	}
 
 	// Serialize only the brief promotion critical section against concurrent scoped commits.
@@ -224,12 +279,24 @@ func runVerify(dir, command string, timeout time.Duration) (string, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 
+	// Write stdout/stderr to an unlinked temp file rather than a Go pipe buffer:
+	// if a verify command spawns a detached background daemon that inherits FDs,
+	// cmd.Wait() returns as soon as the shell exits instead of hanging until timeout.
+	outFile, err := os.CreateTemp("", "kith-verify-*.log")
+	if err != nil {
+		return err.Error(), err
+	}
+	outPath := outFile.Name()
+	defer func() {
+		_ = outFile.Close()
+		_ = os.Remove(outPath)
+	}()
+
 	cmd := exec.Command("sh", "-c", command)
 	cmd.Dir = dir
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-	var buf bytes.Buffer
-	cmd.Stdout = &buf
-	cmd.Stderr = &buf
+	cmd.Stdout = outFile
+	cmd.Stderr = outFile
 
 	if err := cmd.Start(); err != nil {
 		return err.Error(), err
@@ -237,9 +304,18 @@ func runVerify(dir, command string, timeout time.Duration) (string, error) {
 	done := make(chan error, 1)
 	go func() { done <- cmd.Wait() }()
 
+	readOut := func() string {
+		raw, _ := os.ReadFile(outPath)
+		return string(raw)
+	}
+
 	select {
 	case err := <-done:
-		return buf.String(), err
+		// Terminate any stray grandchildren left in the verify process group.
+		if cmd.Process != nil {
+			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
+		}
+		return readOut(), err
 	case <-ctx.Done():
 		if cmd.Process != nil {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
@@ -247,7 +323,7 @@ func runVerify(dir, command string, timeout time.Duration) (string, error) {
 			_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 		}
 		<-done
-		return buf.String() + "\n(timed out)", errors.New("verification timed out")
+		return readOut() + "\n(timed out)", errors.New("verification timed out")
 	}
 }
 

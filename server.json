@@ -2,13 +2,13 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "io.github.connorhriley/kith",
   "title": "Kith",
-  "description": "Local coordination for coding agents at scale: Go daemon, file claims, worktrees, checked merges.",
-  "version": "0.5.3",
+  "description": "Local coordination and Fleet cockpit for coding agents: Go daemon, file claims, worktrees, checked merges.",
+  "version": "0.6.0",
   "repository": {
     "url": "https://github.com/connorhriley/kith",
     "source": "github"
   },
-  "websiteUrl": "https://github.com/connorhriley/kith#quick-start",
+  "websiteUrl": "https://github.com/connorhriley/kith#try-it-in-10-seconds",
   "icons": [
     {
       "src": "https://raw.githubusercontent.com/connorhriley/kith/main/assets/brand/avatar.png",
@@ -23,7 +23,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "kith-coord",
-      "version": "0.5.3",
+      "version": "0.6.0",
       "runtimeHint": "npx",
       "runtimeArguments": [
         {
@@ -42,7 +42,7 @@
         {
           "type": "named",
           "name": "--repo",
-          "description": "Optional fixed Git checkout. Omit for a global connection and supply repository on each tool call. Git 2.38+ required (Node 20+ for npx launcher).",
+          "description": "Optional fixed Git checkout. Omit for a global connection and supply repo on each tool call. Git 2.38+ required (Node 20+ for npx launcher).",
           "format": "filepath",
           "isRequired": false
         }
