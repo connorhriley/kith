@@ -3,7 +3,9 @@ package daemon
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -413,6 +415,26 @@ func TestCorruptSocketPayloadAndNonGitFailOpen(t *testing.T) {
 	}
 	if !resp.Allowed || resp.ExitCode != 0 {
 		t.Fatalf("non-Git repo should fail-open cleanly, got %+v", resp)
+	}
+}
+
+// A client can connect just as kithd stops. Left open, it would keep kithd from ever exiting.
+func TestConnectionAcceptedWhileStoppingIsClosed(t *testing.T) {
+	dir := shortSocketDir(t)
+	srv, err := Start(context.Background(), Options{SocketPath: dir + "/k.sock", LockPath: dir + "/k.lock", DBPath: dir + "/k.db"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.Stop()
+	srv.Wait()
+	client, late := net.Pipe()
+	defer client.Close()
+	if srv.trackConn(late) {
+		t.Fatal("it kept a connection after stopping")
+	}
+	_ = client.SetReadDeadline(time.Now().Add(time.Second))
+	if _, err := client.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("the connection is still open: %v", err)
 	}
 }
 

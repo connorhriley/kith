@@ -526,8 +526,27 @@ func (s *Service) LandRun(req LandRequest) (map[string]any, error) {
 	return s.integrateRun(rec, req)
 }
 
+// letGo waits for the worker of a run that already shows as finished. It saves the outcome a moment before it
+// lets go of the run, and someone who acts in that moment shouldn't be told it's still in progress.
+func (s *Service) letGo(runID string) {
+	s.mu.Lock()
+	done := s.activeDone[runID]
+	s.mu.Unlock()
+	if done == nil {
+		return
+	}
+	if rec, err := s.store.GetRun(runID); err != nil || rec.Status == RunQueued || rec.Status == RunRunning {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+	}
+}
+
 // claimFinished marks a finished run as landing, so nothing else can move it until endLanding.
 func (s *Service) claimFinished(runID string) (*RunRecord, error) {
+	s.letGo(strings.TrimSpace(runID))
 	rec, err := s.store.GetRun(strings.TrimSpace(runID))
 	if err != nil {
 		return nil, fmt.Errorf("run %q not found", runID)
@@ -554,6 +573,7 @@ func (s *Service) followUp(runID, text string, catchUp bool) error {
 	if text == "" {
 		return errors.New("say what it should change")
 	}
+	s.letGo(strings.TrimSpace(runID))
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	rec, err := s.store.GetRun(strings.TrimSpace(runID))
@@ -583,6 +603,7 @@ func (s *Service) followUp(runID, text string, catchUp bool) error {
 
 // RetryRun starts a failed run again with the same request, in the worktree it already has.
 func (s *Service) RetryRun(runID string) error {
+	s.letGo(strings.TrimSpace(runID))
 	rec, err := s.store.GetRun(strings.TrimSpace(runID))
 	if err != nil {
 		return fmt.Errorf("run %q not found", runID)

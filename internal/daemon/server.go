@@ -173,12 +173,16 @@ func Start(ctx context.Context, opts Options) (*Server, error) {
 	return s, nil
 }
 
-func (s *Server) trackConn(c net.Conn) {
+// trackConn remembers c so that stopping closes it. Once that has happened, it closes c itself and reports false.
+func (s *Server) trackConn(c net.Conn) bool {
 	s.connsMu.Lock()
-	if s.conns != nil {
-		s.conns[c] = struct{}{}
+	defer s.connsMu.Unlock()
+	if s.conns == nil {
+		_ = c.Close()
+		return false
 	}
-	s.connsMu.Unlock()
+	s.conns[c] = struct{}{}
+	return true
 }
 
 func (s *Server) untrackConn(c net.Conn) {
@@ -193,6 +197,7 @@ func (s *Server) closeAllConns() {
 	for c := range s.conns {
 		conns = append(conns, c)
 	}
+	s.conns = nil // A connection accepted just before this must not be left open.
 	s.connsMu.Unlock()
 	for _, c := range conns {
 		_ = c.Close()
@@ -222,7 +227,9 @@ func (s *Server) Stop() {
 func (s *Server) Engine() *engine.Engine { return s.engine }
 
 func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
-	s.trackConn(conn)
+	if !s.trackConn(conn) {
+		return
+	}
 	defer func() {
 		s.untrackConn(conn)
 		_ = conn.Close()
