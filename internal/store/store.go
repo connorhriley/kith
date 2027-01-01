@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -47,6 +48,10 @@ type SessionRecord struct {
 	CreatedAt      int64    `json:"createdAt"`
 	LastSeenAt     int64    `json:"lastSeenAt"`
 	LeaseExpiresAt int64    `json:"leaseExpiresAt"`
+
+	// Rev orders copies of a session taken from memory. Copies are written after the engine lets go of its
+	// lock, so a later one can arrive first. Zero means unordered.
+	Rev uint64 `json:"-"`
 }
 
 // LockRecord stores an active file, glob, or symbol claim.
@@ -133,6 +138,9 @@ type Store struct {
 	path       string
 	machineID  string
 	eventCount atomic.Int64
+
+	sessionMu  sync.Mutex
+	sessionRev map[string]uint64 // newest Rev written, by repository and session key
 }
 
 // Open opens or initializes the single machine-local SQLite state store.
@@ -351,13 +359,30 @@ func (s *Store) LoadRepos() ([]RepoRecord, error) {
 	return out, rows.Err()
 }
 
+// UpsertSession saves a session, unless a newer copy of it was saved already.
 func (s *Store) UpsertSession(sess SessionRecord) error {
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	if sess.Rev > 0 {
+		key := sess.RepoCommonDir + "\x00" + sess.SessionKey
+		if sess.Rev < s.sessionRev[key] {
+			return nil
+		}
+		if s.sessionRev == nil {
+			s.sessionRev = make(map[string]uint64)
+		}
+		s.sessionRev[key] = sess.Rev
+	}
 	touched, _ := json.Marshal(nonNilSlice(sess.TouchedFiles))
 	recent, _ := json.Marshal(nonNilSlice(sess.RecentFiles))
 	eph := 0
 	if sess.Ephemeral {
 		eph = 1
 	}
+	// Clear any retired row sharing the same (repo_common_dir, session_key) with a different ID
+	// so re-joining with a fresh ID never trips the UNIQUE(repo_common_dir, session_key) constraint.
+	_, _ = s.db.Exec(`DELETE FROM sessions WHERE repo_common_dir = ? AND session_key = ? AND id != ?`,
+		sess.RepoCommonDir, sess.SessionKey, sess.ID)
 	_, err := s.db.Exec(`
 INSERT INTO sessions(
 	id, repo_common_dir, session_key, client, pid, pid_start, worktree_path, branch,
@@ -699,10 +724,12 @@ VALUES(?, ?, ?, ?, ?, ?, ?)`,
 	}
 	id, _ := res.LastInsertId()
 	if s.eventCount.Add(1)%EventPruneInterval == 0 {
+		// Retain the newest MaxRetainedEventsPerRepo rows for this repo using a per-repo OFFSET cutoff
+		// rather than MAX(id) - N, so busy repos never wipe a quiet repo's events.
 		_, _ = s.db.Exec(`
-DELETE FROM events WHERE repo_common_dir = ? AND id <= (
-	SELECT COALESCE(MAX(id), 0) - ? FROM events WHERE repo_common_dir = ?
-)`, repoCommonDir, MaxRetainedEventsPerRepo, repoCommonDir)
+DELETE FROM events WHERE repo_common_dir = ? AND id <= COALESCE((
+	SELECT id FROM events WHERE repo_common_dir = ? ORDER BY id DESC LIMIT 1 OFFSET ?
+), 0)`, repoCommonDir, repoCommonDir, MaxRetainedEventsPerRepo)
 		_, _ = s.db.Exec("PRAGMA incremental_vacuum(64)")
 	}
 	return id, nil

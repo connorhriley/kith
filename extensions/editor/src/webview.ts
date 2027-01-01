@@ -301,7 +301,7 @@ export function renderWebviewShell(initialPayload: SidebarPayload): string {
         const hotHtml = hotConflicts.length
           ? '<h3 class="subhead">Hottest conflict files</h3><div class="row-list">' +
             hotConflicts.map((row, idx) =>
-              '<button class="row-btn" data-focus-id="audit-hot-' + idx + '" data-action="openFile" data-repo="' + esc(diag.repoRoot) + '" data-pattern="' + esc(row.file) + '" aria-label="Open conflict file ' + esc(row.file) + ' (' + esc(row.count) + ' conflicts)">' +
+              '<button class="row-btn" data-focus-id="audit-hot-' + idx + '" data-action="openFile" data-repo="' + esc(diag.repoRoot) + '" data-pattern="' + esc(row.file) + '" aria-label="' + esc(row.file) + ' ' + esc(row.count) + 'x conflicts, open file">' +
                 '<span class="mono">' + esc(row.file) + '</span>' +
                 '<span class="num-col err-text">' + esc(row.count) + 'x</span>' +
               '</button>'
@@ -310,7 +310,7 @@ export function renderWebviewShell(initialPayload: SidebarPayload): string {
         const crossHtml = crossBranch.length
           ? '<h3 class="subhead">Cross-branch overlap</h3><div class="row-list">' +
             crossBranch.map((row, idx) =>
-              '<button class="row-stack-btn" data-focus-id="audit-cross-' + idx + '" data-action="openFile" data-repo="' + esc(diag.repoRoot) + '" data-pattern="' + esc(row.file) + '" aria-label="Open overlapping file ' + esc(row.file) + '">' +
+              '<button class="row-stack-btn" data-focus-id="audit-cross-' + idx + '" data-action="openFile" data-repo="' + esc(diag.repoRoot) + '" data-pattern="' + esc(row.file) + '" aria-label="' + esc(row.file) + ' ' + esc((row.branches || []).slice(0, 3).join(', ')) + ', open overlapping file">' +
                 '<span class="mono">' + esc(row.file) + '</span>' +
                 '<span class="muted">' + esc((row.branches || []).slice(0, 3).join(', ')) + '</span>' +
               '</button>'
@@ -319,7 +319,7 @@ export function renderWebviewShell(initialPayload: SidebarPayload): string {
         const churnHtml = hotspots.length
           ? '<h3 class="subhead">Top churn hotspots</h3><div class="row-list">' +
             hotspots.map((row, idx) =>
-              '<button class="row-btn" data-focus-id="audit-churn-' + idx + '" data-action="openFile" data-repo="' + esc(diag.repoRoot) + '" data-pattern="' + esc(row.file) + '" aria-label="Open hotspot file ' + esc(row.file) + ' (' + esc(row.count) + ' touches)">' +
+              '<button class="row-btn" data-focus-id="audit-churn-' + idx + '" data-action="openFile" data-repo="' + esc(diag.repoRoot) + '" data-pattern="' + esc(row.file) + '" aria-label="' + esc(row.file) + ' ' + esc(row.count) + 'x touches, open file">' +
                 '<span class="mono">' + esc(row.file) + '</span>' +
                 '<span class="num-col">' + esc(row.count) + 'x</span>' +
               '</button>'
@@ -453,7 +453,7 @@ export function renderWebviewShell(initialPayload: SidebarPayload): string {
         const rows = repo.conflicts.map((c, idx) =>
           '<div class="conflict-row">' +
             (c.clickable
-              ? '<button class="conflict-file-btn" data-focus-id="conflict-' + idx + '" data-action="openFile" data-repo="' + esc(repo.root) + '" data-pattern="' + esc(c.filePath) + '" aria-label="Open conflicted file ' + esc(c.filePath) + '">' +
+              ? '<button class="conflict-file-btn" data-focus-id="conflict-' + idx + '" data-action="openFile" data-repo="' + esc(repo.root) + '" data-pattern="' + esc(c.filePath) + '" aria-label="' + esc((c.dirPath || '') + c.fileName) + ' ' + esc(c.severity) + ', open conflicted file">' +
                   '<span class="file-path">' + (c.dirPath ? '<span class="file-dir">' + esc(c.dirPath) + '</span>' : '') + '<span class="file-name">' + esc(c.fileName) + '</span></span>' +
                   '<span class="sev">' + esc(c.severity) + '</span>' +
                 '</button>'

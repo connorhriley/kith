@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/connorhriley/kith/internal/daemon"
@@ -19,7 +20,7 @@ import (
 type Server struct {
 	defaultRepo string
 	client      *daemon.Client
-	sessionID   string
+	sessions    map[string]string // repoDir -> sessionID owned by this stdio connection
 }
 
 // NewServer creates a compact MCP server talking to sockPath (or default kithd.sock).
@@ -30,7 +31,34 @@ func NewServer(defaultRepo, sockPath string) *Server {
 	return &Server{
 		defaultRepo: defaultRepo,
 		client:      daemon.NewClient(sockPath),
+		sessions:    make(map[string]string),
 	}
+}
+
+func canonicalRepoKey(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return dir
+	}
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		return real
+	}
+	return abs
+}
+
+// Cleanup releases any active sessions owned by this MCP stdio connection on EOF/exit.
+func (s *Server) Cleanup() {
+	for repoDir, sid := range s.sessions {
+		if sid == "" {
+			continue
+		}
+		var ignored map[string]any
+		_ = s.client.Call("session.clear", map[string]string{
+			"repoDir": repoDir,
+			"target":  sid,
+		}, &ignored)
+	}
+	clear(s.sessions)
 }
 
 type rpcRequest struct {
@@ -52,8 +80,9 @@ type rpcError struct {
 	Message string `json:"message"`
 }
 
-// ServeStdio serves JSON-RPC 2.0 newline-delimited frames until EOF.
+// ServeStdio serves JSON-RPC 2.0 newline-delimited frames until EOF and cleans up active sessions on exit.
 func (s *Server) ServeStdio(r io.Reader, w io.Writer) error {
+	defer s.Cleanup()
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	enc := json.NewEncoder(w)
@@ -158,9 +187,10 @@ func (s *Server) callTool(name string, args map[string]any) (any, bool) {
 	if repoDir == "" {
 		repoDir = s.defaultRepo
 	}
+	repoKey := canonicalRepoKey(repoDir)
 	sessID := strArg(args, "sessionId")
 	if sessID == "" {
-		sessID = s.sessionID
+		sessID = s.sessions[repoKey]
 	}
 
 	switch name {
@@ -187,7 +217,7 @@ func (s *Server) callTool(name string, args map[string]any) (any, bool) {
 			return map[string]any{"ok": false, "error": err.Error()}, true
 		}
 		if res.SessionID != "" {
-			s.sessionID = res.SessionID
+			s.sessions[repoKey] = res.SessionID
 		}
 		return res, !res.OK
 
@@ -206,7 +236,7 @@ func (s *Server) callTool(name string, args map[string]any) (any, bool) {
 			return map[string]any{"ok": false, "error": err.Error()}, true
 		}
 		if res.SessionID != "" {
-			s.sessionID = res.SessionID
+			s.sessions[repoKey] = res.SessionID
 		}
 		return res, !res.OK
 
@@ -243,8 +273,8 @@ func (s *Server) callTool(name string, args map[string]any) (any, bool) {
 		if err := s.client.Call("work.finish", req, &res); err != nil {
 			return map[string]any{"ok": false, "error": err.Error()}, true
 		}
-		if res.OK && sessID == s.sessionID {
-			s.sessionID = ""
+		if res.OK && sessID == s.sessions[repoKey] {
+			delete(s.sessions, repoKey)
 		}
 		return res, !res.OK
 
@@ -302,16 +332,15 @@ func compactToolDefinitions() []map[string]any {
 					"title":           map[string]any{"type": "string", "description": "Short human-readable task title shown to peer agents and UIs."},
 					"intentSummary":   map[string]any{"type": "string", "description": "Optional summary of planned changes to help peers avoid duplicate work."},
 					"scopeGlobs":      map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Optional file paths, globs, directories, or symbol:<file>#<name> claims to lock immediately."},
-					"isolateWorktree": map[string]any{"type": "boolean", "description": "Create an isolated Git worktree when repo is in worktrees mode."},
+					"isolateWorktree": map[string]any{"type": "boolean", "description": "Create an isolated Git worktree for this session (honored even when the repo defaults to main mode)."},
 				},
 			},
 		},
 		{
 			"name":        "kith_claim",
-			"description": "Acquire or release exclusive file, glob, or symbol claims.",
+			"description": "Acquire or release exclusive file, glob, or symbol claims. Omit patterns with release=true to release all claims for the session.",
 			"inputSchema": map[string]any{
-				"type":     "object",
-				"required": []string{"patterns"},
+				"type": "object",
 				"properties": map[string]any{
 					"repo":      map[string]any{"type": "string", "description": "Repository directory (defaults to MCP working directory)."},
 					"sessionId": map[string]any{"type": "string", "description": "Session ID owning the claims (defaults to this MCP connection's session)."},

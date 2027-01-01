@@ -415,3 +415,51 @@ func TestCorruptSocketPayloadAndNonGitFailOpen(t *testing.T) {
 		t.Fatalf("non-Git repo should fail-open cleanly, got %+v", resp)
 	}
 }
+
+func TestDaemonShutdownClosesOpenSubscribersAndIdleClients(t *testing.T) {
+	stateDir := shortSocketDir(t)
+	sockPath := filepath.Join(stateDir, "kithd.sock")
+	lockPath := filepath.Join(stateDir, "kithd.lock")
+	dbPath := filepath.Join(stateDir, "state.db")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	srv, err := Start(ctx, Options{SocketPath: sockPath, LockPath: lockPath, DBPath: dbPath})
+	if err != nil {
+		t.Fatalf("start daemon: %v", err)
+	}
+
+	// Open one idle RPC socket and one live subscriber socket, leaving both open on client side.
+	idleConn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer idleConn.Close()
+
+	subConn, err := net.Dial("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer subConn.Close()
+	if _, err := subConn.Write([]byte("{\"method\":\"subscribe\"}\n")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 256)
+	_ = subConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	if n, err := subConn.Read(buf); err != nil || n == 0 {
+		t.Fatalf("expected subscribe connected frame, got n=%d err=%v", n, err)
+	}
+
+	// Stop() + Wait() must complete promptly even with both client connections still open.
+	done := make(chan struct{})
+	go func() {
+		srv.Stop()
+		srv.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("daemon Stop()+Wait() hung on open subscriber / idle client connections")
+	}
+}

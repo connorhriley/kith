@@ -14,6 +14,7 @@ const readJson = (relativePath) => JSON.parse(fs.readFileSync(path.join(root, re
 const manifest = readJson('package.json');
 const editorManifest = readJson('extensions/editor/package.json');
 const pluginManifest = readJson('plugins/kith/.claude-plugin/plugin.json');
+const marketplaceManifest = readJson('.claude-plugin/marketplace.json');
 const listing = readJson('server.json');
 const versionGo = fs.readFileSync(path.join(root, 'internal/version/version.go'), 'utf8');
 const goMatch = versionGo.match(/Version\s*=\s*"([^"]+)"/);
@@ -34,6 +35,9 @@ if (editorManifest.version !== version) {
 }
 if (pluginManifest.version !== version) {
   fail(`plugins/kith/.claude-plugin/plugin.json version is ${pluginManifest.version}, package.json is ${version}.`);
+}
+if (marketplaceManifest.plugins?.[0]?.version !== version) {
+  fail(`.claude-plugin/marketplace.json plugins[0].version is ${marketplaceManifest.plugins?.[0]?.version}, package.json is ${version}.`);
 }
 if (formulaVersionMatch[1] !== version) {
   fail(`packaging/homebrew/kith.rb version is ${formulaVersionMatch[1]}, package.json is ${version}.`);

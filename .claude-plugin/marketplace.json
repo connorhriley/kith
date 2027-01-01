@@ -1,6 +1,6 @@
 {
   "name": "kith",
-  "description": "Local coordination for running parallel coding agents at scale.",
+  "description": "Local coordination and Kith Fleet cockpit for running parallel coding agents without collisions.",
   "owner": {
     "name": "connorhriley",
     "url": "https://github.com/connorhriley/kith"
@@ -8,14 +8,14 @@
   "plugins": [
     {
       "name": "kith",
-      "version": "0.3.1",
+      "version": "0.6.0",
       "source": "./plugins/kith",
-      "description": "Local coordination for Claude Code at scale: exclusive file claims, worktree adoption, port and command locks, and checked integration.",
+      "description": "Local coordination and Kith Fleet cockpit for parallel coding agents: ~7 ms file claims, worktrees, command/port locks, and checked merges.",
       "author": {
         "name": "connorhriley",
         "url": "https://github.com/connorhriley/kith"
       },
-      "homepage": "https://github.com/connorhriley/kith#quick-start",
+      "homepage": "https://github.com/connorhriley/kith#try-it-in-10-seconds",
       "repository": "https://github.com/connorhriley/kith",
       "license": "MIT",
       "keywords": ["kith", "claims", "coordination", "mcp"]

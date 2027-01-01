@@ -489,3 +489,30 @@ test('openClaimFile blocks symlink escape and untrusted roots; unchanged polls s
     await f.close();
   }
 });
+
+test('Sidebar buttons are named by what they show, and error text is readable in light and dark themes', () => {
+  const view = fs.readFileSync(path.join(base, 'src/webview.ts'), 'utf8');
+  for (const shown of ["esc(row.file) + ' ' + esc(row.count) + 'x ", "esc((c.dirPath || '') + c.fileName) + ' ' + esc(c.severity)"]) {
+    assert.ok(view.includes(`aria-label="' + ${shown}`), `no button name starts with what it shows: ${shown}`);
+  }
+
+  const css = fs.readFileSync(path.join(base, 'src/webview-styles.ts'), 'utf8');
+  assert.doesNotMatch(css, /[^-]color: var\(--k-error\)/, 'text uses --k-error-text');
+  const share = Number(/--k-error-text: color-mix\(in srgb, var\(--k-error\) (\d+)%, var\(--k-fg\)\)/.exec(css)[1]) / 100;
+  const rgb = (hex) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+  const light = (c) => {
+    const [r, g, b] = c.map((v) => (v / 255 <= 0.04045 ? v / 255 / 12.92 : ((v / 255 + 0.055) / 1.055) ** 2.4));
+    return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+  };
+  const contrast = (a, b) => (Math.max(light(a), light(b)) + 0.05) / (Math.min(light(a), light(b)) + 0.05);
+  // Error color, text color and sidebar background, including a pale red on a light sidebar.
+  for (const [name, error, text, back] of [
+    ['light', '#F85149', '#3B3B3B', '#F8F8F8'],
+    ['older light', '#A1260D', '#616161', '#F3F3F3'],
+    ['dark', '#F85149', '#CCCCCC', '#181818'],
+    ['older dark', '#F48771', '#CCCCCC', '#252526'],
+  ]) {
+    const mixed = rgb(error).map((v, i) => v * share + rgb(text)[i] * (1 - share));
+    assert.ok(contrast(mixed, rgb(back)) >= 4.5, `${name}: ${contrast(mixed, rgb(back)).toFixed(2)}`);
+  }
+});

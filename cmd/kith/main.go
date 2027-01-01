@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -55,7 +56,37 @@ func run(args []string) int {
 	if len(args) == 0 {
 		return cmdStatus(leadingFlags)
 	}
-	subArgs := append(append([]string(nil), args[1:]...), leadingFlags...)
+	subArgs := withGlobalFlags(args[1:], leadingFlags)
+	code := runCommand(args, subArgs)
+	if code == 2 && asksForHelp(subArgs) {
+		return 0 // The usage was what they wanted.
+	}
+	return code
+}
+
+// withGlobalFlags adds flags given before the command to its own, ahead of any "--" so they never become part
+// of a command that Kith is asked to run.
+func withGlobalFlags(args, global []string) []string {
+	at := slices.Index(args, "--")
+	if at < 0 {
+		at = len(args)
+	}
+	return slices.Concat(args[:at], global, args[at:])
+}
+
+func asksForHelp(args []string) bool {
+	for _, a := range args {
+		switch a {
+		case "--":
+			return false
+		case "-h", "-help", "--help":
+			return true
+		}
+	}
+	return false
+}
+
+func runCommand(args, subArgs []string) int {
 	switch args[0] {
 	case "-v", "--version", "version":
 		fmt.Println(version.Version)
@@ -107,9 +138,14 @@ func run(args []string) int {
 		return cmdInstall(subArgs)
 	case "uninstall":
 		return cmdUninstall(subArgs)
+	case "module", "modules":
+		return cmdModule(subArgs)
 	default:
 		if fi, err := os.Stat(args[0]); err == nil && fi.IsDir() {
 			return cmdStatus(append([]string{args[0]}, subArgs...))
+		}
+		if code, handled := tryForwardModule(args[0], subArgs); handled {
+			return code
 		}
 		fmt.Fprintf(os.Stderr, "Unknown command: %s\nRun `kith help` for usage.\n", args[0])
 		return 1
@@ -143,17 +179,18 @@ func cmdDaemon(args []string) int {
 
 func cmdHook(args []string) int {
 	if len(args) == 0 {
-		fmt.Fprintln(os.Stderr, "Expected: kith hook pre|post|stop|session-start|pre-commit")
+		fmt.Fprintln(os.Stderr, "Expected: kith hook pre|post|stop|event|session-start|pre-commit|ask|wait")
 		return 2
 	}
 	phase := args[0]
 	fs := flag.NewFlagSet("hook", flag.ContinueOnError)
-	client := fs.String("client", "claude", "Client name (claude, cursor)")
+	client := fs.String("client", "claude", "Client name (claude, codex, cursor, antigravity)")
 	repoDir := fs.String("repo", "", "Repository path")
 	agent := fs.String("agent", "", "Explicit agent or session ID")
 	tool := fs.String("tool", "", "Tool name")
 	file := fs.String("file", "", "File path")
 	cmd := fs.String("cmd", "", "Shell command")
+	eventType := fs.String("type", "", "Hook event type (prompt, notification, activity)")
 	enforcement := fs.String("enforcement", "", "Enforcement mode override (block, warn, off; default: daemon setting)")
 	sock := fs.String("socket", "", "Daemon socket path")
 	_ = fs.Bool("auto", true, "Auto-session mode (always enabled in Go daemon)")
@@ -172,6 +209,7 @@ func cmdHook(args []string) int {
 		ToolName:    *tool,
 		FilePath:    *file,
 		Command:     *cmd,
+		EventType:   *eventType,
 		Enforcement: *enforcement,
 		SocketPath:  *sock,
 		Stdin:       stdinReader,
@@ -709,17 +747,20 @@ func printJSON(v any) {
 }
 
 func printHelp() {
-	fmt.Printf(`Kith %s - Local coordination daemon for coding agents
+	fmt.Printf(`Kith %s - Local coordination for coding agents
 
 Usage:
+  kith fleet [dir]                Every agent, live: reply, open, read the diff, land
+  kith dispatch "<prompt>"        Queue a scope-aware isolated worktree agent run via Fleet
+  kith module list|install|remove Manage sidecar Kith modules (e.g. fleet)
   kith [dir]                      Show active sessions, claims, tasks, and handoffs
   kith status [dir] [-w] [--json] Show or live-stream coordination status
-  kith top [dir]                  Live push-driven fleet view (0%% idle CPU)
+  kith top [dir]                  Live push-driven status view (0%% idle CPU)
   kith brief [dir] [--quiet]      Concise summary for agents
   kith commit -m <msg> [files...] Safe scoped Git commit in a shared checkout
   kith claim [--release] <pats>   Acquire or release file/glob/symbol claims
-  kith worktree list|create|rm    Manage isolated Git worktrees
-  kith integrate <branch>         Verified staged merge queue into primary branch
+  kith worktree list|create|rm|trust  Manage isolated Git worktrees and trusted setup hooks
+  kith integrate <branch>         Verified merge (--squash|--rebase|--cleanup|--dry-run)
   kith mode [main|worktrees]      Get or set repository workflow mode
   kith mutex <name> -- <cmd>      Run a command under a renewable exclusive mutex
   kith run [--worktree] -- <cmd>  Wrap a headless agent/command with Kith session

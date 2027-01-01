@@ -107,19 +107,48 @@ async function ensureMacMenubar(binPath, baseUrl, sumsText) {
   }
 }
 
+async function ensureFleetModule(binPath, baseUrl, sumsText) {
+  const asset = platformAssetName();
+  if (!asset) return;
+  const fleetAsset = asset.replace(/^kith-/, 'kith-fleet-');
+  const home = process.env.KITH_HOME || os.homedir();
+  const modulesDir = process.env.KITH_MODULES_DIR || path.join(home, '.local', 'share', 'kith', 'modules');
+  const siblingDest = path.join(path.dirname(binPath), 'kith-fleet');
+  if (isExecutable(siblingDest)) return;
+  const installedMod = path.join(modulesDir, 'kith-fleet');
+  if (isExecutable(installedMod)) {
+    const probe = spawnSync(installedMod, ['--kith-manifest'], { encoding: 'utf8', timeout: 2000 });
+    if (probe.status === 0 && probe.stdout.includes(`"${VERSION}"`)) return;
+  }
+  try {
+    const sums = sumsText ?? (await fetchBuffer(`${baseUrl}/SHA256SUMS.txt`)).toString('utf8');
+    await downloadVerifiedAsset(baseUrl, sums, fleetAsset, siblingDest);
+  } catch (err) {
+    process.stderr.write(
+      `[kith] Skipping optional Kith Fleet module: ${err instanceof Error ? err.message : String(err)}\n`
+    );
+  }
+}
+
 async function ensureBinary(args) {
   const home = process.env.KITH_HOME || os.homedir();
   const cacheDir = path.join(home, '.local', 'share', 'kith', 'cache', `v${VERSION}`);
   const destBin = path.join(cacheDir, 'kith');
   const baseUrl = `https://github.com/${REPO}/releases/download/v${VERSION}`;
+  const wantsFleet = args[0] === 'install' || args[0] === 'fleet' || args[0] === 'dispatch';
 
   const existing = resolveExistingBinary();
   if (existing) {
     // If `kith` was already cached or installed earlier (for example via `kith doctor`),
-    // still fetch the companion macOS menu bar binary on `kith install` unless running from source checkout.
+    // still fetch companion macOS menu bar / kith-fleet binaries when needed unless running from source checkout.
     const localBin = path.join(pkgRoot, 'bin', 'kith');
-    if (args[0] === 'install' && existing !== localBin && !process.env.KITH_BINARY?.trim()) {
-      await ensureMacMenubar(existing, baseUrl, null);
+    if (existing !== localBin && !process.env.KITH_BINARY?.trim()) {
+      if (args[0] === 'install') {
+        await ensureMacMenubar(existing, baseUrl, null);
+      }
+      if (wantsFleet) {
+        await ensureFleetModule(existing, baseUrl, null);
+      }
     }
     return existing;
   }
@@ -136,9 +165,11 @@ async function ensureBinary(args) {
   const sumsText = (await fetchBuffer(`${baseUrl}/SHA256SUMS.txt`)).toString('utf8');
   await downloadVerifiedAsset(baseUrl, sumsText, asset, destBin);
 
-  // When running `kith install` on macOS, also fetch the companion universal menu bar binary.
   if (args[0] === 'install') {
     await ensureMacMenubar(destBin, baseUrl, sumsText);
+  }
+  if (wantsFleet) {
+    await ensureFleetModule(destBin, baseUrl, sumsText);
   }
   return destBin;
 }

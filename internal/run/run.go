@@ -96,7 +96,46 @@ func RunMutex(opts MutexOptions) int {
 		}
 	}
 
+	// Renew lease periodically while the supervised command runs.
+	// Wait for the renewal goroutine to exit BEFORE releasing the mutex so an in-flight
+	// renewal can never re-acquire the lease after release.
+	cmdCtx, cancelCmd := context.WithCancel(ctx)
+	defer cancelCmd()
+
+	renewStop := make(chan struct{})
+	renewExited := make(chan struct{})
+	go func() {
+		defer close(renewExited)
+		interval := max(ttl/3, 2*time.Second)
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-renewStop:
+				return
+			case <-ticker.C:
+				var res engine.ResourceResponse
+				err := dc.Call("resource", engine.ResourceRequest{
+					RepoDir:    opts.RepoDir,
+					SessionID:  sessID,
+					Action:     "acquire_mutex",
+					Name:       opts.MutexName,
+					Token:      token,
+					Exclusive:  true,
+					TTLSeconds: int(ttl.Seconds()),
+				}, &res)
+				if err == nil && res.OK && !res.Acquired {
+					fmt.Fprintf(stderrOrDefault(opts.Stderr), "kith mutex: lost lease on %q (now held by %s); stopping command\n", opts.MutexName, res.Holder)
+					cancelCmd()
+					return
+				}
+			}
+		}
+	}()
+
 	defer func() {
+		close(renewStop)
+		<-renewExited
 		var ignored engine.ResourceResponse
 		_ = dc.Call("resource", engine.ResourceRequest{
 			RepoDir:   opts.RepoDir,
@@ -107,32 +146,7 @@ func RunMutex(opts MutexOptions) int {
 		}, &ignored)
 	}()
 
-	// Renew lease periodically while the supervised command runs.
-	renewDone := make(chan struct{})
-	go func() {
-		interval := max(ttl/3, 2*time.Second)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-renewDone:
-				return
-			case <-ticker.C:
-				var ignored engine.ResourceResponse
-				_ = dc.Call("resource", engine.ResourceRequest{
-					RepoDir:    opts.RepoDir,
-					SessionID:  sessID,
-					Action:     "acquire_mutex",
-					Name:       opts.MutexName,
-					Token:      token,
-					TTLSeconds: int(ttl.Seconds()),
-				}, &ignored)
-			}
-		}
-	}()
-	defer close(renewDone)
-
-	return execSupervised(ctx, opts.RepoDir, opts.Command, os.Environ(), opts.Stdin, opts.Stdout, opts.Stderr)
+	return execSupervised(cmdCtx, opts.RepoDir, opts.Command, os.Environ(), opts.Stdin, opts.Stdout, opts.Stderr)
 }
 
 // WrapOptions configures `kith run [--worktree] -- <cmd...>`.
@@ -194,11 +208,14 @@ func RunWrapped(opts WrapOptions) int {
 	if createdWT != "" {
 		if dirty, err := worktree.IsDirty(createdWT); err == nil && !dirty {
 			var ignored map[string]bool
-			_ = dc.Call("worktree.remove", map[string]any{
+			err := dc.Call("worktree.remove", map[string]any{
 				"repoDir": opts.RepoDir,
 				"path":    createdWT,
 				"force":   false,
 			}, &ignored)
+			if err != nil && opts.Stderr != nil {
+				fmt.Fprintf(opts.Stderr, "kith run: kept its worktree. %v\n", err)
+			}
 		}
 	}
 	return code

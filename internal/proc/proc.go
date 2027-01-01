@@ -11,12 +11,13 @@ type Info struct {
 	PPID      int
 	Comm      string
 	StartTime string
+	TTY       string
 }
 
 var transientShells = map[string]bool{
 	"sh": true, "bash": true, "zsh": true, "dash": true, "fish": true,
 	"ksh": true, "csh": true, "tcsh": true, "env": true, "timeout": true,
-	"kith": true, "node": true,
+	"kith": true,
 }
 
 // ResolveOwnerPID walks up from the current process's parent past transient

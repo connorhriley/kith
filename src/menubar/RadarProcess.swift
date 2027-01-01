@@ -325,11 +325,27 @@ private func sendDaemonRPC(socketPath: String, method: String, params: [String: 
     }
 }
 
-private func callDaemonRPC(socketPath: String, method: String, params: [String: Any], timeoutSec: Int = 3) -> [String: Any]? {
+func callDaemonRPC(socketPath: String, method: String, params: [String: Any], timeoutSec: Int = 3) -> [String: Any]? {
     if case .ok(let resp) = sendDaemonRPC(socketPath: socketPath, method: method, params: params, timeoutSec: timeoutSec) {
         return resp
     }
     return nil
+}
+
+/// Invokes a registered sidecar module action (e.g. `fleet`) through kithd's `module.action` proxy.
+func callModuleActionRPC(socketPath: String, module: String, action: String, payload: [String: Any] = [:], timeoutSec: Int = 10) -> [String: Any]? {
+    guard let resp = callDaemonRPC(
+        socketPath: socketPath,
+        method: "module.action",
+        params: ["module": module, "action": action, "payload": payload],
+        timeoutSec: timeoutSec
+    ) else {
+        return nil
+    }
+    if resp["ok"] as? Bool == true, let result = resp["result"] as? [String: Any] {
+        return result
+    }
+    return ["ok": false, "error": resp["error"] as? String ?? "Module action failed"]
 }
 
 /// Calls kithd over its Unix domain socket directly (<2 ms cached, zero child processes).
@@ -570,7 +586,7 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [
 
         worktrees.append([
             "path": root,
-            "label": "\(repoLabel) · \(branch.isEmpty ? "primary" : branch)",
+            "label": "\(repoLabel), \(branch.isEmpty ? "primary" : branch)",
             "activity": sessions.isEmpty ? "unregistered" : "active",
             "agentIds": agentIds,
             "detail": sessions.isEmpty ? "Daemon watching; no active sessions." : "\(sessions.count) active session(s).",
@@ -582,7 +598,7 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [
                 let wtBranch = wt["branch"] as? String ?? "worktree"
                 worktrees.append([
                     "path": wtPath,
-                    "label": "\(repoLabel) · \(wtBranch)",
+                    "label": "\(repoLabel), \(wtBranch)",
                     "activity": "retained",
                     "agentIds": (wt["sessionId"] as? String).map { [$0] } ?? [],
                     "detail": "Isolated worktree (\(wt["provenance"] as? String ?? "created"))",
@@ -615,6 +631,8 @@ func adaptDaemonWorkspaceStatus(_ ws: [String: Any], focusDir: String = "") -> [
     coordination["using"] = using
     coordination["attention"] = attention
     coordination["handoffs"] = Array(handoffs.prefix(10))
+    coordination["modules"] = ws["modules"] as? [[String: Any]] ?? []
+    coordination["activeModules"] = ws["activeModules"] as? [[String: Any]] ?? []
     return [
         "complete": true,
         "ownershipComplete": true,
@@ -817,9 +835,9 @@ func formatActivityEvent(_ ev: [String: Any]) -> (title: String, subtitle: Strin
         }
     }()
 
-    let title = repoName.isEmpty ? label : "\(label) · \(repoName)"
+    let title = repoName.isEmpty ? label : "\(label) in \(repoName)"
     let subParts = [detail, age].filter { !$0.isEmpty }
-    return (title, subParts.joined(separator: " · "), sym)
+    return (title, subParts.joined(separator: ", "), sym)
 }
 
 /// Formats a crisp markdown coordination brief suitable for pasting into any AI session.
@@ -865,7 +883,7 @@ func formatWorkspaceBriefMarkdown(watchDir: String, coordination: [String: Any])
             let repo = ho["repoName"] as? String ?? ""
             let kind = ho["kind"] as? String ?? "note"
             let summary = (ho["summary"] as? String ?? "").replacingOccurrences(of: "\n", with: " ")
-            lines.append("- [\(repo.isEmpty ? kind : "\(repo) · \(kind)")] \(summary)")
+            lines.append("- [\(repo.isEmpty ? kind : "\(repo), \(kind)")] \(summary)")
         }
     }
     return lines.joined(separator: "\n")

@@ -3,13 +3,17 @@ package gitops
 import (
 	"fmt"
 	"path"
+	"path/filepath"
+	"slices"
 	"strings"
 )
 
 // CheckSharedBashSafety catches git commands that would clobber sibling agents in a shared
 // checkout. Returns (safe, reason). It reads the command's words, so text that only mentions a
 // git command (a search, a commit message, a heredoc) is left alone.
-func CheckSharedBashSafety(command string, hasPeers bool, inIsolatedWorktree bool, sessionID string) (bool, string) {
+//
+// root is the checkout, used to tell whether an absolute path a command writes to is inside it.
+func CheckSharedBashSafety(command string, hasPeers bool, inIsolatedWorktree bool, sessionID, root string) (bool, string) {
 	if inIsolatedWorktree || !hasPeers || strings.TrimSpace(command) == "" {
 		return true, ""
 	}
@@ -18,6 +22,7 @@ func CheckSharedBashSafety(command string, hasPeers bool, inIsolatedWorktree boo
 		if sub == "" || (sub == "commit" && ownIndex) {
 			continue
 		}
+		args.writes = slices.DeleteFunc(args.writes, func(p string) bool { return !insideCheckout(p, root) })
 		if reason := gitRisk(sub, args); reason != "" {
 			if sub == "add" || sub == "commit" {
 				reason += fmt.Sprintf(" Commit only your files with: kith commit --session %s -m \"<message>\"", sessionID)
@@ -29,8 +34,31 @@ func CheckSharedBashSafety(command string, hasPeers bool, inIsolatedWorktree boo
 }
 
 type gitArgs struct {
-	flags []string
-	paths []string
+	flags  []string
+	paths  []string
+	writes []string // files its output goes to
+}
+
+// writeMark starts a word that stands for a file the command's output is written to. A shell word can't contain it.
+const writeMark = "\x00>"
+
+// insideCheckout reports whether a path typed in a command is in the checkout. Relative paths are taken to be.
+func insideCheckout(p, root string) bool {
+	if p == "" || strings.HasPrefix(p, "~") || strings.HasPrefix(p, "$") {
+		return false
+	}
+	if !filepath.IsAbs(p) {
+		return !strings.HasPrefix(filepath.Clean(p), "..")
+	}
+	if root == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	if dir, err := filepath.EvalSymlinks(filepath.Dir(p)); err == nil {
+		p = filepath.Join(dir, filepath.Base(p))
+	}
+	rel, err := filepath.Rel(root, p)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, "../")
 }
 
 func (a gitArgs) has(names ...string) bool {
@@ -50,6 +78,11 @@ func gitRisk(sub string, a gitArgs) string {
 		return ""
 	}
 	switch sub {
+	case "show", "cat-file":
+		// Restores an old version over whatever is in the file now, like git restore.
+		if len(a.writes) > 0 {
+			return fmt.Sprintf("git %s over %s%s Write it outside the checkout instead, such as in /tmp.", sub, a.writes[0], tail)
+		}
 	case "reset":
 		if a.has("--hard", "--merge", "--keep") {
 			return "git reset --hard" + tail
@@ -119,11 +152,13 @@ var shellNames = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": 
 
 var shellPrefixes = map[string]bool{
 	"if": true, "then": true, "else": true, "elif": true, "do": true, "while": true, "until": true, "!": true, "{": true,
+	"coproc": true,
 }
 
 var wrapperCommands = map[string]bool{
 	"sudo": true, "env": true, "command": true, "exec": true, "nohup": true, "nice": true, "time": true,
-	"timeout": true, "xargs": true, "stdbuf": true,
+	"timeout": true, "xargs": true, "stdbuf": true, "doas": true, "setsid": true, "caffeinate": true, "builtin": true,
+	"ionice": true, "chrt": true, "taskset": true, "flock": true, "watch": true, "arch": true, "find": true, "parallel": true,
 }
 
 // commandStart skips assignments, shell keywords and wrappers such as sudo.
@@ -251,7 +286,14 @@ func gitSubcommand(words []string) (string, gitArgs, bool) {
 	if len(words) == 0 || !isGitBinary(words[0]) {
 		return "", gitArgs{}, false
 	}
-	words = words[1:]
+	var a gitArgs
+	words = slices.DeleteFunc(slices.Clone(words[1:]), func(w string) bool {
+		file, ok := strings.CutPrefix(w, writeMark)
+		if ok {
+			a.writes = append(a.writes, file)
+		}
+		return ok
+	})
 	for len(words) > 0 && strings.HasPrefix(words[0], "-") {
 		switch words[0] {
 		case "-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path", "--config-env", "--super-prefix", "--list-cmds":
@@ -267,7 +309,6 @@ func gitSubcommand(words []string) (string, gitArgs, bool) {
 		return "", gitArgs{}, false
 	}
 	sub := strings.ToLower(words[0])
-	var a gitArgs
 	onlyPaths := false
 	rest := words[1:]
 	for i := 0; i < len(rest); i++ {
@@ -332,7 +373,12 @@ func shellCommands(script string, depth int) [][]string {
 		}
 		for i, w := range words[1 : len(words)-1] {
 			if strings.HasPrefix(w, "-") && !strings.HasPrefix(w, "--") && strings.Contains(w, "c") {
-				out = append(out, shellCommands(words[i+2], depth+1)...)
+				for _, script := range words[i+2:] {
+					if !strings.HasPrefix(script, "-") { // options, or "--", can come before the script
+						out = append(out, shellCommands(script, depth+1)...)
+						break
+					}
+				}
 				break
 			}
 		}
@@ -355,15 +401,25 @@ type shellParser struct {
 func (p *shellParser) parse(nested bool) {
 	var words []string
 	var word strings.Builder
-	inWord, skipWord := false, false
+	inWord, skipWord, hereString := false, false, false
 	var docs []heredoc
+	var fed []string      // text a shell in this command would run from its input
+	var writes []string   // files this command's output goes to, marked
+	var pipedGit []string // the git command whose output this one reads
+	toFile := false       // the word being read is one of those files
 
 	endWord := func() {
 		if inWord && !skipWord {
 			words = append(words, word.String())
 		}
 		if inWord {
-			skipWord = false
+			if hereString {
+				fed = append(fed, word.String())
+			}
+			if toFile {
+				writes = append(writes, writeMark+word.String())
+			}
+			skipWord, hereString, toFile = false, false, false
 		}
 		word.Reset()
 		inWord = false
@@ -372,9 +428,28 @@ func (p *shellParser) parse(nested bool) {
 		endWord()
 		skipWord = false
 		if len(words) > 0 {
-			p.commands = append(p.commands, words)
+			p.commands = append(p.commands, slices.Concat(words, writes))
+			start := commandStart(words)
+			if len(start) > 0 && shellNames[path.Base(start[0])] {
+				for _, script := range fed {
+					p.commands = append(p.commands, shellCommands(script, p.depth+1)...)
+				}
+			}
+			if len(pipedGit) > 0 && len(start) > 0 {
+				files := writes // git show … | cat > file
+				if path.Base(start[0]) == "tee" {
+					for _, w := range start[1:] {
+						if !strings.HasPrefix(w, "-") {
+							files = append(files, writeMark+w)
+						}
+					}
+				} else if path.Base(start[0]) != "cat" {
+					files = nil // It makes something new of it.
+				}
+				p.commands = append(p.commands, slices.Concat(pipedGit, files))
+			}
 		}
-		words = nil
+		words, fed, writes, pipedGit, hereString, toFile = nil, nil, nil, nil, false, false
 	}
 
 	for p.pos < len(p.src) {
@@ -422,22 +497,42 @@ func (p *shellParser) parse(nested bool) {
 			endWord()
 			p.pos++
 			docs = append(docs, heredoc{delim: p.heredocDelim()})
+		case c == '<' && strings.HasPrefix(p.src[p.pos:], "<<"):
+			endWord()
+			p.pos += 2
+			skipWord, hereString = true, true
 		case c == '<' || c == '>':
 			// A redirection's target is not an argument; neither is a leading fd number.
+			output := c == '>'
 			if inWord && strings.Trim(word.String(), "0123456789") == "" {
+				output = output && word.String() == "1"
 				word.Reset()
 				inWord = false
 			}
 			endWord()
 			for p.pos < len(p.src) && strings.IndexByte("<>&|", p.src[p.pos]) >= 0 {
+				output = output && p.src[p.pos] != '&' // >&2 is not a file
 				p.pos++
 			}
 			skipWord = p.peek() != '('
+			toFile = output && skipWord
 		case c == '&' && p.peek() == '>':
 			endWord()
 		case c == ')' && nested:
 			endCommand()
 			return
+		case c == '|' && p.peek() != '|':
+			endWord()
+			var piped []string
+			if start := commandStart(words); len(start) > 1 && (start[0] == "echo" || start[0] == "printf") {
+				piped = []string{strings.Join(start[1:], " ")}
+			}
+			var git []string
+			if sub, _, _ := gitSubcommand(words); sub == "show" || sub == "cat-file" {
+				git = words
+			}
+			endCommand()
+			fed, pipedGit = piped, git
 		case c == ';' || c == '&' || c == '|' || c == '(' || c == ')':
 			endCommand()
 		default:

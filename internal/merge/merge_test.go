@@ -90,3 +90,15 @@ func TestIntegrateBlocksOverlappingLocalDirtyFile(t *testing.T) {
 		t.Fatalf("expected dirty overlap rejection, got %+v", res)
 	}
 }
+
+func TestRunVerifyDoesNotHangOnDetachedBackgroundChild(t *testing.T) {
+	dir := t.TempDir()
+	// Background sleep inherits stdout/stderr; runVerify must return immediately when sh exits.
+	out, err := runVerify(dir, "(sleep 30 &) ; echo verify-ok", 5*1e9)
+	if err != nil {
+		t.Fatalf("runVerify failed: %v\n%s", err, out)
+	}
+	if !strings.Contains(out, "verify-ok") {
+		t.Fatalf("expected verify-ok in output, got %q", out)
+	}
+}

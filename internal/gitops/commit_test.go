@@ -78,16 +78,72 @@ func TestCommitScopedFilesLeavesSiblingWorkUntouched(t *testing.T) {
 }
 
 func TestCheckSharedBashSafety(t *testing.T) {
-	if safe, _ := CheckSharedBashSafety("git reset --hard HEAD~1", true, false, "s1"); safe {
+	if safe, _ := CheckSharedBashSafety("git reset --hard HEAD~1", true, false, "s1", ""); safe {
 		t.Fatal("expected git reset --hard to be blocked with active peers")
 	}
-	if safe, _ := CheckSharedBashSafety("git reset --hard HEAD~1", false, false, "s1"); !safe {
+	if safe, _ := CheckSharedBashSafety("git reset --hard HEAD~1", false, false, "s1", ""); !safe {
 		t.Fatal("expected solo session git reset --hard to be allowed")
 	}
-	if safe, _ := CheckSharedBashSafety("git reset --hard HEAD~1", true, true, "s1"); !safe {
+	if safe, _ := CheckSharedBashSafety("git reset --hard HEAD~1", true, true, "s1", ""); !safe {
 		t.Fatal("expected isolated worktree git reset --hard to be allowed")
 	}
-	if safe, _ := CheckSharedBashSafety("git status && go test ./...", true, false, "s1"); !safe {
+	if safe, _ := CheckSharedBashSafety("git status && go test ./...", true, false, "s1", ""); !safe {
 		t.Fatal("expected read-only / test command to be allowed")
+	}
+	for _, cmd := range []string{
+		"bash <<< 'git reset --hard'", "echo 'git reset --hard' | sh", "echo 'git reset --hard' | sudo bash",
+		"doas git reset --hard", "setsid git reset --hard", "caffeinate -i git reset --hard", "builtin command git reset --hard",
+		"flock /tmp/l git reset --hard", "arch -arm64 git reset --hard", "coproc git reset --hard",
+		"find . -name x -exec git checkout -- {} +", "bash -c -- 'git reset --hard'", "bash <<EOF\ngit reset --hard\nEOF",
+	} {
+		if safe, _ := CheckSharedBashSafety(cmd, true, false, "s1", ""); safe {
+			t.Errorf("%q got past the guard", cmd)
+		}
+	}
+	for _, cmd := range []string{
+		"echo 'git reset --hard' | tee notes.txt", "cat <<< 'git reset --hard'", "echo 'git reset --hard' || bash check.sh",
+		"cat <<EOF\ngit reset --hard\nEOF", "find . -name git", "watch git status", "echo ok | bash check.sh", "grep 'git add .' | sh -n",
+	} {
+		if safe, why := CheckSharedBashSafety(cmd, true, false, "s1", ""); !safe {
+			t.Errorf("%q was blocked: %s", cmd, why)
+		}
+	}
+}
+
+func TestGuardSeesOldVersionsWrittenOverFiles(t *testing.T) {
+	root, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for cmd, want := range map[string]bool{
+		"git show HEAD:app.js > app.js":                    false,
+		"git show HEAD:app.js >app.js":                     false,
+		"git show HEAD:app.js 1> ./src/app.js":             false,
+		"git show HEAD:app.js >| app.js":                   false,
+		"git show HEAD:app.js &> app.js":                   false,
+		"> app.js git show HEAD:app.js":                    false,
+		"git show HEAD:app.js 2>/dev/null > app.js":        false,
+		"git show HEAD:app.js | tee app.js":                false,
+		"git show HEAD:app.js | cat > app.js":              false,
+		"git cat-file -p HEAD:app.js > app.js":             false,
+		"bash -c 'git show HEAD:app.js > app.js'":          false,
+		"git show HEAD:app.js > " + root + "/app.js":       false,
+		"git show HEAD:app.js":                             true,
+		"git show HEAD:app.js > /dev/null":                 true,
+		"git show HEAD:app.js > /tmp/old.js":               true,
+		"git show HEAD:app.js > ../old.js":                 true,
+		"git show HEAD:app.js > $TMPDIR/old.js":            true,
+		"git show HEAD:app.js 2> errors.txt":               true,
+		"git show HEAD:app.js >&2":                         true,
+		"git show HEAD:app.js 2>&1 | head":                 true,
+		"git show HEAD:app.js | wc -l > count.txt":         true,
+		"git show HEAD --stat; echo done > notes.txt":      true,
+		"git log --oneline > history.txt":                  true,
+		"diff <(git show HEAD:app.js) app.js":              true,
+		"cat > notes.md <<'EOF'\ngit show HEAD:a > a\nEOF": true,
+	} {
+		if safe, why := CheckSharedBashSafety(cmd, true, false, "s1", root); safe != want {
+			t.Errorf("%q: allowed %v, want %v (%s)", cmd, safe, want, why)
+		}
 	}
 }

@@ -79,7 +79,7 @@ func Discover(startDir string) (*Layout, error) {
 }
 
 // DiscoverChildren returns immediate child Git repositories under a workspace parent dir
-// (for example, /Users/user/Briefed containing platform, core, intelligence, etc.).
+// (for example, ~/work containing platform, core, intelligence, etc.).
 func DiscoverChildren(parentDir string) []*Layout {
 	abs, err := filepath.Abs(parentDir)
 	if err != nil {

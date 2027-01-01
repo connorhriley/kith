@@ -39,7 +39,7 @@ func FormatStatusHuman(ws engine.WorkspaceStatus) string {
 func writeRepoSection(b *strings.Builder, r engine.RepoStatus) {
 	branchPart := ""
 	if r.Branch != "" {
-		branchPart = " · " + r.Branch
+		branchPart = ", " + r.Branch
 	}
 	fmt.Fprintf(b, "Kith  %s  [%s mode%s]\n", r.CheckoutRoot, r.WorkflowMode, branchPart)
 

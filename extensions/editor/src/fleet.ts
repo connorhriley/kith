@@ -133,11 +133,11 @@ function buildAgentVisuals(
     let displayName: string;
     if (task?.title) {
       const title = task.title.length > 36 ? `${task.title.slice(0, 35)}…` : task.title;
-      displayName = `${label} · ${title}`;
+      displayName = `${label}, ${title}`;
     } else if (ephemeralSet.has(id)) {
       displayName = `${label} (subagent #${num})`;
     } else if (isSolo) {
-      displayName = `${label} (solo · watching)`;
+      displayName = `${label} (solo, watching)`;
     } else if (role) {
       displayName = `${label} (${role})`;
     } else {
