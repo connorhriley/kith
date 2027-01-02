@@ -2,7 +2,7 @@
   "protocolVersion": "2024-11-05",
   "server": {
     "name": "kith",
-    "version": "0.6.0",
+    "version": "0.6.1",
     "surface": "compact-6"
   },
   "tools": [

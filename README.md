@@ -17,7 +17,9 @@
   <a href="https://connorhriley.github.io/kith/">Website</a> · <a href="#install">Install</a> · <a href="#what-works-with-each-agent">Your agents</a> · <a href="docs/usage.md">Guide</a> · <a href="https://github.com/connorhriley/kith/discussions">Discussions</a>
 </p>
 
-<img src="assets/brand/fleet-window.png" alt="The Kith Fleet window: a Codex session asks to run a command, next to the changes it made and a list of every other agent." width="100%">
+<a href="https://connorhriley.github.io/kith/kith-060-fleet-16x9.mp4"><img src="assets/brand/fleet-window.png" alt="The Kith Fleet window: a Codex session asks to run a command, next to the changes it made and a list of every other agent." width="100%"></a>
+
+<p align="center"><sub><a href="https://connorhriley.github.io/kith/kith-060-fleet-16x9.mp4">Watch the 15-second demo</a>, made with sample projects.</sub></p>
 
 You have six agents open, and one of them has been waiting on a yes for the last ten minutes. Kith shows you which one, what it changed and what it's asking. It works with Claude Code, Codex, Cursor, Gemini CLI and others, in the terminal and editor you already use.
 
@@ -151,6 +153,8 @@ Everything else is in the [guide](docs/usage.md).
 ## Learn more
 
 [Guide](docs/usage.md) · [Integrations](docs/integrations.md) · [Reliability](docs/reliability.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md) · [MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.connorhriley%2Fkith/versions/latest) · [Glama](https://glama.ai/mcp/servers/connorhriley/kith)
+
+[![connorhriley/kith MCP server](https://glama.ai/mcp/servers/connorhriley/kith/badges/score.svg)](https://glama.ai/mcp/servers/connorhriley/kith)
 
 Found a bug or have an idea? [Open an issue](https://github.com/connorhriley/kith/issues) or [start a discussion](https://github.com/connorhriley/kith/discussions). To build Kith yourself, see [CONTRIBUTING.md](CONTRIBUTING.md).
 

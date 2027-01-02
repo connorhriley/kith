@@ -389,7 +389,11 @@ func cmdWatch(args []string) int {
 			}
 		}
 		for _, m := range r.Mutexes {
-			using = append(using, map[string]any{"agentId": m.OwnerSessionID, "resource": "mutex:" + m.Name, "detail": "Held"})
+			detail := "Held"
+			if m.MaxHoldExceeded {
+				detail = fmt.Sprintf("Held (max-hold %ds exceeded; expiring)", m.MaxHoldSeconds)
+			}
+			using = append(using, map[string]any{"agentId": m.OwnerSessionID, "resource": "mutex:" + m.Name, "detail": detail})
 		}
 		for _, p := range r.Ports {
 			using = append(using, map[string]any{"agentId": p.OwnerSessionID, "resource": fmt.Sprintf("port:%d", p.Port), "detail": p.ServiceName})
@@ -440,6 +444,7 @@ func cmdMutex(args []string) int {
 	session := fs.String("session", "", "Session ID")
 	ttlSec := fs.Int("ttl", 60, "Lease TTL in seconds (auto-renewed)")
 	waitSec := fs.Int("wait", 600, "Max wait time in seconds")
+	maxHoldSec := fs.Int("max-hold", 0, "Max hold time in seconds before stopping lease renewal (0 = unlimited)")
 	sock := fs.String("socket", "", "Daemon socket path")
 	if err := parseFlags(fs, flagPart); err != nil {
 		return 2
@@ -463,6 +468,7 @@ func cmdMutex(args []string) int {
 		Command:     cmdPart,
 		LeaseTTL:    time.Duration(*ttlSec) * time.Second,
 		WaitTimeout: time.Duration(*waitSec) * time.Second,
+		MaxHold:     time.Duration(*maxHoldSec) * time.Second,
 		SocketPath:  *sock,
 	})
 }

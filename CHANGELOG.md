@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.6.1 (2027-01-02)
+
+A small release: a time limit for shared commands, Gemini CLI and Cursor manifests, and two timing fixes.
+
+- **A time limit for shared commands:** `kith mutex --max-hold 300 test-suite -- npm test` stops a hung command keeping everyone else waiting. Once the limit passes, Kith stops renewing the lease, warns you, and lets the next agent in when the lease runs out. The command itself keeps running. There's no limit unless you set one. (#99)
+- **Claude Code plugin:** its README now says Node.js 20 or newer, which is what it needs.
 - **Gemini CLI, Cursor and Cline:** added a Gemini CLI extension manifest and a Cursor plugin manifest, which add Kith's tools, and `llms-install.md` with setup steps for Cline and other MCP clients.
 - **Editor store pages:** the banner at the top of the VS Code Marketplace and Open VSX pages loads again.
 - **Acting the moment a task finishes:** replying to a task, landing it or trying it again right as it finished could be refused with "still in progress". Fleet now waits that moment.

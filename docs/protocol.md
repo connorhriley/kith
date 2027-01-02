@@ -57,7 +57,7 @@ Running `kith-<name> --kith-manifest` returns a JSON `Manifest` within 250 ms:
 ```json
 {
   "name": "fleet",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "protocol": 1,
   "description": "See every coding agent in one place, answer it, and run tasks in their own worktrees",
   "aliases": ["dispatch"],

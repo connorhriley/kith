@@ -90,6 +90,11 @@ func writeRepoSection(b *strings.Builder, r engine.RepoStatus) {
 
 	if len(r.Mutexes) > 0 || len(r.Ports) > 0 {
 		fmt.Fprintf(b, "  Resources: %d mutex(es), %d port(s)\n", len(r.Mutexes), len(r.Ports))
+		for _, m := range r.Mutexes {
+			if m.MaxHoldExceeded {
+				fmt.Fprintf(b, "    %s: %s has held this past its %ds limit, so the next agent can have it soon\n", m.Name, m.OwnerSessionID, m.MaxHoldSeconds)
+			}
+		}
 	}
 }
 
