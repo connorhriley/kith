@@ -1,0 +1,21 @@
+{
+  "name": "kith",
+  "displayName": "Kith",
+  "version": "0.6.0",
+  "description": "See which coding agents are working in your repository, keep them off each other's files, and leave handoffs between sessions.",
+  "author": {
+    "name": "connorhriley"
+  },
+  "homepage": "https://connorhriley.github.io/kith/",
+  "repository": "https://github.com/connorhriley/kith",
+  "license": "MIT",
+  "logo": "assets/brand/avatar.png",
+  "keywords": [
+    "kith",
+    "mcp",
+    "multi-agent",
+    "coordination",
+    "git-worktree"
+  ],
+  "mcpServers": "./.cursor-plugin/mcp.json"
+}

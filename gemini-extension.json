@@ -1,0 +1,15 @@
+{
+  "name": "kith",
+  "version": "0.6.0",
+  "description": "See which coding agents are working in your repository, keep them off each other's files, and leave handoffs between sessions.",
+  "mcpServers": {
+    "kith": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "kith-coord",
+        "mcp"
+      ]
+    }
+  }
+}

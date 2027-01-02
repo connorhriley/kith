@@ -15,6 +15,8 @@ const manifest = readJson('package.json');
 const editorManifest = readJson('extensions/editor/package.json');
 const pluginManifest = readJson('plugins/kith/.claude-plugin/plugin.json');
 const marketplaceManifest = readJson('.claude-plugin/marketplace.json');
+const geminiManifest = readJson('gemini-extension.json');
+const cursorManifest = readJson('.cursor-plugin/plugin.json');
 const listing = readJson('server.json');
 const versionGo = fs.readFileSync(path.join(root, 'internal/version/version.go'), 'utf8');
 const goMatch = versionGo.match(/Version\s*=\s*"([^"]+)"/);
@@ -38,6 +40,12 @@ if (pluginManifest.version !== version) {
 }
 if (marketplaceManifest.plugins?.[0]?.version !== version) {
   fail(`.claude-plugin/marketplace.json plugins[0].version is ${marketplaceManifest.plugins?.[0]?.version}, package.json is ${version}.`);
+}
+if (geminiManifest.version !== version) {
+  fail(`gemini-extension.json version is ${geminiManifest.version}, package.json is ${version}.`);
+}
+if (cursorManifest.version !== version) {
+  fail(`.cursor-plugin/plugin.json version is ${cursorManifest.version}, package.json is ${version}.`);
 }
 if (formulaVersionMatch[1] !== version) {
   fail(`packaging/homebrew/kith.rb version is ${formulaVersionMatch[1]}, package.json is ${version}.`);
