@@ -53,6 +53,14 @@ button { font: inherit; font-size: 14px; min-width: 76px; min-height: 46px; colo
 button:hover { color: var(--text); }
 .go { display: inline-flex; align-items: center; padding: 11px 20px; border-radius: 9px; background: var(--action); color: #fff; text-decoration: none; font-weight: 600; font-size: 16px; }
 .go:hover { background: var(--action-hover); }
+.watch { padding: 11px 6px; font-size: 16px; font-weight: 600; color: var(--text); text-underline-offset: 4px; }
+dialog { width: min(1120px, calc(100vw - 32px)); max-width: none; padding: 0; border: 0; border-radius: 12px; background: #0c0f0e; color: #e9eeeb; }
+dialog::backdrop { background: rgba(0, 0, 0, .7); }
+dialog video { display: block; width: 100%; height: auto; aspect-ratio: 16 / 9; }
+dialog form { display: flex; align-items: center; justify-content: space-between; margin: 0; padding: 8px 8px 8px 18px; font-size: 15px; }
+dialog form button { min-height: 40px; padding: 8px 14px; color: inherit; }
+dialog form button:hover { color: #fff; }
+dialog :focus-visible { outline-color: #35c46a; }
 .small { font-size: 15px; color: var(--muted); margin: 16px 0 0; }
 .shot img { display: block; width: 100%; height: auto; }
 .shot { overflow: hidden; border-radius: 12px; box-shadow: 0 0 0 1px var(--line), 0 24px 60px -24px rgba(0, 0, 0, .45); }
@@ -82,6 +90,7 @@ footer a:hover { color: var(--text); }
   section { padding: 60px 0; }
   .cols, .split { grid-template-columns: minmax(0, 1fr); }
   .cmd { width: 100%; justify-content: space-between; }
+  .watch { padding-left: 0; }
 }
 @media (max-width: 600px) {
   .cmd code { font-size: clamp(10.5px, 3.15vw, 14px); padding-left: 12px; }
@@ -113,6 +122,7 @@ footer a:hover { color: var(--text); }
   <div class="start">
     <div class="cmd"><code id="brew">brew install connorhriley/tap/kith</code><button type="button" data-copy="brew" aria-live="polite">Copy</button></div>
     <a class="go" href="https://github.com/connorhriley/kith">See it on GitHub</a>
+    <a class="watch" id="watch" href="kith-060-fleet-16x9.mp4">Watch the 15-second demo</a>
   </div>
   <p class="small">Free and open source. Or look before you install: <code>npx -y kith-coord fleet</code></p>
   <div class="shot"><img src="fleet-window.png" width="2360" height="1480" alt="The Kith Fleet window. A Codex session asks to run npm install, with the changes it made on the right and four other agents listed on the left."></div>
@@ -170,6 +180,28 @@ kith install</pre>
   </div>
 </div></section>
 </main>
+
+<dialog id="demo" aria-label="15-second demo of Kith Fleet">
+  <form method="dialog"><span>Kith Fleet, with sample projects</span><button>Close</button></form>
+  <video controls muted playsinline preload="none" width="1920" height="1080" poster="kith-060-fleet-poster-16x9.png"><source src="kith-060-fleet-16x9.mp4" type="video/mp4"></video>
+</dialog>
+<script>
+(function () {
+  var link = document.getElementById('watch'), box = document.getElementById('demo');
+  if (!box.showModal) return;
+  var video = box.querySelector('video');
+  link.addEventListener('click', function (e) {
+    if (e.metaKey || e.ctrlKey || e.shiftKey) return;
+    e.preventDefault();
+    box.showModal();
+    video.currentTime = 0;
+    var playing = video.play();
+    if (playing) playing.catch(function () {});
+  });
+  box.addEventListener('close', function () { video.pause(); });
+  box.addEventListener('click', function (e) { if (e.target === box) box.close(); });
+})();
+</script>
 
 <footer><div class="wrap">
   <div><a href="https://github.com/connorhriley/kith/releases">Releases</a><a href="https://github.com/connorhriley/kith/discussions">Discussions</a><a href="https://github.com/connorhriley/kith/issues">Issues</a><a href="https://github.com/connorhriley/kith/blob/main/LICENSE">MIT licence</a></div>
