@@ -1,0 +1,197 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Concurrent PR File-Overlap Study (20 active repos)</title>
+<meta name="description" content="How often do parallel human pull requests touch the same non-generated file? Measured across 934 merged PRs in 20 active repositories: 340/934 (36.4%) overlapped.">
+<link rel="canonical" href="https://connorhriley.github.io/kith/pr-collisions/">
+<link rel="icon" href="../mark.svg" type="image/svg+xml">
+<meta property="og:type" content="article">
+<meta property="og:title" content="How often parallel PRs touch the same file (20 active repos)">
+<meta property="og:description" content="340/934 merged human PRs (36.4%) overlapped at least one concurrent PR on a non-generated file.">
+<meta property="og:url" content="https://connorhriley.github.io/kith/pr-collisions/">
+<meta property="og:image" content="https://connorhriley.github.io/kith/share-link-1200x630.png">
+<meta name="twitter:card" content="summary_large_image">
+<style>
+@font-face { font-family: "Space Grotesk"; src: url("../SpaceGrotesk.ttf") format("truetype"); font-weight: 300 700; font-display: swap; }
+:root {
+  color-scheme: light dark;
+  --ground: #fdfcfa; --side: #f4f1ea; --text: #131615; --muted: #5c605a; --line: rgba(19, 22, 21, .12);
+  --link: #0b5d47; --action: #0b5d47; --action-hover: #094b3a; --bar: #178a4a; --bar-hot: #c2410c;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --ground: #141615; --side: #1a1d1c; --text: #ecefed; --muted: #a3aca7; --line: rgba(255, 255, 255, .11); --link: #35c46a; --action: #178a4a; --action-hover: #147a41; --bar: #35c46a; --bar-hot: #fb923c; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--ground); color: var(--text); font: 16px/1.6 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; -webkit-font-smoothing: antialiased; }
+.wrap { max-width: 1180px; margin: 0 auto; padding: 0 28px; }
+a { color: var(--link); text-underline-offset: 3px; }
+h1, h2, h3, .brand, .stat-num { font-family: "Space Grotesk", sans-serif; letter-spacing: -.025em; }
+header .wrap { display: flex; align-items: center; justify-content: space-between; gap: 8px 24px; flex-wrap: wrap; padding-top: 22px; padding-bottom: 22px; }
+.brand { display: inline-flex; align-items: center; gap: 10px; font-size: 23px; font-weight: 600; color: var(--text); text-decoration: none; }
+nav { display: flex; gap: 4px 24px; flex-wrap: wrap; }
+nav a { color: var(--muted); text-decoration: none; font-size: 15px; padding: 8px 0; }
+nav a:hover { color: var(--text); }
+.hero { padding: 40px 0 36px; }
+h1 { font-size: clamp(32px, 5vw, 54px); line-height: 1.06; max-width: 19ch; margin: 0 0 18px; }
+.lead { font-size: 19px; color: var(--muted); max-width: 66ch; margin: 0 0 28px; }
+.stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; margin: 28px 0 12px; }
+.stat { background: var(--side); border: 1px solid var(--line); border-radius: 10px; padding: 18px 20px; }
+.stat-num { font-size: clamp(28px, 3vw, 38px); font-weight: 700; line-height: 1.1; }
+.stat-label { font-size: 13px; color: var(--muted); margin-top: 6px; }
+.controls { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 28px 0 14px; }
+input[type="search"] { font: inherit; font-size: 14px; padding: 8px 12px; border-radius: 8px; border: 1px solid var(--line); background: var(--side); color: var(--text); min-width: 240px; }
+.hint { font-size: 13px; color: var(--muted); }
+.tbl-wrap { overflow-x: auto; border: 1px solid var(--line); border-radius: 10px; background: var(--ground); }
+table { width: 100%; border-collapse: collapse; font-size: 14px; min-width: 820px; }
+th, td { padding: 11px 14px; text-align: left; border-bottom: 1px solid var(--line); vertical-align: middle; }
+th { background: var(--side); font-weight: 600; font-size: 13px; color: var(--muted); cursor: pointer; user-select: none; white-space: nowrap; }
+th:hover { color: var(--text); }
+th.num, td.num { text-align: right; font-variant-numeric: tabular-nums; }
+tbody tr.data-row { cursor: pointer; }
+tbody tr.data-row:hover { background: var(--side); }
+.bar-cell { min-width: 140px; }
+.bar-bg { height: 8px; background: var(--line); border-radius: 999px; overflow: hidden; margin-top: 4px; }
+.bar-fill { height: 100%; border-radius: 999px; background: var(--bar); }
+.bar-fill.hot { background: var(--bar-hot); }
+.mono { font-family: var(--mono); font-size: 12.5px; color: var(--muted); word-break: break-all; }
+tr.detail td { background: var(--side); font-size: 13px; padding: 14px 18px; }
+.ex-list { margin: 6px 0 0; padding-left: 18px; }
+.ex-list li { margin-bottom: 4px; }
+section { padding: 48px 0; border-top: 1px solid var(--line); margin-top: 44px; }
+h2 { font-size: 28px; margin: 0 0 14px; }
+ul.notes { color: var(--muted); max-width: 72ch; padding-left: 20px; }
+ul.notes li { margin-bottom: 8px; }
+.cta { display: flex; gap: 14px; flex-wrap: wrap; align-items: center; margin-top: 22px; padding: 24px; background: var(--side); border: 1px solid var(--line); border-radius: 12px; }
+.go { display: inline-flex; align-items: center; padding: 10px 18px; border-radius: 9px; background: var(--action); color: #fff; text-decoration: none; font-weight: 600; font-size: 15px; }
+.go:hover { background: var(--action-hover); }
+code { font-family: var(--mono); font-size: .9em; }
+footer { border-top: 1px solid var(--line); color: var(--muted); font-size: 14px; padding: 26px 0 42px; margin-top: 40px; }
+@media (max-width: 820px) { .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .wrap { padding: 0 18px; } }
+</style>
+</head>
+<body>
+<header><div class="wrap">
+  <a class="brand" href="../"><img src="../mark.svg" alt="" width="25" height="25">Kith</a>
+  <nav aria-label="Main">
+    <a href="../">Home</a>
+    <a href="https://github.com/connorhriley/kith">GitHub</a>
+    <a href="https://github.com/connorhriley/kith/releases/latest">Releases</a>
+  </nav>
+</div></header>
+
+<main class="wrap">
+  <div class="hero">
+    <h1>How often parallel PRs touch the same file</h1>
+    <p class="lead">Across <strong>20 active open-source repositories</strong> sampled on 2027-01-02, more than a third of merged human pull requests overlapped at least one concurrent PR on a non-generated source file. Click any row to inspect the actual PR pairs and shared files.</p>
+    <div class="stats">
+      <div class="stat"><div class="stat-num">36.4%</div><div class="stat-label">340 of 934 merged human PRs overlapped</div></div>
+      <div class="stat"><div class="stat-num">10.6%</div><div class="stat-label">469 of 4,408 concurrent pairs collided</div></div>
+      <div class="stat"><div class="stat-num">74%</div><div class="stat-label">Peak: charmbracelet/crush (37/50 PRs)</div></div>
+      <div class="stat"><div class="stat-num">20</div><div class="stat-label">Active repos (lockfiles &amp; bots excluded)</div></div>
+    </div>
+  </div>
+
+  <div class="controls">
+    <input type="search" id="filter" placeholder="Filter repositories or hotspot files..." aria-label="Filter repositories">
+    <span class="hint">Click column headers to sort. Click a row for sample PR pairs.</span>
+  </div>
+
+  <div class="tbl-wrap">
+    <table id="tbl">
+      <thead>
+        <tr>
+          <th data-k="repo">Repository</th>
+          <th class="num" data-k="prs">PRs</th>
+          <th class="num" data-k="pairs">Concurrent pairs</th>
+          <th class="num" data-k="pairPct">Pair overlap</th>
+          <th class="num bar-cell" data-k="prPct">PRs overlapping</th>
+          <th data-k="hotspot">Top hotspot file (pairs)</th>
+        </tr>
+      </thead>
+      <tbody id="tbody"></tbody>
+    </table>
+  </div>
+
+  <section>
+    <h2>Methodology and limits</h2>
+    <ul class="notes">
+      <li><strong>Concurrency window:</strong> Two merged PRs count as concurrent when they target the same base branch and their <code>created_at..merged_at</code> intervals intersect. Draft-to-ready timestamps and force-pushes are not separated.</li>
+      <li><strong>Filtering:</strong> Bot PRs (<code>*[bot]</code>, <code>snyk-bot</code>) are excluded. Common lockfiles, <code>CHANGELOG.md</code>, <code>dist/</code>, <code>build/</code>, and snapshot directories are excluded.</li>
+      <li><strong>Lower bound:</strong> GitHub returns up to 100 files per PR in a single request; 15 PRs across 8 repos hit that cap (including 7 in <code>oven-sh/bun</code> and 2 in <code>modelcontextprotocol/typescript-sdk</code>).</li>
+      <li><strong>Overlap vs. conflict:</strong> File overlap measures collision surface at merge time, not confirmed merge conflicts. No AI-vs-human authorship guesses are made.</li>
+      <li><strong>Excluded repo:</strong> <code>openai/codex</code> returned 0 non-bot PRs in the sampled pages because merged PRs are mirrored via <code>copyberry[bot]</code>.</li>
+    </ul>
+
+    <div class="cta">
+      <div style="flex:1; min-width:260px">
+        <strong>Check file collisions in your own repo (read-only):</strong><br>
+        <code>npx -y kith-coord audit</code>
+        <p style="margin:6px 0 0; font-size:14px; color:var(--muted)">Built by Kith (MIT, free). Local daemon for Claude Code, Codex, Cursor, Gemini CLI, and more on macOS, Linux, and WSL.</p>
+      </div>
+      <a class="go" href="https://github.com/connorhriley/kith">Star Kith on GitHub</a>
+    </div>
+  </section>
+</main>
+
+<footer class="wrap">
+  Data generated 2027-01-02 from public GitHub PR metadata. Reproducible script in the study notes. <a href="https://github.com/connorhriley/kith">github.com/connorhriley/kith</a>
+</footer>
+
+<script>
+const ROWS = [{"repo": "charmbracelet/crush", "prs": 50, "pairs": 667, "opairs": 88, "pairPct": 13.2, "oprs": 37, "prPct": 74, "trunc": 1, "hotspot": "internal/agent/agent.go", "hotspotCount": 36, "examples": [{"a": 5009, "b": 5008, "n": 2, "files": ["internal/ui/model/terminal_test.go", "internal/ui/model/ui_test.go"]}, {"a": 4566, "b": 4875, "n": 2, "files": ["internal/config/load.go", "internal/config/store.go"]}, {"a": 4566, "b": 4886, "n": 2, "files": ["internal/config/clean_logins.go", "internal/config/store.go"]}]}, {"repo": "shadcn-ui/ui", "prs": 11, "pairs": 13, "opairs": 6, "pairPct": 46.2, "oprs": 8, "prPct": 72.7, "trunc": 0, "hotspot": "apps/v4/registry/directory.json", "hotspotCount": 6, "examples": [{"a": 13517, "b": 13509, "n": 1, "files": ["apps/v4/registry/directory.json"]}, {"a": 13517, "b": 13430, "n": 1, "files": ["apps/v4/registry/directory.json"]}, {"a": 13509, "b": 13430, "n": 1, "files": ["apps/v4/registry/directory.json"]}]}, {"repo": "oven-sh/bun", "prs": 50, "pairs": 284, "opairs": 46, "pairPct": 16.2, "oprs": 32, "prPct": 64, "trunc": 7, "hotspot": "src/js_parser/p.rs", "hotspotCount": 7, "examples": [{"a": 51868, "b": 51863, "n": 2, "files": ["src/bun_alloc/lib.rs", "src/jsc/webcore/structured_clone/serializer.rs"]}, {"a": 51863, "b": 51860, "n": 1, "files": ["src/jsc/webcore/structured_clone/format.rs"]}, {"a": 51583, "b": 51662, "n": 1, "files": ["src/jsc/bindings/JSCFFIBridge.cpp"]}]}, {"repo": "modelcontextprotocol/typescript-sdk", "prs": 50, "pairs": 241, "opairs": 76, "pairPct": 31.5, "oprs": 25, "prPct": 50, "trunc": 2, "hotspot": "test/e2e/requirements.ts", "hotspotCount": 58, "examples": [{"a": 3209, "b": 2782, "n": 20, "files": ["docs/.vitepress/nav.ts", "examples/README.md", "examples/client-quickstart/tsconfig.json"]}, {"a": 3209, "b": 2492, "n": 1, "files": ["packages/core-internal/src/shared/protocol.ts"]}, {"a": 3209, "b": 2967, "n": 1, "files": ["packages/core-internal/src/shared/protocol.ts"]}]}, {"repo": "aaif-goose/goose", "prs": 50, "pairs": 653, "opairs": 28, "pairPct": 4.3, "oprs": 25, "prPct": 50, "trunc": 1, "hotspot": "crates/oi-kit-provider-types/src/formats/openai.rs", "hotspotCount": 6, "examples": [{"a": 14351, "b": 14345, "n": 19, "files": ["crates/goose/src/acp/handoff.rs", "crates/goose/src/acp/mod.rs", "crates/goose/src/acp/provider.rs"]}, {"a": 13811, "b": 14232, "n": 2, "files": ["ui/desktop/src/utils/autoUpdater.test.ts", "ui/desktop/src/utils/autoUpdater.ts"]}, {"a": 14207, "b": 14184, "n": 1, "files": ["crates/oi-kit-provider-types/src/base.rs"]}]}, {"repo": "modelcontextprotocol/servers", "prs": 50, "pairs": 160, "opairs": 46, "pairPct": 28.7, "oprs": 24, "prPct": 48, "trunc": 1, "hotspot": "src/git/src/mcp_server_git/server.py", "hotspotCount": 25, "examples": [{"a": 6056, "b": 6062, "n": 1, "files": ["src/git/src/mcp_server_git/server.py"]}, {"a": 6056, "b": 6060, "n": 1, "files": ["src/git/src/mcp_server_git/server.py"]}, {"a": 6056, "b": 6061, "n": 2, "files": ["src/git/src/mcp_server_git/server.py", "src/git/tests/test_server.py"]}]}, {"repo": "supabase/supabase", "prs": 50, "pairs": 607, "opairs": 17, "pairPct": 2.8, "oprs": 21, "prPct": 42, "trunc": 0, "hotspot": "apps/studio/package.json", "hotspotCount": 5, "examples": [{"a": 56181, "b": 55789, "n": 1, "files": ["apps/studio/components/interfaces/Database/Replication/Destinations.tsx"]}, {"a": 55788, "b": 54868, "n": 1, "files": ["apps/studio/routes/__root.tsx"]}, {"a": 55448, "b": 55750, "n": 2, "files": ["apps/studio/components/interfaces/Organization/InvoicesSettings/InvoicesSettings.test.tsx", "apps/studio/components/interfaces/Organization/InvoicesSettings/InvoicesSettings.tsx"]}]}, {"repo": "cline/cline", "prs": 50, "pairs": 242, "opairs": 16, "pairPct": 6.6, "oprs": 20, "prPct": 40, "trunc": 1, "hotspot": "scripts/third-party-notices/index.ts", "hotspotCount": 5, "examples": [{"a": 15966, "b": 15994, "n": 1, "files": ["apps/examples/desktop-app/package.json"]}, {"a": 15871, "b": 15857, "n": 3, "files": ["apps/vscode/src/sdk/SdkController.ts", "apps/vscode/src/sdk/vscode-session-host.test.ts", "apps/vscode/src/sdk/vscode-session-host.ts"]}, {"a": 15846, "b": 15857, "n": 1, "files": ["apps/cli/script/build.ts"]}]}, {"repo": "jesseduffield/lazygit", "prs": 50, "pairs": 53, "opairs": 18, "pairPct": 34, "oprs": 19, "prPct": 38, "trunc": 0, "hotspot": "pkg/integration/tests/test_list.go", "hotspotCount": 18, "examples": [{"a": 6389, "b": 6364, "n": 2, "files": ["pkg/i18n/english.go", "pkg/integration/tests/test_list.go"]}, {"a": 6364, "b": 6394, "n": 1, "files": ["pkg/integration/tests/test_list.go"]}, {"a": 6364, "b": 6392, "n": 1, "files": ["pkg/integration/tests/test_list.go"]}]}, {"repo": "anomalyco/opencode", "prs": 50, "pairs": 198, "opairs": 42, "pairPct": 21.2, "oprs": 19, "prPct": 38, "trunc": 0, "hotspot": "packages/server/src/handlers/device.ts", "hotspotCount": 27, "examples": [{"a": 78203, "b": 78204, "n": 3, "files": ["packages/desktop/apps/desktop/src/surfaces/terminal/story.rs", "packages/desktop/features/terminal-surface/src/grid/mod.rs", "packages/desktop/features/terminal-surface/src/grid/shell.rs"]}, {"a": 78155, "b": 78156, "n": 20, "files": ["packages/cli-rs/crates/api-types/src/client.rs", "packages/cli-rs/crates/api-types/src/types.rs", "packages/cli-rs/crates/api/src/generated/methods.rs"]}, {"a": 78155, "b": 78153, "n": 10, "files": ["packages/cli-rs/crates/api-types/src/types.rs", "packages/cli-rs/crates/plugin/src/script/opencode-plugin.d.ts", "packages/client/src/effect/api/api.ts"]}]}, {"repo": "astral-sh/uv", "prs": 50, "pairs": 137, "opairs": 15, "pairPct": 10.9, "oprs": 19, "prPct": 38, "trunc": 0, "hotspot": "crates/uv-cache/src/lib.rs", "hotspotCount": 4, "examples": [{"a": 24196, "b": 24197, "n": 1, "files": [".github/automations-dispatch.json"]}, {"a": 23827, "b": 24198, "n": 1, "files": ["crates/uv-cache/src/lib.rs"]}, {"a": 23827, "b": 24106, "n": 1, "files": ["crates/uv-cache/src/lib.rs"]}]}, {"repo": "zed-industries/zed", "prs": 50, "pairs": 152, "opairs": 16, "pairPct": 10.5, "oprs": 15, "prPct": 30, "trunc": 1, "hotspot": "corgi.toml", "hotspotCount": 5, "examples": [{"a": 68581, "b": 68393, "n": 1, "files": ["crates/agent_ui/src/agent_panel.rs"]}, {"a": 68393, "b": 68588, "n": 1, "files": ["crates/agent/src/thread.rs"]}, {"a": 68393, "b": 68522, "n": 1, "files": ["corgi.toml"]}]}, {"repo": "langchain-ai/langgraph", "prs": 50, "pairs": 114, "opairs": 11, "pairPct": 9.6, "oprs": 14, "prPct": 28, "trunc": 0, "hotspot": "libs/langgraph/langgraph/pregel/_messages.py", "hotspotCount": 4, "examples": [{"a": 10137, "b": 10109, "n": 1, "files": ["libs/langgraph/langgraph/pregel/main.py"]}, {"a": 10109, "b": 10139, "n": 1, "files": ["libs/langgraph/langgraph/pregel/_loop.py"]}, {"a": 10109, "b": 10115, "n": 1, "files": ["libs/langgraph/tests/test_pregel_transcript.py"]}]}, {"repo": "vercel/next.js", "prs": 50, "pairs": 193, "opairs": 10, "pairPct": 5.2, "oprs": 14, "prPct": 28, "trunc": 0, "hotspot": ".github/workflows/build_and_test.yml", "hotspotCount": 3, "examples": [{"a": 98603, "b": 103542, "n": 6, "files": ["turbopack/crates/turbopack-ecmascript/src/lib.rs", "turbopack/crates/turbopack-ecmascript/src/module_fragments/part/module.rs", "turbopack/crates/turbopack-ecmascript/src/references/esm/base.rs"]}, {"a": 98603, "b": 103468, "n": 1, "files": ["turbopack/crates/turbopack-ecmascript/src/module_fragments/part/module.rs"]}, {"a": 103607, "b": 103605, "n": 1, "files": ["packages/next/src/server/image-optimizer.ts"]}]}, {"repo": "modelcontextprotocol/go-sdk", "prs": 50, "pairs": 86, "opairs": 11, "pairPct": 12.8, "oprs": 12, "prPct": 24, "trunc": 0, "hotspot": "mcp/server.go", "hotspotCount": 7, "examples": [{"a": 1613, "b": 1606, "n": 1, "files": ["mcp/streamable.go"]}, {"a": 1554, "b": 1238, "n": 3, "files": ["docs/client.md", "internal/docs/client.src.md", "mcp/client.go"]}, {"a": 1553, "b": 1558, "n": 1, "files": ["mcp/server.go"]}]}, {"repo": "pydantic/pydantic-ai", "prs": 50, "pairs": 330, "opairs": 6, "pairPct": 1.8, "oprs": 10, "prPct": 20, "trunc": 0, "hotspot": "tests/test_embeddings.py", "hotspotCount": 1, "examples": [{"a": 21068, "b": 21054, "n": 1, "files": ["tests/test_embeddings.py"]}, {"a": 20531, "b": 20223, "n": 1, "files": ["docs/models/openai.md"]}, {"a": 21071, "b": 21054, "n": 3, "files": ["pydantic_ai_slim/pydantic_ai/_instrumentation.py", "pydantic_ai_slim/pydantic_ai/capabilities/instrumentation.py", "tests/test_instrumentation_content_redaction.py"]}]}, {"repo": "Aider-AI/aider", "prs": 50, "pairs": 66, "opairs": 5, "pairPct": 7.6, "oprs": 9, "prPct": 18, "trunc": 0, "hotspot": "aider/args.py", "hotspotCount": 2, "examples": [{"a": 4674, "b": 4830, "n": 1, "files": ["aider/commands.py"]}, {"a": 4621, "b": 4620, "n": 1, "files": ["tests/basic/test_repomap.py"]}, {"a": 3789, "b": 3870, "n": 2, "files": ["aider/args.py", "aider/main.py"]}]}, {"repo": "google-gemini/gemini-cli", "prs": 50, "pairs": 120, "opairs": 5, "pairPct": 4.2, "oprs": 8, "prPct": 16, "trunc": 0, "hotspot": "packages/core/src/agents/local-executor.test.ts", "hotspotCount": 2, "examples": [{"a": 30917, "b": 30890, "n": 1, "files": ["packages/cli/src/gemini.tsx"]}, {"a": 30851, "b": 30597, "n": 2, "files": ["packages/core/src/agents/local-executor.test.ts", "packages/core/src/agents/local-executor.ts"]}, {"a": 30597, "b": 30736, "n": 2, "files": ["packages/core/src/agents/local-executor.test.ts", "packages/core/src/agents/local-executor.ts"]}]}, {"repo": "cli/cli", "prs": 50, "pairs": 85, "opairs": 6, "pairPct": 7.1, "oprs": 7, "prPct": 14, "trunc": 0, "hotspot": "internal/config/config.go", "hotspotCount": 4, "examples": [{"a": 15108, "b": 15360, "n": 1, "files": ["internal/config/config.go"]}, {"a": 15108, "b": 15335, "n": 1, "files": ["pkg/cmd/auth/login/login.go"]}, {"a": 15108, "b": 15310, "n": 3, "files": ["internal/config/config.go", "pkg/cmd/auth/refresh/refresh.go", "pkg/cmd/config/list/list_test.go"]}]}, {"repo": "continuedev/continue", "prs": 23, "pairs": 7, "opairs": 1, "pairPct": 14.3, "oprs": 2, "prPct": 8.7, "trunc": 1, "hotspot": "core/llm/llms/Ollama.ts", "hotspotCount": 1, "examples": [{"a": 4353, "b": 4593, "n": 1, "files": ["core/llm/llms/Ollama.ts"]}]}];
+let sortKey = "prPct", sortDir = -1, openRepo = null, q = "";
+const tbody = document.getElementById("tbody");
+const esc = s => String(s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;","\"":"&quot;","'":"&#39;"}[c]));
+
+function render() {
+  const filtered = ROWS.filter(r => !q || r.repo.toLowerCase().includes(q) || r.hotspot.toLowerCase().includes(q));
+  filtered.sort((a, b) => {
+    const av = a[sortKey], bv = b[sortKey];
+    if (typeof av === "number" && typeof bv === "number") return (av - bv) * sortDir;
+    return String(av).localeCompare(String(bv)) * sortDir;
+  });
+  let html = "";
+  for (const r of filtered) {
+    const hot = r.prPct >= 45 ? " hot" : "";
+    const trunc = r.trunc ? ` <span title="PRs hitting GitHub 100-file page cap" style="color:var(--muted)">(${r.trunc} capped)</span>` : "";
+    html += `<tr class="data-row" data-repo="${esc(r.repo)}">
+      <td><a href="https://github.com/${esc(r.repo)}" onclick="event.stopPropagation()">${esc(r.repo)}</a>${trunc}</td>
+      <td class="num">${r.prs}</td>
+      <td class="num">${r.pairs}</td>
+      <td class="num">${r.pairPct}% <span style="color:var(--muted)">(${r.opairs})</span></td>
+      <td class="num bar-cell"><strong>${r.prPct}%</strong> <span style="color:var(--muted)">(${r.oprs}/${r.prs})</span><div class="bar-bg"><div class="bar-fill${hot}" style="width:${Math.min(100, r.prPct)}%"></div></div></td>
+      <td class="mono">${esc(r.hotspot)} (${r.hotspotCount})</td>
+    </tr>`;
+    if (openRepo === r.repo) {
+      const exHtml = r.examples.length
+        ? `<ul class="ex-list">` + r.examples.map(e => `<li><a href="https://github.com/${esc(r.repo)}/pull/${e.a}">#${e.a}</a> &harr; <a href="https://github.com/${esc(r.repo)}/pull/${e.b}">#${e.b}</a>: <strong>${e.n}</strong> shared file${e.n===1?"":"s"} (<span class="mono">${e.files.map(esc).join(", ")}</span>)</li>`).join("") + `</ul>`
+        : `<div>No sample pairs recorded.</div>`;
+      html += `<tr class="detail"><td colspan="6"><strong>Sample overlapping concurrent PRs in ${esc(r.repo)}:</strong>${exHtml}</td></tr>`;
+    }
+  }
+  tbody.innerHTML = html;
+}
+
+document.querySelectorAll("th[data-k]").forEach(th => {
+  th.addEventListener("click", () => {
+    const k = th.dataset.k;
+    if (sortKey === k) sortDir *= -1;
+    else { sortKey = k; sortDir = (k === "repo" || k === "hotspot") ? 1 : -1; }
+    render();
+  });
+});
+document.getElementById("filter").addEventListener("input", e => { q = e.target.value.trim().toLowerCase(); render(); });
+tbody.addEventListener("click", e => {
+  const tr = e.target.closest("tr.data-row");
+  if (!tr) return;
+  const repo = tr.dataset.repo;
+  openRepo = openRepo === repo ? null : repo;
+  render();
+});
+render();
+</script>
+</body>
+</html>
