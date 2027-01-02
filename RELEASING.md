@@ -12,6 +12,8 @@ The tag must point at a commit that contains `.github/workflows/release.yml`. Gi
    - `extensions/editor/package.json` (`version`)
    - `plugins/kith/.claude-plugin/plugin.json` (`version`)
    - `.claude-plugin/marketplace.json` (`plugins[0].version`)
+   - `gemini-extension.json` (`version`)
+   - `.cursor-plugin/plugin.json` (`version`)
    - `packaging/homebrew/kith.rb` (`version`)
    - `server.json` (`version` and `packages[0].version`)
    - A new `## X.Y.Z (YYYY-MM-DD)` section at the top of `CHANGELOG.md`

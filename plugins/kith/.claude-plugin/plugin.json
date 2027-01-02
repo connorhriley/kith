@@ -1,7 +1,7 @@
 {
   "name": "kith",
   "version": "0.6.0",
-  "description": "Local coordination and Kith Fleet cockpit for parallel coding agents: ~7 ms file claims, worktrees, command/port locks, and checked merges.",
+  "description": "See every coding agent in one place and keep them off each other's files, branches and commits.",
   "author": {
     "name": "connorhriley",
     "url": "https://github.com/connorhriley/kith"
