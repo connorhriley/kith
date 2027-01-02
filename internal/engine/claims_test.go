@@ -177,6 +177,43 @@ func TestExclusiveMutexWaitsWithinASession(t *testing.T) {
 	}
 }
 
+func TestMutexMaxHoldRefusesRenewalAndFlagsListing(t *testing.T) {
+	e, dir := huntEngine(t)
+	req := ResourceRequest{
+		RepoDir:        dir,
+		SessionID:      "holder",
+		Action:         "acquire_mutex",
+		Name:           "tests",
+		Exclusive:      true,
+		TTLSeconds:     30,
+		MaxHoldSeconds: 10,
+	}
+	a, err := e.HandleResource(req)
+	if err != nil || !a.Acquired {
+		t.Fatalf("initial acquire failed: %+v %v", a, err)
+	}
+
+	// Simulate lease held past its 10s max hold while TTL is still live.
+	e.mu.Lock()
+	for _, m := range e.mutexes {
+		if m.Name == "tests" {
+			m.AcquiredAt -= 11_000
+		}
+	}
+	e.mu.Unlock()
+
+	list, err := e.HandleResource(ResourceRequest{RepoDir: dir, Action: "list"})
+	if err != nil || len(list.Mutexes) != 1 || !list.Mutexes[0].MaxHoldExceeded || list.Mutexes[0].MaxHoldSeconds != 10 {
+		t.Fatalf("expected maxHoldExceeded in listing, got %+v %v", list, err)
+	}
+
+	req.Token = a.Token
+	renew, err := e.HandleResource(req)
+	if err != nil || renew.Acquired || renew.Error == "" {
+		t.Fatalf("expected renewal refusal past max hold, got %+v %v", renew, err)
+	}
+}
+
 func TestClaimOutsideRepositoryIsAnError(t *testing.T) {
 	e, dir := huntEngine(t)
 	if _, err := e.HandleClaim(ClaimRequest{RepoDir: dir, SessionID: "one", Client: "cli", PID: os.Getpid(), Patterns: []string{filepath.Join(t.TempDir(), "x.go")}}); err == nil {

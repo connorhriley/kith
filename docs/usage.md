@@ -198,6 +198,8 @@ kith handoff list
 
 # Serialized FIFO command mutex (prevents colliding npm install / migrations / builds)
 kith mutex npm-install -- npm install
+# After 5 minutes, let the next agent in when the lease runs out (the command keeps running)
+kith mutex --max-hold 300 test-suite -- npm test
 
 # Run any headless CLI agent inside a managed Kith session (honors --worktree even in main mode)
 kith run --worktree --title "Fix webhook retries" -- codex exec "Fix webhook retries"

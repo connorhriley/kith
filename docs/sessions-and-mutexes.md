@@ -32,6 +32,14 @@ How it works:
 3. If the lease is ever lost (for example, force-cleared or daemon restart), cancels the child command immediately instead of running unprotected.
 4. Waits for the renewal goroutine to exit before releasing the mutex on completion so renew and release never race.
 
+A command that hangs holds its mutex for as long as it runs. To put a limit on that, use `--max-hold`:
+
+```sh
+kith mutex --max-hold 300 test-suite -- npm test
+```
+
+After 300 seconds Kith stops renewing the lease, prints a warning and shows the holder in `kith status`. The next agent gets the mutex when the lease runs out, up to `--ttl` seconds later (60 by default). Kith doesn't stop the command, so the two can overlap. Set the limit well above how long the command normally takes.
+
 ## Localhost port leases (`kith_resource`)
 
 Agents starting dev servers can request collision-free localhost TCP ports via MCP `kith_resource`:

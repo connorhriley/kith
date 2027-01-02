@@ -48,12 +48,22 @@ type UpdateEvent struct {
 
 // MutexLease represents an in-memory exclusive command/resource lease.
 type MutexLease struct {
-	Name           string `json:"name"`
-	RepoCommonDir  string `json:"repoCommonDir"`
-	OwnerSessionID string `json:"ownerSessionId"`
-	Token          string `json:"token"`
-	AcquiredAt     int64  `json:"acquiredAt"`
-	ExpiresAt      int64  `json:"expiresAt"`
+	Name            string `json:"name"`
+	RepoCommonDir   string `json:"repoCommonDir"`
+	OwnerSessionID  string `json:"ownerSessionId"`
+	Token           string `json:"token"`
+	AcquiredAt      int64  `json:"acquiredAt"`
+	ExpiresAt       int64  `json:"expiresAt"`
+	MaxHoldSeconds  int    `json:"maxHoldSeconds,omitempty"`
+	MaxHoldExceeded bool   `json:"maxHoldExceeded,omitempty"`
+}
+
+func mutexSnapshot(m *MutexLease, now int64) MutexLease {
+	snap := *m
+	if snap.MaxHoldSeconds > 0 && now >= snap.AcquiredAt+int64(snap.MaxHoldSeconds)*1000 {
+		snap.MaxHoldExceeded = true
+	}
+	return snap
 }
 
 // PortLease represents a reserved localhost TCP port.
@@ -1651,14 +1661,15 @@ func (e *Engine) HandleCommit(req CommitRequest) gitops.CommitResult {
 
 // ResourceRequest manages lightweight in-memory mutexes and port leases (`kith_resource`).
 type ResourceRequest struct {
-	RepoDir    string `json:"repoDir"`
-	SessionID  string `json:"sessionId,omitempty"`
-	Action     string `json:"action"` // acquire_mutex, release_mutex, acquire_port, release_port, list
-	Name       string `json:"name,omitempty"`
-	Token      string `json:"token,omitempty"`
-	Exclusive  bool   `json:"exclusive,omitempty"` // wait even for a mutex held by the same session
-	BasePort   int    `json:"basePort,omitempty"`
-	TTLSeconds int    `json:"ttlSeconds,omitempty"`
+	RepoDir        string `json:"repoDir"`
+	SessionID      string `json:"sessionId,omitempty"`
+	Action         string `json:"action"` // acquire_mutex, release_mutex, acquire_port, release_port, list
+	Name           string `json:"name,omitempty"`
+	Token          string `json:"token,omitempty"`
+	Exclusive      bool   `json:"exclusive,omitempty"` // wait even for a mutex held by the same session
+	BasePort       int    `json:"basePort,omitempty"`
+	TTLSeconds     int    `json:"ttlSeconds,omitempty"`
+	MaxHoldSeconds int    `json:"maxHoldSeconds,omitempty"`
 }
 
 // ResourceResponse returns mutex/port allocation state.
@@ -1700,10 +1711,22 @@ func (e *Engine) HandleResource(req ResourceRequest) (ResourceResponse, error) {
 			if !mine {
 				return ResourceResponse{OK: true, Acquired: false, Holder: cur.OwnerSessionID}, nil
 			}
+			if cur.MaxHoldSeconds > 0 && now >= cur.AcquiredAt+int64(cur.MaxHoldSeconds)*1000 {
+				cur.MaxHoldExceeded = true
+				return ResourceResponse{
+					OK:     true,
+					Holder: cur.OwnerSessionID,
+					Error:  fmt.Sprintf("mutex %q exceeded max hold limit (%ds); renewal refused", name, cur.MaxHoldSeconds),
+				}, nil
+			}
 			cur.ExpiresAt = now + ttl.Milliseconds()
 			return ResourceResponse{OK: true, Acquired: true, Token: cur.Token}, nil
 		}
 		tok := shortID("mtx")
+		maxHold := req.MaxHoldSeconds
+		if maxHold < 0 {
+			maxHold = 0
+		}
 		e.mutexes[key] = &MutexLease{
 			Name:           name,
 			RepoCommonDir:  layout.CommonGitDir,
@@ -1711,6 +1734,7 @@ func (e *Engine) HandleResource(req ResourceRequest) (ResourceResponse, error) {
 			Token:          tok,
 			AcquiredAt:     now,
 			ExpiresAt:      now + ttl.Milliseconds(),
+			MaxHoldSeconds: maxHold,
 		}
 		return ResourceResponse{OK: true, Acquired: true, Token: tok}, nil
 
@@ -1782,7 +1806,7 @@ func (e *Engine) HandleResource(req ResourceRequest) (ResourceResponse, error) {
 		var mutexes []MutexLease
 		for _, m := range e.mutexes {
 			if m.RepoCommonDir == layout.CommonGitDir && m.ExpiresAt > now {
-				mutexes = append(mutexes, *m)
+				mutexes = append(mutexes, mutexSnapshot(m, now))
 			}
 		}
 		var ports []PortLease
@@ -2057,7 +2081,7 @@ func (e *Engine) repoStatusMemoryLocked(layout *repo.Layout, now int64) RepoStat
 	var mutexes []MutexLease
 	for _, m := range e.mutexes {
 		if m.RepoCommonDir == layout.CommonGitDir && m.ExpiresAt > now {
-			mutexes = append(mutexes, *m)
+			mutexes = append(mutexes, mutexSnapshot(m, now))
 		}
 	}
 	var ports []PortLease

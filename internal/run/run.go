@@ -5,9 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"os/signal"
+	"sync"
 	"syscall"
 	"time"
 
@@ -19,27 +21,30 @@ import (
 
 // MutexOptions configures `kith mutex <name> -- <cmd...>`.
 type MutexOptions struct {
-	RepoDir     string
-	SessionID   string
-	MutexName   string
-	Command     []string
-	WaitTimeout time.Duration
-	LeaseTTL    time.Duration
-	SocketPath  string
-	Stdin       io.Reader
-	Stdout      io.Writer
-	Stderr      io.Writer
+	RepoDir       string
+	SessionID     string
+	MutexName     string
+	Command       []string
+	WaitTimeout   time.Duration
+	LeaseTTL      time.Duration
+	MaxHold       time.Duration
+	SocketPath    string
+	Stdin         io.Reader
+	Stdout        io.Writer
+	Stderr        io.Writer
+	renewInterval time.Duration
 }
 
 // RunMutex acquires a renewable daemon mutex lease, executes the command in an isolated
 // process group with automatic lease renewal, and tears down the group cleanly on signal.
 func RunMutex(opts MutexOptions) int {
+	stderr := &lockedWriter{w: stderrOrDefault(opts.Stderr)}
 	if len(opts.Command) == 0 {
-		fmt.Fprintln(stderrOrDefault(opts.Stderr), "kith mutex: command is required after --")
+		fmt.Fprintln(stderr, "kith mutex: command is required after --")
 		return 2
 	}
 	if opts.MutexName == "" {
-		fmt.Fprintln(stderrOrDefault(opts.Stderr), "kith mutex: mutex name is required")
+		fmt.Fprintln(stderr, "kith mutex: mutex name is required")
 		return 2
 	}
 	ttl := opts.LeaseTTL
@@ -62,19 +67,24 @@ func RunMutex(opts MutexOptions) int {
 	// Wait for exclusive mutex lease.
 	deadline := time.Now().Add(waitTimeout)
 	announcedWait := false
+	maxHoldSec := 0
+	if opts.MaxHold > 0 {
+		maxHoldSec = int(math.Ceil(opts.MaxHold.Seconds()))
+	}
 	var token string
 	for {
 		var res engine.ResourceResponse
 		err := dc.Call("resource", engine.ResourceRequest{
-			RepoDir:    opts.RepoDir,
-			SessionID:  sessID,
-			Action:     "acquire_mutex",
-			Name:       opts.MutexName,
-			Exclusive:  true,
-			TTLSeconds: int(ttl.Seconds()),
+			RepoDir:        opts.RepoDir,
+			SessionID:      sessID,
+			Action:         "acquire_mutex",
+			Name:           opts.MutexName,
+			Exclusive:      true,
+			TTLSeconds:     int(ttl.Seconds()),
+			MaxHoldSeconds: maxHoldSec,
 		}, &res)
 		if err != nil {
-			fmt.Fprintf(stderrOrDefault(opts.Stderr), "kith mutex: daemon error: %v\n", err)
+			fmt.Fprintf(stderr, "kith mutex: daemon error: %v\n", err)
 			return 1
 		}
 		if res.OK && res.Acquired {
@@ -82,12 +92,12 @@ func RunMutex(opts MutexOptions) int {
 			break
 		}
 		if time.Now().After(deadline) {
-			fmt.Fprintf(stderrOrDefault(opts.Stderr), "kith mutex: timed out waiting for %q (held by %s)\n", opts.MutexName, res.Holder)
+			fmt.Fprintf(stderr, "kith mutex: timed out waiting for %q (held by %s)\n", opts.MutexName, res.Holder)
 			return 1
 		}
 		if !announcedWait {
 			announcedWait = true
-			fmt.Fprintf(stderrOrDefault(opts.Stderr), "[kith] waiting for mutex %q (held by %s)...\n", opts.MutexName, res.Holder)
+			fmt.Fprintf(stderr, "[kith] waiting for mutex %q (held by %s)...\n", opts.MutexName, res.Holder)
 		}
 		select {
 		case <-ctx.Done():
@@ -106,12 +116,25 @@ func RunMutex(opts MutexOptions) int {
 	renewExited := make(chan struct{})
 	go func() {
 		defer close(renewExited)
-		interval := max(ttl/3, 2*time.Second)
+		interval := opts.renewInterval
+		if interval <= 0 {
+			interval = max(ttl/3, 2*time.Second)
+		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
+		var maxHoldTimer *time.Timer
+		var maxHoldC <-chan time.Time
+		if opts.MaxHold > 0 {
+			maxHoldTimer = time.NewTimer(opts.MaxHold)
+			defer maxHoldTimer.Stop()
+			maxHoldC = maxHoldTimer.C
+		}
 		for {
 			select {
 			case <-renewStop:
+				return
+			case <-maxHoldC:
+				fmt.Fprintf(stderr, "kith mutex: max hold limit (%s) reached for %q; stopping lease renewal (lease expires after %s TTL)\n", opts.MaxHold, opts.MutexName, ttl)
 				return
 			case <-ticker.C:
 				var res engine.ResourceResponse
@@ -125,7 +148,11 @@ func RunMutex(opts MutexOptions) int {
 					TTLSeconds: int(ttl.Seconds()),
 				}, &res)
 				if err == nil && res.OK && !res.Acquired {
-					fmt.Fprintf(stderrOrDefault(opts.Stderr), "kith mutex: lost lease on %q (now held by %s); stopping command\n", opts.MutexName, res.Holder)
+					if res.Error != "" {
+						fmt.Fprintf(stderr, "kith mutex: %s; stopping lease renewal\n", res.Error)
+						return
+					}
+					fmt.Fprintf(stderr, "kith mutex: lost lease on %q (now held by %s); stopping command\n", opts.MutexName, res.Holder)
 					cancelCmd()
 					return
 				}
@@ -146,7 +173,13 @@ func RunMutex(opts MutexOptions) int {
 		}, &ignored)
 	}()
 
-	return execSupervised(cmdCtx, opts.RepoDir, opts.Command, os.Environ(), opts.Stdin, opts.Stdout, opts.Stderr)
+	// Give the command a real file as it is. Through a wrapper it would get a pipe, so it would lose
+	// the terminal, and a background process holding the pipe open would keep the mutex held.
+	childStderr := io.Writer(stderr)
+	if f, ok := stderr.w.(*os.File); ok {
+		childStderr = f
+	}
+	return execSupervised(cmdCtx, opts.RepoDir, opts.Command, os.Environ(), opts.Stdin, opts.Stdout, childStderr)
 }
 
 // WrapOptions configures `kith run [--worktree] -- <cmd...>`.
@@ -279,4 +312,15 @@ func stderrOrDefault(w io.Writer) io.Writer {
 		return w
 	}
 	return os.Stderr
+}
+
+type lockedWriter struct {
+	mu sync.Mutex
+	w  io.Writer
+}
+
+func (l *lockedWriter) Write(p []byte) (int, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.w.Write(p)
 }
