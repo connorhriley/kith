@@ -1,182 +1,157 @@
-<p align="center">
+<h1 align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/readme-header-dark.png">
-    <source media="(prefers-color-scheme: light)" srcset="assets/brand/readme-header-light.png">
-    <img src="assets/brand/readme-header-dark.png" alt="Kith: Run parallel coding agents on the same codebase without collisions." width="82%">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/brand/lockup-dark.png">
+    <img src="assets/brand/lockup.png" alt="Kith" width="190">
   </picture>
+</h1>
+
+<p align="center"><strong>See every coding agent on your machine, answer the one that's waiting,<br>and keep them all off each other's files.</strong></p>
+
+<p align="center">
+  <a href="https://github.com/connorhriley/kith/releases"><img src="https://img.shields.io/github/v/release/connorhriley/kith?color=178a4a" alt="Latest release"></a>
+  <a href="https://www.npmjs.com/package/kith-coord"><img src="https://img.shields.io/npm/v/kith-coord?color=178a4a" alt="npm version"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-178a4a" alt="MIT licence"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/connorhriley/kith/releases"><img src="https://img.shields.io/github/v/release/connorhriley/kith" alt="GitHub release"></a>
-  <a href="https://www.npmjs.com/package/kith-coord"><img src="https://img.shields.io/npm/v/kith-coord" alt="npm version"></a>
-  <a href="https://github.com/connorhriley/kith/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/connorhriley/kith/ci.yml?label=CI" alt="CI"></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-22C55E" alt="MIT licence"></a>
-  <a href="https://registry.modelcontextprotocol.io/v0.1/servers/io.github.connorhriley%2Fkith/versions/latest"><img src="https://img.shields.io/badge/MCP%20Registry-io.github.connorhriley%2Fkith-6b4fbb" alt="MCP Registry"></a>
-  <a href="https://glama.ai/mcp/servers/connorhriley/kith"><img src="https://glama.ai/mcp/servers/connorhriley/kith/badges/score.svg" alt="Glama score"></a>
+  <a href="https://connorhriley.github.io/kith/">Website</a> · <a href="#install">Install</a> · <a href="#what-works-with-each-agent">Your agents</a> · <a href="docs/usage.md">Guide</a> · <a href="https://github.com/connorhriley/kith/discussions">Discussions</a>
 </p>
 
-<p align="center">
-  <a href="#try-it-in-10-seconds">Try it (read-only)</a> · <a href="#kith-fleet">Kith Fleet</a> · <a href="#install">Install</a> · <a href="#why-not-just-git-worktrees">Why not just worktrees?</a> · <a href="#commands">Commands</a> · <a href="docs/architecture.md">Architecture</a>
-</p>
+<img src="assets/brand/fleet-window.png" alt="The Kith Fleet window: a Codex session asks to run a command, next to the changes it made and a list of every other agent." width="100%">
 
-**Run Claude Code, Cursor, Codex, Antigravity, and Gemini in parallel on the same codebase. Keep your own terminal, your own editor, and zero collisions.**
-
-**Kith Fleet** shows every agent on your machine, grouped by repository, in the terminal (`kith fleet`) or a Mac window (`Cmd+Shift+K`). See which one is asking you something, read what it changed, answer it, or open its window. Run new tasks in their own worktrees and land them when they pass.
-
-<p align="center">
-  <img src="assets/brand/fleet-window.png" alt="The Kith Fleet window: a Codex session asks to run a command, next to the diff it made and a list of every other agent." width="100%">
-</p>
+You have six agents open, and one of them has been waiting on a yes for the last ten minutes. Kith shows you which one, what it changed and what it's asking. It works with Claude Code, Codex, Cursor, Gemini CLI and others, in the terminal and editor you already use.
 
 ## Try it in 10 seconds
 
-Zero config changes. See every running coding agent on your machine or audit recent file collisions:
+This lists the agents running on your machine now. It downloads Kith the first time, and doesn't add hooks or change any settings.
 
 ```sh
-npx -y kith-coord fleet      # every running agent, live
-npx -y kith-coord audit      # read-only collision & hotspot scan for this repo
+npx -y kith-coord fleet
 ```
 
 ## Kith Fleet
 
-<p align="center">
-  <img src="assets/brand/fleet-landing.png" alt="A finished task in Kith Fleet, with a warning that it will conflict with another agent's work, the file where that happens, and a comment on one line of its diff." width="100%">
-</p>
+Start your agents the way you always do and they turn up in Fleet, grouped by repository. Open it with `kith fleet` in a terminal, including over SSH, or press `Cmd+Shift+K` on a Mac.
 
-You have six agents open, and one of them has been waiting on a yes for the last ten minutes. Fleet tells you which, shows you what it changed, and lets you answer without hunting for the tab.
+- **Answer from one place.** Claude Code's questions, plans and permission prompts take one click or key, and so do Codex's permission prompts. On a Mac, Kith tells you when someone is waiting.
+- **Hand off a task.** Say what needs doing, which folders it may touch and the test it has to pass. It runs in its own worktree while you carry on, and if another task is using those folders, it waits its turn.
+- **See a conflict before you merge it.** Kith tries the merges in the background and tells you when two agents are heading for the same lines. If your branch has moved on, it can send the agent back to sort it out.
+- **Review it like a colleague's work.** In the Mac window, click a line to comment on it, and your comments go to the agent together. Then land it on your branch or open a pull request.
 
-- **It finds them for you:** Start `claude`, `codex`, `gemini`, `opencode` or `aider` the way you always do and it turns up in the list. With the hooks installed, Fleet also knows the moment one of them needs you.
-- **Answer from one place:** When Claude Code asks a question, wants a plan approved or needs permission, one click or key settles it. Send it a message mid-task and it reads it at its next step, or wakes up if it was idle. Codex permission prompts, like the one pictured above, work too once you [approve Kith's hooks in Codex](docs/integrations.md#approving-the-codex-hooks). `Kith.app` notifies you when an agent is waiting. For other agents, Fleet copies your reply and opens the right `tmux` pane, terminal tab, editor or app.
-- **Hand off the rest:** Describe a task, pick the folders it may touch and the test it has to pass, and carry on with your own work. Kith knows who is already in those folders, so it starts the task now or tells you what it is waiting for. Each one gets its own worktree, and nothing lands until you say so. From a terminal: `kith dispatch "<task>" --scope "src/auth/**" --verify "go test ./..."`.
-- **See a conflict before it happens:** Kith tries the merges in the background, across every worktree an agent is working in, and tells you when two of them are heading for the same lines or when `main` has moved under one. For a finished task, one click merges the latest in and has the agent settle the conflict.
-- **Review like you would a person:** In the Mac window, click a line number to comment on it, and your comments go to the agent together. When it's right, land it on your branch or open a pull request and watch its checks from Fleet.
-- **Terminal or Mac window:** `kith fleet` works over SSH and on Linux. On a Mac, `Cmd+Shift+K` opens the window from anywhere. Fleet is a separate binary, so Kith stays small if you never use it.
+<img src="assets/brand/fleet-landing.png" alt="A finished task in Kith Fleet, with a warning that it will conflict with another agent's work, the file where that happens, and a comment on one line of its diff." width="100%">
+
+You can start a task from the command line too. Nothing lands until you say so:
+
+```sh
+kith dispatch "Add webhook retry backoff" \
+  --scope "src/webhooks/**" \
+  --verify "go test ./..."
+```
+
+## Keeping agents off each other's files
+
+When one agent edits a file, Kith marks it as taken. If a second one tries to change it, the edit is stopped before it's written, and the agent is told why:
+
+```text
+[KITH LOCK GUARD] Write to "src/token.ts" conflicts with claude-f4a432e4 (claude, branch main)
+(Auto-locked on Edit) (claim: src/token.ts). Edit an uncontested file, inspect peers with
+`kith brief`, or clear a stale session with `kith session clear claude-f4a432e4`.
+```
+
+The check takes about 7 ms. You can switch from blocking to warnings, or pause it, from the Mac menu bar.
+
+### Why not just Git worktrees?
+
+Worktrees give each agent its own folder, and Kith can create and manage them for you. They don't help with the rest:
+
+| What goes wrong | With worktrees alone | With Kith |
+| --- | --- | --- |
+| Two agents change the same lines | You find out when you merge | You're told while they're still working |
+| An agent runs `git add .` in a shared checkout | Everyone's work is staged together | It's blocked, and `kith commit` takes only that agent's files |
+| A new worktree has no `.env` | You copy it by hand | `kith worktree create` copies it |
+| Two agents run `npm install` or want port 3000 | They collide | `kith mutex` queues commands, and agents can ask for a free port |
+| A branch breaks the tests | You find out after merging | `kith integrate --verify "npm test"` merges only if they pass |
 
 ## Install
 
-Requires Git 2.38+ on macOS, Linux, or WSL.
+For macOS, Linux and WSL, with Git 2.38 or newer.
 
 ```sh
-# Homebrew (macOS / Linux)
 brew install connorhriley/tap/kith
+```
 
-# Or curl (macOS / Linux, SHA-256 verified)
+Or use the install script, which checks each download against its SHA-256:
+
+```sh
 curl -fsSL https://raw.githubusercontent.com/connorhriley/kith/main/install.sh | bash
 ```
 
-Wire up your installed agents, hooks, and macOS menu bar (preview first with `--dry-run`, remove cleanly anytime with `kith uninstall`):
+Then connect your agents:
 
 ```sh
-kith install --dry-run   # preview every config change first
-kith install             # connect detected clients + hooks + menu bar
-kith doctor              # verify setup
+kith install --dry-run   # see every change first
+kith install             # connect your agents and start Kith
+kith doctor              # check it worked
 ```
 
-`kith install` adds Kith's 6-tool MCP server to detected clients (Claude Code, Claude Desktop, Cursor, Antigravity, Codex), installs hooks for Claude Code, Codex, Cursor and Antigravity (Codex asks you to review them first), starts the local background daemon, and registers the macOS menu bar app (`Kith.app`).
+If you use Codex, [approve Kith's hooks there](docs/integrations.md#approving-the-codex-hooks) too. `kith uninstall` takes it all out again.
 
-Other installs:
+<details>
+<summary><strong>Claude Code plugin, VS Code and Cursor</strong></summary>
 
-- **Claude Code plugin:**
-  ```text
-  /plugin marketplace add connorhriley/kith
-  /plugin install kith@kith
-  ```
-- **VS Code and Cursor (`kith-coord.kith`):**
-  Install from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=kith-coord.kith), [Open VSX](https://open-vsx.org/extension/kith-coord/kith), or [Releases](https://github.com/connorhriley/kith/releases). The marketplaces can be a few versions behind. `kith-editor.vsix` on Releases always matches the release: download it and run `code --install-extension kith-editor.vsix` (or `cursor`). See [extensions/editor](extensions/editor/README.md).
+<br>
 
-## What Kith gives you
+**Claude Code plugin**, if you'd rather not install anything else:
 
-<p align="center">
-  <img src="assets/brand/kith-demo.gif" alt="Kith live walkthrough: macOS menu bar, VS Code and Cursor Explorer lock badges, pre-edit block, and scoped commit" width="100%">
-</p>
+```text
+/plugin marketplace add connorhriley/kith
+/plugin install kith@kith
+```
 
-| When parallel agents... | Kith handles it automatically |
-| --- | --- |
-| Edit the same file at once | Blocks the second edit in ~7 ms with the holder's task context and a pivot hint. Switch between `Block`, `Warn`, and `Paused` from the menu bar (or `KITH_HOOKS=off` for one shell). |
-| Run `git add .` or `git commit` together | Blocks destructive whole-repo Git commands during active peer sessions and commits only one agent's files with `kith commit`. |
-| Work against stale `HEAD` after a peer commits | Sends a one-time hook notice naming the overlapping files so the agent re-reads before writing. |
-| Fight over `npm install`, migrations, or port `3000` | Queues exclusive commands FIFO with `kith mutex` and leases free localhost ports via `kith_resource`. |
-| Spin up isolated worktrees | Creates worktrees with root `.env*` files copied safely and merges them only after your `--verify` test command passes. |
-| Hand off to the next session | Stores short repo-scoped handoff notes surfaced automatically by `kith brief` and the menu bar. |
-
-## Why not just Git worktrees?
-
-Worktrees separate directories while agents type, so two sessions won't clobber bytes on disk. They still leave the painful gaps you hit ten times a day:
-
-| Problem | Plain `git worktree` | Kith (main or worktrees mode) |
-| --- | --- | --- |
-| Two agents rewrite the same file | Discovered at merge time as a conflict | Blocked in ~7 ms before the duplicate work happens |
-| Knowing who is working on what | `git worktree list` + tab hunting | macOS menu bar, Explorer badges (`C1`, `X1`, `!`), `kith top` |
-| Missing `.env` in fresh worktrees | Copied by hand every time | Copied safely on `kith worktree create` |
-| Committing cleanly on a shared branch | Manual partial staging | Scoped `kith commit` per session |
-| Merging untested agent branches | Manual checkout + test + merge | `kith integrate --verify "<cmd>"` tests in staging before moving `main` |
-| Shared dev ports & package installs | Collide across worktrees | Queued with `kith mutex` and `kith_resource` |
-
-Use **shared `main` mode** for fast edits in one checkout, or switch any repo to **isolated `worktrees` mode** with `kith mode worktrees`:
+**VS Code and Cursor:** the extension marks files an agent has taken and lists your agents in a sidebar. Get it from the [VS Code Marketplace](https://marketplace.visualstudio.com/items?itemName=kith-coord.kith) or [Open VSX](https://open-vsx.org/extension/kith-coord/kith), which Cursor uses. Open VSX can be a version or two behind. For the latest, download `kith-editor.vsix` from [Releases](https://github.com/connorhriley/kith/releases/latest) and run:
 
 ```sh
-# Shared checkout: commit only your session's files while a peer edits elsewhere
-kith commit -m "Add token rotation" src/auth/token.ts
-
-# Isolated worktree: hydrates .env* and .worktreeinclude caches via reflinks,
-# runs trusted .kith.toml setup hooks, then squash-merges and cleans up if tests pass
-kith worktree create auth
-kith integrate kith/auth --squash --cleanup --verify "go test ./..."
-
-# Or dispatch parallel scoped agent runs directly through Kith Fleet
-kith dispatch "Add webhook retry backoff" --scope "src/webhooks/**" --verify "go test ./..."
-kith fleet
+cursor --install-extension kith-editor.vsix
 ```
 
-## Mac menu bar and editor
+</details>
 
-- **macOS app (`Kith.app`):** A native Swift menu bar app with live sessions, locked files, worktrees, enforcement mode (`Block` / `Warn` / `Paused`) and conflict notifications. `Cmd+Shift+K` opens the Fleet window.
-- **VS Code and Cursor (`kith-coord.kith`):** Adds Explorer ownership badges (`C1`, `X1`, `U1`, `!` for conflicts) and an accessible Fleet sidebar to inspect active sessions, jump to locked files, run Audit/Doctor/GC, or release a stuck session.
+## What works with each agent
 
-## Commands
+| | Shows in Fleet | Clashing edits | When it asks you something | Takes tasks |
+| --- | --- | --- | --- | --- |
+| **Claude Code** | Yes | Stopped | Answer in Fleet | Yes |
+| **Codex** | Yes | Stopped, once you approve the hooks | Answer permission prompts in Fleet, once you approve the hooks | Yes |
+| **Cursor** | Yes | Stopped | Fleet opens the project | No |
+| **Antigravity** | Yes | Stopped | Fleet opens the app | No |
+| **Gemini CLI** | Yes | Not stopped automatically | Fleet opens its terminal | Yes |
+| **OpenCode, Aider** | Yes | Not stopped automatically | Fleet opens its terminal | No |
+
+For agents that aren't stopped automatically, `kith run --worktree -- <command>` gives each one its own worktree. Any MCP client can also coordinate through Kith's six tools. The Fleet window and notifications are Mac only; on Linux and WSL, Fleet runs in the terminal and opens `tmux` panes. [More about each agent](docs/integrations.md).
+
+## Everyday commands
 
 ```sh
-kith fleet [dir]                         # Every agent, live: reply, open, read the diff, land
-kith dispatch "<prompt>" [flags]         # Queue scope-aware isolated worktree agent run
-kith fleet land|logs|diff|jump <id>      # Review, jump, or squash-land a Fleet run
-kith module list|install|remove          # Manage sidecar Kith modules (e.g. fleet)
-kith / kith status / kith top            # Live active sessions, locks, and terminal watch view
-kith brief / kith audit / kith events    # Session brief, collision/churn audit, and event log
-kith commit -m "<msg>" [files...]        # Scoped commit for one session's files
-kith mode [main|worktrees]               # Choose shared checkout or isolated worktrees
-kith worktree list|create|remove|trust   # Worktrees, .worktreeinclude hydration, trusted hooks
-kith integrate <branch> [--squash|--rebase|--cleanup|--dry-run|--verify cmd]
-kith mutex <name> -- <cmd>               # Serialized FIFO command lock
-kith run [--worktree] -- <cmd>           # Run any CLI agent inside a managed session
-kith install / uninstall / doctor / gc   # Setup, full teardown, diagnostics, and cleanup
+kith fleet                        # every agent, live
+kith status                       # who is working in this repo, and on what
+kith commit -m "..." <files>      # commit only your own files
+kith worktree create <name>       # a new worktree, with your .env files
+kith integrate <branch>           # merge a worktree's branch back
+kith audit                        # where agents have been colliding
 ```
 
-## Scope and architecture
+Everything else is in the [guide](docs/usage.md).
 
-- **Local only & tiny:** Single static Go binary (~12 MB) + one background daemon (`kithd`, ~5-30 MB RAM). State lives outside your repos at `~/.local/share/kith/state.db` so iCloud/Dropbox/Google Drive never corrupt SQLite WAL files.
-- **Private:** Local Unix socket only (`kithd.sock`) with state in `~/.local/share/kith/state.db`. Zero telemetry, no account, and no repo or model data leaves your machine. The only outbound HTTP in `kith` is `kith module install` fetching SHA-256-verified release binaries from GitHub (skipped when given a local path). If you open a pull request from Fleet, it pushes that branch with your own `git` and `gh`, and your agents talk to their own providers as they always do.
-- **Cooperating clients:** Hooks protect Claude Code, Cursor and Antigravity automatically, and Codex once you approve them there; Gemini and other MCP clients coordinate through 6 compact MCP tools (`kith_brief`, `kith_work`, `kith_claim`, `kith_handoff`, `kith_finish`, `kith_resource`). For OS-level process sandboxing alongside Kith, see [claude-bulkhead](https://github.com/dooly6276/claude-bulkhead) ([using with Kith](https://github.com/dooly6276/claude-bulkhead/blob/main/docs/using-with-kith.md)).
-- **Modular by design:** `kith-fleet` runs as an isolated sidecar module over `kithd.sock` with its own SQLite database (`~/.local/share/kith/modules/fleet.db`), leaving Kith Core lean and standalone. See [docs/roadmap.md](docs/roadmap.md).
+## Privacy and limits
 
-## Building from source
+- **It runs on your machine.** Local Unix socket only (`kithd.sock`) with state in `~/.local/share/kith/state.db`. Zero telemetry, no account, and no repo or model data leaves your machine. The only outbound HTTP in `kith` is `kith module install` fetching SHA-256-verified release binaries from GitHub (skipped when given a local path). If you open a pull request from Fleet, it pushes that branch with your own `git` and `gh`, and your agents talk to their own providers as they always do.
+- **It isn't a sandbox.** Kith works with agents that cooperate, through their hooks and tools. A program that writes straight to disk gets past it. For a sandbox, pair it with [claude-bulkhead](https://github.com/dooly6276/claude-bulkhead/blob/main/docs/using-with-kith.md).
+- **It can't tell you the code is right.** Two changes can merge cleanly and still break each other, so give tasks a test to pass.
 
-Requires Go 1.27+ (and Xcode Command Line Tools on macOS for the menu bar app):
+## Learn more
 
-```sh
-make build        # build bin/kith
-make build-fleet  # build bin/kith-fleet sidecar module
-make test         # go vet ./... and go test -race ./...
-make menubar      # build universal bin/kith-menubar and run Swift tests (macOS)
-make editor       # test editor extension and package artifacts/kith-editor.vsix
-make check        # full local check (gofmt, vet, race tests, editor, manifests)
-```
+[Guide](docs/usage.md) · [Integrations](docs/integrations.md) · [Reliability](docs/reliability.md) · [Architecture](docs/architecture.md) · [Roadmap](docs/roadmap.md) · [Changelog](CHANGELOG.md) · [MCP Registry](https://registry.modelcontextprotocol.io/v0.1/servers/io.github.connorhriley%2Fkith/versions/latest) · [Glama](https://glama.ai/mcp/servers/connorhriley/kith)
 
-## Docs
+Found a bug or have an idea? [Open an issue](https://github.com/connorhriley/kith/issues) or [start a discussion](https://github.com/connorhriley/kith/discussions). To build Kith yourself, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
-- [Architecture](docs/architecture.md): Go daemon, Unix-socket protocol, SQLite state, and Git plumbing internals
-- [Install](docs/install.md): Homebrew, `install.sh`, npm launcher, Claude plugin, and editor setup
-- [CLI & workflow guide](docs/usage.md): workflows and command reference
-- [Reliability](docs/reliability.md): guarantees, limits, and recovery
-- [Roadmap](docs/roadmap.md): 0.6.0 Kith Fleet and what comes next
-- [Changelog](CHANGELOG.md): release notes
-
-[MIT licensed](LICENSE). [Code of Conduct](CODE_OF_CONDUCT.md).
+[MIT licensed](LICENSE).
