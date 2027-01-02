@@ -1,6 +1,6 @@
 {
   "name": "kith",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "description": "See which coding agents are working in your repository, keep them off each other's files, and leave handoffs between sessions.",
   "mcpServers": {
     "kith": {

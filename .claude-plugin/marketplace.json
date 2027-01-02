@@ -8,7 +8,7 @@
   "plugins": [
     {
       "name": "kith",
-      "version": "0.6.0",
+      "version": "0.6.1",
       "source": "./plugins/kith",
       "description": "See every coding agent in one place and keep them off each other's files, branches and commits.",
       "author": {

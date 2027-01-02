@@ -3,7 +3,7 @@
 class Kith < Formula
   desc "Local coordination daemon and CLI for parallel coding agents"
   homepage "https://github.com/connorhriley/kith"
-  version "0.6.0"
+  version "0.6.1"
   license "MIT"
   tag = "v#{version}" # Resources have no version of their own, so they can't use it directly.
 
