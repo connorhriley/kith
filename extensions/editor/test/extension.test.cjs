@@ -516,3 +516,11 @@ test('Sidebar buttons are named by what they show, and error text is readable in
     assert.ok(contrast(mixed, rgb(back)) >= 4.5, `${name}: ${contrast(mixed, rgb(back)).toFixed(2)}`);
   }
 });
+
+test('README links work on the store pages, not only inside the repository', () => {
+  // vsce resolves relative links from the repository root, which breaks them for this subfolder.
+  const readme = fs.readFileSync(path.join(base, 'README.md'), 'utf8');
+  const links = [...readme.matchAll(/\]\(([^)\s]+)/g)].map((match) => match[1]);
+  assert.ok(links.length > 0);
+  assert.deepEqual(links.filter((link) => !/^(https:\/\/|#)/.test(link)), []);
+});

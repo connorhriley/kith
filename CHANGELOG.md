@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Editor store pages:** the banner at the top of the VS Code Marketplace and Open VSX pages loads again.
 - **Acting the moment a task finishes:** replying to a task, landing it or trying it again right as it finished could be refused with "still in progress". Fleet now waits that moment.
 - **Stopping Kith:** a client that connected just as the daemon stopped could keep it from exiting, which could stall an upgrade.
 
