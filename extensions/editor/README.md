@@ -1,4 +1,4 @@
-![Kith for VS Code and Cursor: See who owns each file.](banner.png)
+![Kith for VS Code and Cursor: See who owns each file.](https://raw.githubusercontent.com/connorhriley/kith/main/extensions/editor/banner.png)
 
 # Kith for VS Code and Cursor
 
