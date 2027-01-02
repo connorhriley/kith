@@ -15,6 +15,7 @@ Common commands:
 
 ```sh
 make build          # Build ./bin/kith
+make build-fleet    # Build ./bin/kith-fleet, the Kith Fleet module
 make test           # Run go vet ./... and go test -race ./...
 make fmt-check      # Verify gofmt formatting
 make menubar        # Build and test native macOS menu bar (macOS only)
